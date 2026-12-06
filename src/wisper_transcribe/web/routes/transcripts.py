@@ -740,7 +740,7 @@ async def transcript_audio(transcript_id: int):
     roots = [os.path.abspath(str(get_output_root())),
              os.path.abspath(str(get_data_dir() / "recordings")),
              # A campaign root's sessions keep their audio in the data dir.
-             os.path.abspath(str(get_data_dir() / file_registry.TRANSCRIPT_AUDIO_DIR))]
+             os.path.abspath(str(get_data_dir() / file_registry.TRANSCRIPT_FILES_DIR))]
     if not any(target.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
         return HTMLResponse(content="Not found", status_code=404)
     suffix = os.path.splitext(target)[1].lower()
@@ -1136,7 +1136,7 @@ async def transcript_enroll_form(request: Request, transcript_id: int) -> Respon
 
     # Clips are keyed by raw label; older transcripts keyed them by display
     # name, so map those back via first-appearance timestamps.
-    out_dir = loc.dir
+    out_dir = loc.companion_dir
     stem = loc.stem
 
     legacy_label_map = _build_legacy_label_map(md_path, diar.get("diarization_segments", []))
@@ -1295,7 +1295,7 @@ async def transcript_excerpt(request: Request, transcript_id: int, speaker_name:
     # Shared lookup + CodeQL guard (also used by the job-based wizard).
     from wisper_transcribe.web.enroll_shared import find_excerpt_clip
 
-    clip = find_excerpt_clip(loc.dir, loc.stem, candidates)
+    clip = find_excerpt_clip(loc.companion_dir, loc.stem, candidates)
     if clip is not None:
         return FileResponse(path=str(clip), media_type="audio/mpeg")
     return HTMLResponse(content="Excerpt not available", status_code=404)

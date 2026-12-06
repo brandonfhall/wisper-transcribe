@@ -394,7 +394,7 @@ Cancel only sets `job._cancel_event`, and the job thread can't notice until its 
   - **v13** drops `recording_devices`. Device names were display-only (the detail page's `mic:`/`sys:` lines and the recordings API's `devices` field, both removed); the capture threads hold the device ids in memory, so nothing else reads the table.
   - **v14** adds the campaign digests (see "Campaign digests"): it rebuilds `files` (mirroring v12) to add the `combined_summary` and `recap` kinds, their path CHECKs, the recap-label CHECK, and the widened `files_campaign` unique index `(campaign_id, kind, coalesce(label, ''))`; adds `campaign_digests` and `campaign_digest_sessions` (both `ON DELETE CASCADE`); and rebuilds `jobs` to add the `campaign_summary` and `campaign_recap` types. No row or file changes; the rebuilds mirror v11/v12 (same columns, every other CHECK, FKs, indexes, and triggers), and the runner keeps foreign keys off across the DROP TABLE.
   - **v15** adds the recording-owned `listen` kind (`recordings/<id>/listen.flac`, path CHECK `rel_path = 'recordings/' || recording_id || '/listen.flac'`) with one more `files` rebuild mirroring v14. No row or file changes.
-  - **v16** campaign roots (see "Campaign roots"). `campaigns` gains `root_path` (NULL: the folder is under the output root), `subfolder` (default `Transcripts`), and `root_path_pending`/`subfolder_pending`/`root_move_pending` for a root move; `campaigns_root` makes `(root_path, subfolder)` unique ignoring ASCII case. `files` is rebuilt (mirroring v15) with a third root, `campaign`, whose `rel_path` is `<campaign id>/<file name>` (never deeper); a campaign-owned `campaign` row must name its own campaign. The transcript-folder kinds may be `output` or `campaign`; `audio` may also be `data`, only as `transcript-audio/<transcript id>.<ext>` (a new copy is `.flac`; a legacy file moved there keeps its extension). A `BEFORE DELETE` trigger on `campaigns` refuses to delete a campaign whose folder still holds another owner's rows, so a reused campaign id can never inherit them. No row or file changes.
+  - **v16** campaign roots (see "Campaign roots"). `campaigns` gains `root_path` (NULL: the folder is under the output root), `subfolder` (default `Transcripts`), and `root_path_pending`/`subfolder_pending`/`root_move_pending` for a root move; `campaigns_root` makes `(root_path, subfolder)` unique ignoring ASCII case. `files` is rebuilt (mirroring v15) with a third root, `campaign`, whose `rel_path` is `<campaign id>/<file name>` (never deeper); a campaign-owned `campaign` row must name its own campaign. The transcript-folder kinds may be `output` or `campaign`; the non-Markdown companions (`audio`, `sidecar`, `excerpt`, `excerpt_text`, `backup`) may also be `data`, only as `transcript-files/<transcript id>/<name>` (no deeper). A `BEFORE DELETE` trigger on `campaigns` refuses to delete a campaign whose folder still holds another owner's rows, so a reused campaign id can never inherit them. No row or file changes.
 - **File registry** (`file_registry.py`) is the only code that writes `files` besides the v9 import.
   - Write sites register with `add_if_owned()`, which never raises: no owner, or a path outside the kind's root (a CLI `--output`), registers nothing, so CLI use outside the roots keeps working.
   - `add()` looks up the path first, then the owner's slot, then inserts, because an upsert on `(root, rel_path)` can't express the owner's existing row conflicting on its own index. It returns the path it replaced.
@@ -516,7 +516,8 @@ output/
 ├── <stem>.md                        transcript of a session in no campaign
 ├── <stem>.summary.md                LLM session notes (optional)
 ├── <stem>.flac                      16 kHz mono audio of an uploaded source (the track the pipeline used;
-│                                    <data>/transcript-audio/<id>.flac for a campaign root)
+│                                    for a campaign root this and every file below the summary are in
+│                                    <data>/transcript-files/<id>/ instead)
 ├── <stem>_diar.json                 diarization segments (speaker data is in wisper.db)
 ├── <stem>_excerpt_<label>.mp3       ≤12 s clip per detected speaker
 ├── <stem>_excerpt_<label>.txt       words audible in that clip
@@ -580,10 +581,20 @@ else under `root_path` is the user's and is never read, scanned, or written.
   A path naming a campaign that has no root resolves under
   `<data>/.wisper-no-campaign-root/` (never exists), so it reads as
   unreachable, never as someone else's file.
-- **Audio stays in the data dir.** A session's kept audio is
-  `<data>/transcript-audio/<transcript id>.flac` (`transcript_store.audio_target()`),
-  so no large binary lands in a synced vault. Its `Located` key is `detached`,
-  so it never makes the session misplaced.
+- **A campaign root holds only Markdown.** A session's `.md` and
+  `.summary.md` live in the subfolder; its audio, `_diar.json`, excerpt clips,
+  and `.md.bak` (`file_registry.DETACHED_KINDS`) live in
+  `<data>/transcript-files/<transcript id>/`, under their usual names
+  (`<stem>.flac`, `<stem>_diar.json`, ...). Writers get the folder from
+  `transcript_store.companion_dir_for(md)` (`companion_target`,
+  `audio_target`, `backup_target`; `enroll_shared.clip_dir` for readers by
+  path), decided by the `.md`'s directory: a vault `.md` with no row yet gets
+  None, and the caller writes nothing rather than write into the vault.
+  `Located.companion_dir` is the same for a located transcript, and
+  `Located.companion()` falls back to it. Those rows' `Located` keys are
+  `detached`, so they never make the session misplaced; the same kinds left
+  in a vault folder are `strays`, which do. The folder is removed when a
+  delete, move, or rename empties it.
 - **Unavailable is not missing.** `ensure_folder()` creates only the
   subfolder and raises `RootUnavailableError` when the root isn't a directory
   (an unplugged drive, a sync client offline, a host path not mounted in a
@@ -602,11 +613,12 @@ else under `root_path` is the user's and is never read, scanned, or written.
      The campaign then owns neither folder: it isn't scanned, claimed, or
      renamed.
   2. Copy every file of the campaign and of its sessions that is in the old
-     folder, plus each session's audio, with `file_registry.copy_verified`
-     (a temp file beside the target, fsync, size and SHA-256 checked).
-     Audio goes to `transcript-audio/<id><ext>` for a root, and back to
-     `<stem><ext>` beside the transcript without one. A misplaced session's
-     files elsewhere stay put.
+     folder, plus each session's files in the data dir, with
+     `file_registry.copy_verified` (a temp file beside the target, fsync,
+     size and SHA-256 checked). For a root the non-Markdown companions go to
+     `transcript-files/<id>/` (between two roots they stay there); without
+     one they come back beside the transcript. A misplaced session's files
+     elsewhere stay put.
   3. One transaction re-points every row (`repoint_stored`) and commits the
      root: the commit point, compare-and-swapped on the pending value and
      re-checking busy.
@@ -625,17 +637,18 @@ else under `root_path` is the user's and is never read, scanned, or written.
   names), checks the joined path with `abspath`/`startswith`, and checks the
   `realpath` too, so a link or junction can't lead out. `list_subfolders`
   returns folder names only (no files, dot folders, links, or junctions),
-  capped at `PICK_LIMIT`. A new folder named in the form is one more checked
-  name, created by `set_root(create=True)`. Refusals redirect with
+  capped at `PICK_LIMIT`. A new folder named in the form is `resolve_pick`'s
+  last component, checked the same way, and created by
+  `set_root(create=True)`. Refusals redirect with
   `set_root`'s status as the error code.
 - **Files cross volumes by copying.** `file_registry.move_file` renames, and
   on `EXDEV`/`ERROR_NOT_SAME_DEVICE` copies, verifies, and deletes.
   `file_registry.move` (every session move and rename) uses it, so a session
   can move between a vault on one drive and the output root on another.
-  Audio follows `transcript_store.audio_home`: into the data dir when the
-  `.md` goes under a campaign root, back beside it otherwise.
-  `Located.strays` marks audio left in a vault folder as misplaced, so Needs
-  attention and storage trim move it.
+  The non-Markdown companions follow `transcript_store.companion_home`:
+  into the data dir when the `.md` goes under a campaign root, back beside it
+  otherwise. `Located.strays` marks those left in a vault folder as
+  misplaced, so Needs attention and storage trim move them.
 - **Ids can't inherit files.** Campaign ids are reused after a delete, so the
   `campaigns_files_bd` trigger refuses to delete a campaign while `campaign`
   rows under its id belong to another owner.
@@ -915,7 +928,7 @@ Tokens in `input.css` `@theme`: `--color-ink-*` backgrounds, `--color-paper*` te
 
 ### Transcript playback
 - `GET /transcripts/{transcript_id:int}/audio` serves `transcript_store.audio_path()`: the transcript's `audio` file, else its recording's combined track (`combined.flac` as `audio/flac`, or a legacy `combined.wav` as `audio/wav`). It returns 404 when there is none.
-- The route serves a file only under the output root, `<data dir>/recordings/`, or `<data dir>/transcript-audio/`, as `audio/wav`, `audio/flac`, or the `mimetypes` guess (404 if unknown). `FileResponse` handles Range requests, which seeking needs.
+- The route serves a file only under the output root, `<data dir>/recordings/`, or `<data dir>/transcript-files/`, as `audio/wav`, `audio/flac`, or the `mimetypes` guess (404 if unknown). `FileResponse` handles Range requests, which seeking needs.
 - `_anchor_blocks()` adds `data-start="<seconds>"` to each block span whose timestamp `time_utils.parse_timestamp()` reads. A block without a timestamp has none, so a transcript without timestamps gets a plain player.
 - `transcript_detail.html` renders the sticky player bar only when `audio_url` is set. The Follow along button needs `has_timing`.
 - The page script is in `app.js`. It binary-searches the sorted `[data-start]` spans on `timeupdate` and toggles `.block-playing`.
@@ -959,7 +972,7 @@ Job types:
 **Web uploads.** Each upload lives in its own `wisper_upload_<job-id>/` folder, so the job can delete everything it made whatever the file is called.
 - `JobQueue.submit()` moves the `wisper_upload_*` temp file to `<folder>/<original_stem><suffix>` (`upload<suffix>` if the filesystem refuses the name), records `Job.upload_dir` and `Job.is_web_upload`, and freezes `needs_extraction` from the original suffix so the job page's Extract step is stable. It sets `output_stem` to `original_stem` and forwards `source_name`, so the transcript is named after the job and its frontmatter `source_file` is the original filename. It resolves `Job.transcript_id` from the output dir and `original_stem`. A non-upload input (a recording's combined track) is never moved or renamed.
 - The job extracts the first audio track to `<folder>/extracted/audio.wav` (a fixed name, in a subfolder, so it can never be the upload itself), deletes the upload, and runs the pipeline on the WAV. A 16 kHz mono WAV upload is used in place.
-- After the pipeline: excerpts are cut from the WAV; the WAV is encoded to `transcript_store.audio_target()` (`<stem>.flac` beside the transcript; for a `.md` under a campaign root, `<data>/transcript-audio/<id>.flac`, decided by the `.md`'s directory, and no new audio at all when that `.md` has no row yet); `write_sidecar()` (or `set_audio()` when there is no sidecar) records it as the `audio` row; the folder is deleted. Failure or cancel deletes the folder, and a FLAC is written only after the pipeline succeeds, so a failed job leaves nothing in the output dir.
+- After the pipeline: excerpts are cut from the WAV; the WAV is encoded to `transcript_store.audio_target()` (`<stem>.flac` beside the transcript; for a `.md` under a campaign root, `<data>/transcript-files/<id>/<stem>.flac`, decided by the `.md`'s directory, and no new audio at all when that `.md` has no row yet; excerpts go to the same folder); `write_sidecar()` (or `set_audio()` when there is no sidecar) records it as the `audio` row; the folder is deleted. Failure or cancel deletes the folder, and a FLAC is written only after the pipeline succeeds, so a failed job leaves nothing in the output dir.
 - **No new audio never deletes the old audio.** If the encode fails, or `<stem>.flac` belongs to someone else, the job keeps the transcript's existing registered audio (such as a legacy `<stem>.mp4`) and logs it; the job still completes.
 - `_write_enrollment_sidecar()` omits `input_path` for a recording job, so a recording's audio never becomes a transcript's `audio` row.
 
@@ -1091,7 +1104,7 @@ The job page shows step pills and one bar split into equal per-step slices:
 | Thread safety | Model globals aren't thread-safe: the web queue runs one job at a time; folder mode uses processes |
 | pyannote license | HF token + one-time model license acceptance |
 | A campaign delete needs empty campaigns | `transcripts.campaign_id` has no `ON DELETE` action, so a campaign with sessions can't be deleted; `delete_campaign` moves its sessions to the output root (or deletes them with `--delete-transcripts`) first, and keeps the campaign with what's left when any session can't be moved or deleted |
-| Campaign roots stay local | A campaign root is any folder the host can see (an Obsidian vault, a synced folder). In Docker it must be mounted at the same path; otherwise the campaign reads as unavailable and nothing in it is touched. The excerpt clips, `_diar.json`, and `.md.bak` still sit beside the transcript in the subfolder; only the kept audio goes to the data dir |
+| Campaign roots stay local | A campaign root is any folder the host can see (an Obsidian vault, a synced folder). In Docker it must be mounted at the same path; otherwise the campaign reads as unavailable and nothing in it is touched. Only Markdown goes in the subfolder; a session's audio, `_diar.json`, clips, and `.md.bak` are in the data dir, so they aren't in the vault's backups or sync |
 | No web auth | Recording and all other endpoints are unauthenticated; the server assumes localhost or a trusted network |
 | Long recording sessions | Sessions run until stopped; disk grows ~1.9 MB/min per track (16 kHz mono 16-bit) |
 | Combined audio format | New captures store the joined track as `combined.flac`; a legacy `combined.wav` stays readable (readers prefer `.flac`). `storage trim --apply` converts a `.flac`-less recording. Verification compares the FLAC's frame count to the WAV's, so a failed or truncated conversion keeps the WAV |

@@ -55,10 +55,6 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 Built on `feat/campaign-folder-roots` (schema v16, `wisper campaigns set-folder`, the `campaign_roots` setting and the web picker); see architecture.md "Campaign roots" and docs/scenarios.md "Keep a campaign in my Obsidian vault". Waiting on the user's manual test before the PR; v16 stays unfrozen (`SCHEMA_FROZEN = False`) until then, so test against copies with `WISPER_DATA_DIR` and `WISPER_OUTPUT_DIR`.
 
-### Open
-
-- **Excerpt clips in the vault.** The per-speaker `<stem>_excerpt_<label>.mp3`/`.txt`, `_diar.json`, and `.md.bak` still sit beside the transcript, so they appear in the vault's `Transcripts` folder (and Obsidian's file explorer). Moving them to the data dir means v16 CHECKs, `jobs._extract_speaker_excerpts`, `enroll_shared.find_excerpt_clip`, the wizard's paths, the delete glob, and the registry scan. Ask before building.
-
 ### Risks to test (manual, on a real OneDrive vault)
 
 - OneDrive Files On-Demand placeholders: `stat()` works without downloading, reads hydrate the file. Reconcile compares size+mtime only, so check that sync doesn't rewrite mtimes and make every transcript "changed". The root move copies with `copystat`, so mtimes survive the move.

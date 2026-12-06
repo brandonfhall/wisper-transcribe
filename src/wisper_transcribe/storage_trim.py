@@ -155,13 +155,11 @@ def _size(path: Path) -> int:
 
 
 def _is_kept_flac(row: file_registry.FileRow, stem: str) -> bool:
-    """Already ``<stem>.flac`` (or, in the data dir, ``<transcript id>.flac``)
-    at 16 kHz mono. An unprobeable file is not kept."""
+    """Already ``<stem>.flac`` at 16 kHz mono. An unprobeable file is not kept."""
     from .audio_utils import probe_format
     from .transcript_store import nfc
 
-    data_name = row.root == "data" and row.path.name == f"{row.owner.id}.flac"
-    if not data_name and nfc(row.path.name) != nfc(stem) + ".flac":
+    if nfc(row.path.name) != nfc(stem) + ".flac":
         return False
     try:
         return tuple(probe_format(row.path)) == (16000, 1)

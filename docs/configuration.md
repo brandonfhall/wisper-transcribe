@@ -75,6 +75,7 @@ wisper-transcribe/
 ├── campaigns/
 │   └── <slug>/
 │       └── journal.md.v11-adopted   a journal moved into its campaign folder, kept for rolling back
+├── transcript-files/    audio, speaker data, speaker clips, and backups of sessions in a campaign kept in a folder of your own (one folder per transcript id)
 ├── recordings/          each recording's combined.flac (or a legacy combined.wav), plus per-user tracks of Discord speakers not yet enrolled (recording details are in wisper.db)
 └── output/              transcripts (unless `output_dir` / `WISPER_OUTPUT_DIR` points elsewhere)
 ```

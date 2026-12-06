@@ -172,33 +172,30 @@ def _plan(conn: sqlite3.Connection, c: sqlite3.Row, old_dir: Path, new_dir: Path
           new_root: Optional[str], r: file_registry.Roots) -> list[_Plan]:
     """Every file that moves: the campaign's own, and each session's file in
     the old folder (a misplaced session's files elsewhere stay put), plus
-    each session's audio wherever it is."""
+    each session's files in the data dir. Under a campaign root a session's
+    audio, ``_diar.json``, clips, and ``.md.bak`` go to
+    ``<data>/transcript-files/<id>/``; without one they go beside the ``.md``."""
     cid = c["id"]
     rows = [file_registry._file_row(row, r) for row in conn.execute(
         "SELECT f.* FROM files f LEFT JOIN transcripts t ON t.id = f.transcript_id "
         "WHERE f.campaign_id = ? OR t.campaign_id = ? ORDER BY f.id", (cid, cid))]
-    audio_dir = r.data / file_registry.TRANSCRIPT_AUDIO_DIR
-    stems = {row[0]: row[1] for row in conn.execute(
-        "SELECT id, stem FROM transcripts WHERE campaign_id = ?", (cid,))}
+    files_root = r.data / file_registry.TRANSCRIPT_FILES_DIR
     plans: list[_Plan] = []
     for row in rows:
-        in_old = file_registry._key(str(row.path.parent), True) == \
-            file_registry._key(str(old_dir), True)
-        in_data = row.root == "data" and row.kind == "audio"
+        in_old = file_registry._key(str(row.path.parent), True) ==             file_registry._key(str(old_dir), True)
+        detached = row.owner.kind == "transcript" and row.kind in file_registry.DETACHED_KINDS
+        in_data = row.root == "data"
+        if in_data and not detached:
+            continue
         if not in_old and not in_data:
             continue
-        if row.root == "data" and row.kind != "audio":
-            continue
-        if row.kind == "audio" and row.owner.kind == "transcript":
+        if detached and new_root is not None:
+            # A campaign root keeps only Markdown: the rest goes to the data dir.
             tid = row.owner.id
-            if new_root is not None:
-                dst = audio_dir / f"{tid}{row.path.suffix}"
-                plans.append(_Plan(row, dst, "data", f"{file_registry.TRANSCRIPT_AUDIO_DIR}/"
-                                   f"{tid}{row.path.suffix}", copy=not in_data))
-            else:
-                name = f"{stems.get(tid, row.path.stem)}{row.path.suffix}" if in_data \
-                    else row.path.name
-                plans.append(_Plan(row, new_dir / name, "output", "", copy=True))
+            dst = files_root / str(tid) / row.path.name
+            plans.append(_Plan(row, dst, "data",
+                               f"{file_registry.TRANSCRIPT_FILES_DIR}/{tid}/{row.path.name}",
+                               copy=not in_data))
             continue
         plans.append(_Plan(row, new_dir / row.path.name, "", "", copy=True))
     for p in plans:
@@ -340,6 +337,12 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
                 and not _same_path(p.row.path, p.dst) and not _unlink(p.row.path)]
         rmdir_if_empty(c["folder"], output_dir=output, root_path=c["root_path"],
                        subfolder=c["subfolder"])
+        for p in plans:
+            if p.copy and p.row.root == "data":
+                try:
+                    p.row.path.parent.rmdir()  # a session's data-dir folder, once empty
+                except OSError:
+                    pass
     log.info("Moved campaign %s's folder to %s (%d files)", campaign_id, new_dir, len(plans))
     return RootMove("moved", moved=len(plans), kept=kept, directory=new_dir)
 
@@ -418,20 +421,17 @@ def finish_pending_root_moves(data_dir: Optional[Path] = None,
 PICK_LIMIT = 500
 
 
-def _within(path: str, base: str) -> bool:
-    base = base.rstrip(os.sep)
-    return path == base or path.startswith(base + os.sep)
-
-
-def resolve_pick(index: int, rel: str, *, roots: Optional[list[Path]] = None) -> Optional[Path]:
+def resolve_pick(index: int, rel: str, new: str = "", *,
+                 roots: Optional[list[Path]] = None) -> Optional[Path]:
     """The folder the web picker means: allowed root number ``index``
-    (``config.get_campaign_roots``) and ``rel``, folder names joined by ``/``.
+    (``config.get_campaign_roots``), ``rel`` (existing folder names joined by
+    ``/``), and optionally ``new``, one more folder name that needn't exist.
 
-    None for an index out of range, an allowed root that isn't there, or any
+    None for an index out of range, an allowed root that isn't there, any
     name that isn't a plain, visible folder name (``..``, a separator, a null
     byte, a leading dot), or a path that leads outside the allowed root,
     through a link or junction too. Every name passes ``os.path.basename``
-    and the joined path is checked with ``abspath``/``startswith``.
+    and each join is checked with ``abspath``/``startswith`` against the root.
     """
     from .config import get_campaign_roots
 
@@ -441,18 +441,27 @@ def resolve_pick(index: int, rel: str, *, roots: Optional[list[Path]] = None) ->
     base = os.path.abspath(str(allowed[index]))
     if not os.path.isdir(base):
         return None
+    prefix = base if base.endswith(os.sep) else base + os.sep
+    parts = rel.split("/") if rel else []
+    if new:
+        parts.append(new)
     current = base
-    for part in (rel.split("/") if rel else []):
+    for k, part in enumerate(parts):
         safe = os.path.basename(part)
         if safe != part or not valid_subfolder(safe):
             return None
         candidate = os.path.abspath(os.path.join(current, safe))
-        if not _within(candidate, base) or candidate == base.rstrip(os.sep):
+        if not candidate.startswith(prefix):
+            return None
+        if not (new and k == len(parts) - 1) and not os.path.isdir(candidate):
             return None
         current = candidate
-    if not os.path.isdir(current):
-        return None
-    if not _within(os.path.realpath(current), os.path.realpath(base)):
+    # A link or junction inside the root must not lead out of it.
+    real_base = os.path.realpath(base)
+    real_prefix = real_base if real_base.endswith(os.sep) else real_base + os.sep
+    existing = current if os.path.isdir(current) else os.path.dirname(current)
+    real = os.path.realpath(existing)
+    if real != real_base and not real.startswith(real_prefix):
         return None
     return Path(current)
 

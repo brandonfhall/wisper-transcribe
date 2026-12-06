@@ -175,7 +175,7 @@ To keep a campaign's transcripts next to your own notes, give the campaign a fol
 1. Allow the vault once: `wisper config set campaign_roots "D:\Obsidian\Vault"`.
 2. On the Campaign page, click **Change folder**, browse to the campaign's folder in the vault (or name a new one), and click **Keep this campaign here**. The New campaign dialog has a box to go straight there. From the CLI: `wisper campaigns set-folder <slug> "D:\Obsidian\Vault\TTRPG\My Game"`.
 
-The campaign's sessions, summaries, journal, combined summary, and recaps move into the subfolder; files are copied and checked before the originals are deleted, so a vault on another drive works. Session audio goes to wisper's data folder instead (`transcript-audio/`), so the vault doesn't sync large audio files. The per-speaker excerpt clips and speaker data still sit beside each transcript.
+The campaign's sessions, summaries, journal, combined summary, and recaps move into the subfolder; files are copied and checked before the originals are deleted, so a vault on another drive works. Only Markdown goes in the vault: each session's audio, speaker data, speaker clips, and `.md.bak` backup go to wisper's data folder instead (`transcript-files/<id>/`), so the vault doesn't sync them. Back up wisper's data folder as well as the vault.
 
 If the vault isn't available (a drive unplugged, a sync app offline), the campaign shows **Unavailable**: its sessions aren't flagged missing and nothing is moved or recreated until it's back. **Move back to the transcripts folder** on the same page (or `set-folder <slug> --clear`) undoes it.
 

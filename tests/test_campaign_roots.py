@@ -1,8 +1,8 @@
 """Campaigns with a folder outside the output root (``campaigns.root_path``).
 
 The campaign's folder is ``<root_path>/<subfolder>``; wisper never writes to
-the root itself, keeps the transcripts' audio in the data dir
-(``transcript-audio/<id>.flac``), names documents after ``campaigns.folder``,
+the root itself, keeps the transcripts' non-Markdown files in the data dir
+(``transcript-files/<id>/``), names documents after ``campaigns.folder``,
 and treats an absent root as unavailable, never missing.
 """
 from __future__ import annotations
@@ -18,6 +18,11 @@ from wisper_transcribe import campaign_folders as cf
 from wisper_transcribe import db, file_registry, journal
 from wisper_transcribe import transcript_store as ts
 from wisper_transcribe.config import get_output_root
+
+
+def _files(tid: int) -> Path:
+    """A transcript's data-dir folder (``transcript-files/<id>``)."""
+    return db._data_dir(None) / "transcript-files" / str(tid)
 
 
 @pytest.fixture
@@ -212,11 +217,11 @@ def test_audio_for_an_external_campaign_goes_in_the_data_dir(vault):
     md = _write_session(vault / "Transcripts", "Session 1")
     tid = ts.register(md, origin="job")
     target = ts.audio_target(md)
-    assert target == db._data_dir(None) / "transcript-audio" / f"{tid}.flac"
+    assert target == _files(tid) / "Session 1.flac"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"fLaC")
     ts.set_audio(md, target)
-    assert ("audio", "data", f"transcript-audio/{tid}.flac") in _files_rows(tid)
+    assert ("audio", "data", f"transcript-files/{tid}/Session 1.flac") in _files_rows(tid)
     assert ts.audio_path(md) == target
     loc = ts.locate(tid)
     assert not loc.misplaced  # the audio is apart from the .md by design
@@ -238,7 +243,7 @@ def test_data_dir_audio_must_be_named_for_its_transcript(vault):
     _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Session 1")
     ts.register(md, origin="job")
-    wrong = db._data_dir(None) / "transcript-audio" / "999.flac"
+    wrong = db._data_dir(None) / "transcript-files" / "999" / "Session 1.flac"
     wrong.parent.mkdir(parents=True, exist_ok=True)
     wrong.write_bytes(b"fLaC")
     with pytest.raises(sqlite3.IntegrityError):
@@ -361,7 +366,7 @@ def test_keep_audio_writes_to_the_data_dir_for_a_campaign_root(vault, tmp_path):
     job = _job(wav)
     with patch("wisper_transcribe.audio_utils.encode_flac", side_effect=_fake_encode):
         jobs._keep_audio(job, md)
-    assert Path(job.input_path) == db._data_dir(None) / "transcript-audio" / f"{tid}.flac"
+    assert Path(job.input_path) == _files(tid) / "Session 1.flac"
     assert Path(job.input_path).is_file()
     assert not list((vault / "Transcripts").glob("*.flac"))
 
@@ -389,7 +394,7 @@ def test_resubmitting_kept_audio_is_not_treated_as_an_upload(vault):
     _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Session 1")
     tid = ts.register(md, origin="job")
-    audio = db._data_dir(None) / "transcript-audio" / f"{tid}.flac"
+    audio = _files(tid) / "Session 1.flac"
     audio.parent.mkdir(parents=True, exist_ok=True)
     audio.write_bytes(b"fLaC")
     job = JobQueue().submit(str(audio), original_stem="Session 1",
@@ -427,7 +432,8 @@ def _journal(directory: Path, cid: int, folder: str = "The Game") -> Path:
 
 
 def _audio_dir() -> Path:
-    return db._data_dir(None) / "transcript-audio"
+    """Every transcript's data-dir folder."""
+    return db._data_dir(None) / "transcript-files"
 
 
 def test_set_root_moves_the_campaign_into_the_vault(vault, out):
@@ -439,12 +445,12 @@ def test_set_root_moves_the_campaign_into_the_vault(vault, out):
     sub = vault / "Transcripts"
     assert sorted(p.name for p in sub.iterdir()) == [
         "Session 1.md", "Session 1.summary.md", "The Game Journal.md"]
-    assert (_audio_dir() / f"{tid}.flac").read_bytes() == b"fLaCSession 1"
+    assert (_files(tid) / "Session 1.flac").read_bytes() == b"fLaCSession 1"
     assert not (out / "The Game").exists()  # the vacated default folder is removed
     assert (vault / "My notes.md").read_text(encoding="utf-8") == "hand-written\n"
     rows = _files_rows(tid)
     assert ("transcript", "campaign", f"{cid}/Session 1.md") in rows
-    assert ("audio", "data", f"transcript-audio/{tid}.flac") in rows
+    assert ("audio", "data", f"transcript-files/{tid}/Session 1.flac") in rows
     loc = ts.locate(tid)
     assert loc.md == sub / "Session 1.md" and not loc.misplaced
     assert journal.journal_path("the-game") == sub / "The Game Journal.md"
@@ -478,7 +484,7 @@ def test_a_move_between_two_roots_leaves_the_audio_in_place(vault, tmp_path):
     assert result.status == "moved", result
     assert (other / "Logs" / "Session 1.md").is_file()
     assert not (vault / "Transcripts").exists()
-    assert (_audio_dir() / f"{tid}.flac").is_file()
+    assert (_files(tid) / "Session 1.flac").is_file()
     assert cf.campaign_dir(cid) == other / "Logs"
     assert ts.locate(tid).md == other / "Logs" / "Session 1.md"
 
@@ -639,7 +645,7 @@ def test_moving_a_session_into_a_vault_campaign_sends_its_audio_to_the_data_dir(
     assert outcome.status == "moved", outcome
     sub = vault / "Transcripts"
     assert sorted(p.name for p in sub.iterdir()) == ["Session 1.md", "Session 1.summary.md"]
-    assert (_audio_dir() / f"{tid}.flac").is_file()
+    assert (_files(tid) / "Session 1.flac").is_file()
     assert not (out / "Session 1.flac").exists()
     assert not ts.locate(tid).misplaced
 
@@ -662,7 +668,7 @@ def test_renaming_a_session_in_a_vault_campaign_renames_its_companions(vault):
     sub = vault / "Transcripts"
     assert sorted(p.name for p in sub.iterdir()) == ["Opening night.md",
                                                      "Opening night.summary.md"]
-    assert (_audio_dir() / f"{tid}.flac").is_file()  # named by id: a rename leaves it
+    assert sorted(p.name for p in _files(tid).iterdir()) == ["Opening night.flac"]
 
 
 def test_audio_left_in_a_vault_folder_is_misplaced_and_moved_home(vault):
@@ -675,7 +681,7 @@ def test_audio_left_in_a_vault_folder_is_misplaced_and_moved_home(vault):
     assert ts.locate(tid).misplaced
     assert ts.move_files_home(tid).status == "moved"
     assert not stray.exists()
-    assert (_audio_dir() / f"{tid}.flac").is_file()
+    assert (_files(tid) / "Session 1.flac").is_file()
     assert not ts.locate(tid).misplaced
     assert cid
 
@@ -830,3 +836,186 @@ def test_new_campaign_can_go_straight_to_the_picker():
                                                              "choose_folder": "1"},
                                          follow_redirects=False)
     assert resp.headers["location"] == "/campaigns/new-game/folder"
+
+
+# ---------------------------------------------------------------------------
+# A vault holds only Markdown: speaker data, clips, and backups go to the data dir
+# ---------------------------------------------------------------------------
+
+_EXTRA_NAMES = ["{stem}.md.bak", "{stem}_diar.json", "{stem}_excerpt_SPEAKER_00.mp3",
+                "{stem}_excerpt_SPEAKER_00.txt"]
+
+
+def _extras(directory: Path, stem: str, tid: int) -> list[Path]:
+    """A backup, a sidecar, and one speaker's clip pair, registered."""
+    owner = file_registry.Owner("transcript", tid)
+    directory.mkdir(parents=True, exist_ok=True)
+    made = []
+    for pattern, kind, label in zip(_EXTRA_NAMES, ("backup", "sidecar", "excerpt", "excerpt_text"),
+                                    (None, None, "SPEAKER_00", "SPEAKER_00")):
+        path = directory / pattern.format(stem=stem)
+        path.write_text(f"{kind} of {stem}", encoding="utf-8")
+        _seed.seed_file(path, kind, owner, label)
+        made.append(path)
+    return made
+
+
+def _names(stem: str) -> list[str]:
+    return sorted(p.format(stem=stem) for p in _EXTRA_NAMES)
+
+
+def test_companion_dir_for_a_vault_transcript_is_in_the_data_dir(vault, out):
+    from wisper_transcribe.web.enroll_shared import clip_dir
+
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    assert ts.companion_dir_for(md) == _files(tid)
+    assert ts.companion_target(md, "_diar.json") == _files(tid) / "Session 1_diar.json"
+    assert clip_dir(md) == _files(tid)
+    assert ts.locate(tid).companion_dir == _files(tid)
+    backup = ts.backup_target(md)
+    assert backup == _files(tid) / "Session 1.md.bak" and backup.parent.is_dir()
+    plain = _write_session(out, "Plain")
+    ts.register(plain, origin="job")
+    assert ts.companion_dir_for(plain) == out
+    assert ts.backup_target(plain) == out / "Plain.md.bak"
+
+
+def test_write_and_read_sidecar_for_a_vault_transcript(vault):
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    segments = [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}]
+    ts.write_sidecar(md, {"diarization_segments": segments,
+                          "speaker_map": {"SPEAKER_00": "Alice"}})
+    assert (_files(tid) / "Session 1_diar.json").is_file()
+    assert not (vault / "Transcripts" / "Session 1_diar.json").exists()
+    assert ("sidecar", "data", f"transcript-files/{tid}/Session 1_diar.json") in _files_rows(tid)
+    diar = ts.read_sidecar(md)
+    assert diar["diarization_segments"] == segments
+    assert diar["speaker_map"] == {"SPEAKER_00": "Alice"}
+
+
+def test_excerpts_for_a_vault_transcript_are_cut_into_the_data_dir(vault, tmp_path):
+    import types
+    from unittest.mock import patch
+
+    from wisper_transcribe.web import jobs
+
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    seg = types.SimpleNamespace(speaker="SPEAKER_00", start=0.0, end=5.0, text="Hello there")
+    job = _job(tmp_path / "audio.wav")
+
+    def fake_ffmpeg(cmd, **_kw):
+        Path(cmd[-1]).write_bytes(b"ID3")
+
+    with patch("wisper_transcribe.web.jobs.subprocess.run", side_effect=fake_ffmpeg):
+        jobs._extract_speaker_excerpts(job, md, aligned_segments=[seg], diarization_segments=[])
+    assert sorted(p.name for p in _files(tid).iterdir()) == [
+        "Session 1_excerpt_SPEAKER_00.mp3", "Session 1_excerpt_SPEAKER_00.txt"]
+    assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == ["Session 1.md"]
+    kinds = {k for k, root, _rel in _files_rows(tid) if root == "data"}
+    assert kinds == {"excerpt", "excerpt_text"}
+
+
+def test_excerpts_are_not_cut_for_an_unregistered_vault_transcript(vault, tmp_path):
+    import types
+    from unittest.mock import patch
+
+    from wisper_transcribe.web import jobs
+
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Loose")
+    seg = types.SimpleNamespace(speaker="SPEAKER_00", start=0.0, end=5.0, text="Hi")
+    with patch("wisper_transcribe.web.jobs.subprocess.run") as run:
+        jobs._extract_speaker_excerpts(_job(tmp_path / "a.wav"), md, aligned_segments=[seg],
+                                       diarization_segments=[])
+    run.assert_not_called()
+    assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == ["Loose.md"]
+
+
+def test_set_root_moves_every_non_markdown_file_to_the_data_dir_and_back(vault, out):
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    tid = _session(out / "The Game", "Session 1")
+    _extras(out / "The Game", "Session 1", tid)
+    assert cr.set_root("the-game", str(vault)).status == "moved"
+    assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == [
+        "Session 1.md", "Session 1.summary.md"]
+    assert sorted(p.name for p in _files(tid).iterdir()) == sorted(
+        _names("Session 1") + ["Session 1.flac"])
+    assert not ts.locate(tid).misplaced
+    assert not file_registry.sync(out, scan_only=True).missing
+
+    assert cr.set_root("the-game", None).status == "moved"
+    assert sorted(p.name for p in (out / "The Game").iterdir()) == sorted(
+        _names("Session 1") + ["Session 1.flac", "Session 1.md", "Session 1.summary.md"])
+    assert not _files(tid).exists()
+    assert cf.campaign_dir(cid) == out / "The Game"
+
+
+def test_moving_and_renaming_a_vault_session_carries_its_data_dir_files(vault, out):
+    _campaign(vault, claimed=True)
+    tid = _session(out, "Session 1")
+    _extras(out, "Session 1", tid)
+    assert ts.move_transcript(tid, "the-game").status == "moved"
+    assert sorted(p.name for p in _files(tid).iterdir()) == sorted(
+        _names("Session 1") + ["Session 1.flac"])
+    assert ts.rename_transcript(tid, "Opening night").status == "moved"
+    assert sorted(p.name for p in _files(tid).iterdir()) == sorted(
+        _names("Opening night") + ["Opening night.flac"])
+    assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == [
+        "Opening night.md", "Opening night.summary.md"]
+    assert ts.move_transcript(tid, None).status == "moved"
+    assert not _files(tid).exists()
+    assert (out / "Opening night_diar.json").is_file()
+
+
+def test_files_left_in_a_vault_folder_are_misplaced_and_moved_home(vault):
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    _extras(vault / "Transcripts", "Session 1", tid)
+    assert ts.locate(tid).misplaced
+    assert ts.move_files_home(tid).status == "moved"
+    assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == ["Session 1.md"]
+    assert sorted(p.name for p in _files(tid).iterdir()) == _names("Session 1")
+    assert not ts.locate(tid).misplaced
+
+
+def test_deleting_a_vault_session_removes_its_data_dir_folder(vault):
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    _extras(_files(tid), "Session 1", tid)
+    assert ts.delete_transcript(tid) == "deleted"
+    assert not _files(tid).exists()
+    assert not md.exists()
+
+
+def test_sync_registers_files_found_in_a_transcripts_data_dir_folder(vault, out):
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    _files(tid).mkdir(parents=True)
+    (_files(tid) / "Session 1_diar.json").write_text("{}", encoding="utf-8")
+    (_files(tid) / "Session 1_excerpt_SPEAKER_01.mp3").write_bytes(b"ID3")
+    file_registry.sync(out)
+    rows = _files_rows(tid)
+    assert ("sidecar", "data", f"transcript-files/{tid}/Session 1_diar.json") in rows
+    assert ("excerpt", "data", f"transcript-files/{tid}/Session 1_excerpt_SPEAKER_01.mp3") in rows
+
+
+def test_a_data_dir_companion_must_be_in_its_own_transcripts_folder(vault):
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    with db.transaction() as conn:
+        for rel in (f"transcript-files/{tid + 1}/Session 1_diar.json",
+                    f"transcript-files/{tid}/sub/Session 1_diar.json",
+                    "Session 1_diar.json"):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO files (kind, root, rel_path, transcript_id) "
+                             "VALUES ('sidecar', 'data', ?, ?)", (rel, tid))

@@ -1254,8 +1254,9 @@ END;
 # `files` gains the `campaign` root: rel_path is `<campaign id>/<file name>`,
 # resolved through that campaign's folder, so a row keeps its location when its
 # owner changes and a root change needs no row rewrite. A transcript's audio
-# may live in the data dir as `transcript-audio/<transcript id>.<ext>` (a new copy is always `.flac`; a legacy file keeps its own extension), so a
-# synced vault holds only text. The root no longer follows from the kind alone.
+# and its other non-Markdown companions (`_diar.json`, excerpt clips, `.md.bak`)
+# may live in the data dir as `transcript-files/<transcript id>/<name>`, so a
+# synced vault holds only Markdown. The root no longer follows from the kind alone.
 #
 # Campaign ids aren't AUTOINCREMENT, so a deleted campaign's id can be reused:
 # a delete is refused while a `campaign` row of another owner still sits in
@@ -1319,20 +1320,22 @@ CREATE TABLE files_new (
   CHECK ((kind IN ('combined', 'per_user', 'live_draft', 'listen')) = (recording_id IS NOT NULL)),
   CHECK ((kind = 'reference_clip') = (profile_id IS NOT NULL)),
   CHECK ((kind IN ('journal', 'combined_summary', 'recap')) = (campaign_id IS NOT NULL)),
-  CHECK (CASE WHEN kind IN ('transcript', 'summary', 'sidecar', 'excerpt', 'excerpt_text', 'backup',
-                            'journal', 'combined_summary', 'recap') THEN root IN ('output', 'campaign')
-              WHEN kind = 'audio' THEN root IN ('output', 'campaign', 'data')
+  CHECK (CASE WHEN kind IN ('transcript', 'summary', 'journal', 'combined_summary', 'recap')
+                   THEN root IN ('output', 'campaign')
+              WHEN kind IN ('audio', 'sidecar', 'excerpt', 'excerpt_text', 'backup')
+                   THEN root IN ('output', 'campaign', 'data')
               ELSE root = 'data' END),
   CHECK (root <> 'output' OR rel_path NOT GLOB '*/*/*'),
   CHECK (root <> 'campaign' OR (rel_path GLOB '[1-9]*/?*' AND rel_path NOT GLOB '*/*/*'
                                 AND substr(rel_path, 1, instr(rel_path, '/') - 1) NOT GLOB '*[^0-9]*')),
   CHECK (root <> 'campaign' OR campaign_id IS NULL
          OR substr(rel_path, 1, instr(rel_path, '/') - 1) = CAST(campaign_id AS TEXT)),
-  CHECK (kind <> 'audio' OR root <> 'data'
-         OR (substr(rel_path, 1, length('transcript-audio/' || transcript_id || '.'))
-               = 'transcript-audio/' || transcript_id || '.'
-             AND length(rel_path) > length('transcript-audio/' || transcript_id || '.')
-             AND instr(substr(rel_path, 18), '/') = 0)),
+  CHECK (kind NOT IN ('audio', 'sidecar', 'excerpt', 'excerpt_text', 'backup') OR root <> 'data'
+         OR (substr(rel_path, 1, length('transcript-files/' || transcript_id || '/'))
+               = 'transcript-files/' || transcript_id || '/'
+             AND length(rel_path) > length('transcript-files/' || transcript_id || '/')
+             AND instr(substr(rel_path, length('transcript-files/' || transcript_id || '/') + 1),
+                       '/') = 0)),
   CHECK ((kind IN ('excerpt', 'excerpt_text', 'per_user', 'recap')) = (label IS NOT NULL)),
   CHECK (kind <> 'per_user' OR label IN ('mic', 'system') OR label NOT GLOB '*[^0-9]*'),
   CHECK ((size IS NULL) = (mtime_ns IS NULL)),

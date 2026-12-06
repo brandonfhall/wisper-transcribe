@@ -12,8 +12,9 @@ Rules that hold throughout:
   transcript's files and a campaign's documents: ``output`` for the output
   root and its campaign folders, ``campaign`` (``<campaign id>/<name>``) for a
   campaign whose folder is outside it (``campaigns.root_path``). ``data``
-  holds everything else, including a transcript's audio when its campaign is
-  outside the output root (``transcript-audio/<transcript id>.<ext>``). The
+  holds everything else, including a transcript's non-Markdown companions
+  (audio, ``_diar.json``, excerpt clips, ``.md.bak``) when its campaign is
+  outside the output root (``transcript-files/<transcript id>/<name>``). The
   default output root sits inside the data dir, so the path alone can't say
   which root a row belongs to: :meth:`Roots.place` decides from the kind too.
 - ``rel_path`` keeps the on-disk spelling. Lookups compare NFC, and casefolded
@@ -59,13 +60,17 @@ _OUTPUT_KINDS = frozenset(
 # so they sit with the transcripts though a campaign (not a transcript) owns them.
 _OUTPUT_ROOT_KINDS = _OUTPUT_KINDS | {"journal", "combined_summary", "recap"}
 # The root a kind lives under in the default layout (the output root). Kinds
-# in _OUTPUT_ROOT_KINDS can also be under `campaign`, and `audio` under
+# in _OUTPUT_ROOT_KINDS can also be under `campaign`, and DETACHED_KINDS under
 # `data`: Roots.place decides from the path.
 ROOT_OF_KIND: dict[str, str] = {
     k: ("output" if k in _OUTPUT_ROOT_KINDS else "data") for k in KINDS
 }
-# Where a transcript of an outside-root campaign keeps its audio, in the data dir.
-TRANSCRIPT_AUDIO_DIR = "transcript-audio"
+# Where a transcript of an outside-root campaign keeps its non-Markdown
+# companions: `<data>/transcript-files/<transcript id>/<name>`, so a vault holds
+# only the Markdown.
+TRANSCRIPT_FILES_DIR = "transcript-files"
+# A transcript's companions that live there for an outside-root campaign.
+DETACHED_KINDS = frozenset({"audio", "sidecar", "excerpt", "excerpt_text", "backup"})
 # Kinds with one file per owner; the rest are unique per (owner, label).
 SINGLE_KINDS = frozenset(set(KINDS) - {"excerpt", "excerpt_text", "per_user", "recap"})
 
@@ -224,10 +229,10 @@ class Roots:
         live under, or deeper than a campaign folder's own files.
         """
         path = Path(path)
-        if kind == "audio":
-            audio_dir = self.data / TRANSCRIPT_AUDIO_DIR
+        if kind in DETACHED_KINDS:
+            files_dir = self.data / TRANSCRIPT_FILES_DIR
             try:
-                self._rel_under(path, audio_dir)
+                self._rel_under(path, files_dir)
             except ValueError:
                 pass
             else:
@@ -966,14 +971,22 @@ def _scan_data(data: Path, in_output, recordings: dict[str, str],
         for clip in listing(clips):
             if clip.suffix == ".mp3" and clip.is_file():
                 found.append(_Found("reference_clip", clip, "data", profiles.get(_nfc(clip.stem))))
-    audio = data / TRANSCRIPT_AUDIO_DIR
-    if not in_output(audio):
-        for clip in listing(audio):
-            # wisper's own folder: `<transcript id>.<ext>`, registered to that transcript.
-            if clip.suffix and clip.stem.isdigit() and clip.is_file():
-                tid = int(clip.stem)
-                owner = Owner("transcript", tid) if tid in ids else None
-                found.append(_Found("audio", clip, "data", owner))
+    from .transcript_store import TEMP_PREFIX
+
+    files = data / TRANSCRIPT_FILES_DIR
+    if not in_output(files):
+        for tdir in listing(files):
+            # wisper's own folder: `<transcript id>/<name>`, owned by that transcript.
+            if not tdir.name.isdigit() or not tdir.is_dir():
+                continue
+            tid = int(tdir.name)
+            owner = Owner("transcript", tid) if tid in ids else None
+            for path in listing(tdir):
+                if path.name.startswith(TEMP_PREFIX) or not path.is_file():
+                    continue
+                for kind, _stem, label in _output_candidates(path.name)[:1]:
+                    if kind in DETACHED_KINDS:
+                        found.append(_Found(kind, path, "data", owner, label))
     return found
 
 

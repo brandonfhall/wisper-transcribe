@@ -340,17 +340,26 @@ class Located:
     companions: dict             # (kind, label or "") -> Path, from its files rows
     target_blocked: bool         # campaign folder is taken, pending, or claimed-and-missing
     fold: bool                   # the output root's file_registry._fold
-    # Companion keys kept in the data dir by design (a campaign root's audio,
-    # ``transcript-audio/<id>.flac``): never beside the ``.md``, never misplaced.
+    # Companion keys kept in the data dir by design (a campaign root's
+    # non-Markdown files, ``transcript-files/<id>/``): never misplaced.
     detached: frozenset = frozenset()
-    # Companion keys beside the ``.md`` that belong elsewhere: audio in a
-    # campaign root's folder, which goes to the data dir.
+    # Companion keys beside the ``.md`` that belong elsewhere: a non-Markdown
+    # file in a campaign root's folder, which goes to the data dir.
     strays: frozenset = frozenset()
+    # Where new non-Markdown companions go when that isn't :attr:`dir`
+    # (``<data>/transcript-files/<id>`` for a ``.md`` under a campaign root).
+    files_dir: Optional[Path] = None
 
     @property
     def dir(self) -> Path:
         """The directory the ``.md`` is in."""
         return self.md.parent
+
+    @property
+    def companion_dir(self) -> Path:
+        """Where its audio, ``_diar.json``, excerpt clips, and ``.md.bak`` go:
+        :attr:`dir`, or the data dir for a ``.md`` under a campaign root."""
+        return self.files_dir if self.files_dir is not None else self.dir
 
     @property
     def misplaced(self) -> bool:
@@ -390,7 +399,8 @@ class Located:
             row = self.companions.get((kind, ""))
             if row is not None:
                 return row
-        path = safe_path(self.stem, suffix, self.dir)
+        base = self.dir if suffix == ".summary.md" else self.companion_dir
+        path = safe_path(self.stem, suffix, base)
         if path is None:
             raise ValueError(f"invalid companion name: {self.stem!r}{suffix}")
         return path
@@ -521,16 +531,18 @@ def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path,
             key = (kind, label or "")
             if key not in companions and root == "data" and external:
                 detached.add(key)
-            if key not in companions and kind == "audio" and root == "campaign":
+            if (key not in companions and kind in file_registry.DETACHED_KINDS
+                    and root == "campaign"):
                 strays.add(key)
             companions.setdefault(key, path)
     if md is None:
         md = expected / f"{stem}.md"
     fold = (roots.fold("campaign", f"{campaign_id}/x") if external
             else roots.fold("output", ""))
+    files_dir = _transcript_files_dir(tid, roots) if _under_campaign_root(md.parent, roots) else None
     return Located(tid, stem, campaign_id, expected, md, missing_since is not None,
                    companions, _target_blocked(conn, campaign_id, output), fold,
-                   frozenset(detached), frozenset(strays))
+                   frozenset(detached), frozenset(strays), files_dir)
 
 
 def _target_blocked(conn: sqlite3.Connection, campaign_id: Optional[int], output: Path) -> bool:
@@ -1300,13 +1312,9 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
     r = file_registry.roots(data_dir=data_dir, output_dir=output)
 
     def home(key: tuple, path: Path) -> Path:
-        if key[0] != "audio":
+        if key[0] not in file_registry.DETACHED_KINDS:
             return expected / path.name
-        # Data-dir audio is named by id; beside the .md it is <stem><suffix>.
-        name = (f"{stem}{path.suffix}"
-                if _dirs_equal(path.parent, r.data / file_registry.TRANSCRIPT_AUDIO_DIR, False)
-                else path.name)
-        return audio_home(transcript_id, name, expected, r)
+        return companion_home(transcript_id, path.name, expected, r)
 
     md_moves = not _dirs_equal(old_dir, expected, fold)
     homes = {key: home(key, path) for key, path in companions.items()}
@@ -1340,11 +1348,11 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
         row = rows.get(key)
         if row is None:
             continue
-        if target.parent == r.data / file_registry.TRANSCRIPT_AUDIO_DIR:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        _make_files_dir(target, r)
         if file_registry.move(row, target,
                               data_dir=data_dir, output_dir=output) in ("conflict", "error"):
             kept.append(path)
+    _prune_files_dir(transcript_id, r)
     if kept:
         return MoveOutcome("partial", new_stem=stem, kept=kept)
     return MoveOutcome("moved", new_stem=stem)
@@ -1673,7 +1681,7 @@ def _companion_paths(loc: "Located", conn: Optional[sqlite3.Connection] = None) 
     except (OSError, ValueError, AttributeError):
         stored = None
     if stored:
-        base = os.path.abspath(str(loc.dir))
+        base = os.path.abspath(str(loc.companion_dir))
         if not base.endswith(os.sep):
             base += os.sep
         candidate = os.path.abspath(stored)
@@ -1682,7 +1690,8 @@ def _companion_paths(loc: "Located", conn: Optional[sqlite3.Connection] = None) 
             add(Path(candidate))
     if loc.md is not None:
         # glob.escape: a stem like "mix*" must not match other transcripts' clips.
-        for clip in loc.dir.glob(f"{glob.escape(stem)}_excerpt_*"):
+        clip_dirs = [loc.dir] + ([loc.files_dir] if loc.files_dir is not None else [])
+        for clip in (c for d in clip_dirs for c in d.glob(f"{glob.escape(stem)}_excerpt_*")):
             # Only this transcript's clips: the prefix also matches another
             # session named "<stem>_excerpt_..." and its .md and companions.
             if any(kind in ("excerpt", "excerpt_text") and nfc(owner) == nfc(stem)
@@ -1744,6 +1753,11 @@ def delete_transcript(transcript_id: int, data_dir: Optional[Path] = None,
     for path in companions:
         try:
             path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if loc.files_dir is not None:
+        try:
+            loc.files_dir.rmdir()  # only when empty: wisper's own folder for this id
         except OSError:
             pass
     return "deleted"
@@ -2358,25 +2372,22 @@ def rename_companions(transcript_id: int, old_stem: str, new_stem: str, *,
     r = file_registry.roots(data_dir=data_dir, output_dir=output_dir)
     kept: list[Path] = []
     for row in rows:
-        if row.kind == "transcript" or (row.root == "data" and row.kind != "audio"):
+        if row.kind == "transcript":
             continue
-        if row.root == "data":
-            # Audio kept in the data dir is named by id: a rename leaves it,
-            # and a move out of a campaign root brings it back beside the .md.
-            if dst_dir is None:
-                continue
-            target = audio_home(transcript_id, new_stem + row.path.suffix, dst_dir, r)
-            if _same_location(row.path, target, False):
-                continue
-        elif is_old(row.path.name):
-            tail = nfc(row.path.name)[len(old_stem):]
-            target = target_dir / (new_stem + tail)
+        if is_old(row.path.name):
+            name = new_stem + nfc(row.path.name)[len(old_stem):]
         elif dst_dir is not None:
-            target = dst_dir / row.path.name
+            name = row.path.name
         else:
             continue
-        if row.kind == "audio" and row.root != "data":
-            target = audio_home(transcript_id, target.name, target.parent, r)
+        if row.kind in file_registry.DETACHED_KINDS:
+            # Into the data dir under a campaign root, beside the .md otherwise.
+            target = companion_home(transcript_id, name, target_dir, r)
+        else:
+            target = target_dir / name
+        # Exact name: a case-only rename on a case-insensitive disk still moves.
+        if _dirs_equal(row.path.parent, target.parent, fold) and nfc(row.path.name) == nfc(name):
+            continue
         # A companion the user already moved along with the .md is re-pointed,
         # not moved (its source is gone and its target is already there).
         if dst_dir is not None and not os.path.lexists(row.path) and os.path.lexists(target):
@@ -2385,11 +2396,11 @@ def rename_companions(transcript_id: int, old_stem: str, new_stem: str, *,
             except (ValueError, sqlite3.Error, OSError):
                 pass
             continue
-        if target.parent == r.data / file_registry.TRANSCRIPT_AUDIO_DIR:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        _make_files_dir(target, r)
         result = file_registry.move(row, target, data_dir=data_dir, output_dir=output_dir)
         if result in ("conflict", "error"):
             kept.append(row.path)
+    _prune_files_dir(transcript_id, r)
     return kept
 
 
@@ -2653,7 +2664,9 @@ def read_sidecar(md_path: Path, data_dir: Optional[Path] = None) -> Optional[dic
     import numpy as np
 
     md_path = Path(md_path)
-    path = md_path.with_name(md_path.stem + SIDECAR_SUFFIX)
+    loc = locate_path(md_path, data_dir=data_dir)
+    path = (loc.companion(SIDECAR_SUFFIX) if loc is not None
+            else md_path.with_name(md_path.stem + SIDECAR_SUFFIX))
     if not path.exists():
         return None
     try:
@@ -2737,29 +2750,72 @@ def _audio_for(md_path: Path, conn: sqlite3.Connection, data_dir: Optional[Path]
     return None
 
 
-def audio_target(md_path: Path, *, data_dir: Optional[Path] = None,
-                 output_dir: Optional[Path] = None) -> Optional[Path]:
-    """Where a transcript's kept audio copy belongs. Never creates anything.
+def _transcript_files_dir(transcript_id: int, r: "file_registry.Roots") -> Path:
+    return r.data / file_registry.TRANSCRIPT_FILES_DIR / str(transcript_id)
 
-    ``<stem>.flac`` beside the ``.md``; for a ``.md`` under a campaign root,
-    ``<data>/transcript-audio/<transcript id>.flac`` instead, so no audio lands
-    in the user's vault. None for an unsafe stem, and for a ``.md`` under a
-    campaign root with no transcript row yet: the caller keeps no new audio
-    rather than write it beside the ``.md``.
+
+def _prune_files_dir(transcript_id: int, r: "file_registry.Roots") -> None:
+    """Remove ``<data>/transcript-files/<id>`` once nothing is left in it."""
+    try:
+        _transcript_files_dir(transcript_id, r).rmdir()
+    except OSError:
+        pass
+
+
+def _make_files_dir(target: Path, r: "file_registry.Roots") -> None:
+    """Create ``<data>/transcript-files/<id>`` before a file moves into it."""
+    if _dirs_equal(target.parent.parent, r.data / file_registry.TRANSCRIPT_FILES_DIR, False):
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+
+def companion_dir_for(md_path: Path, *, data_dir: Optional[Path] = None,
+                      output_dir: Optional[Path] = None) -> Optional[Path]:
+    """Where the transcript at ``md_path`` keeps its audio, ``_diar.json``,
+    excerpt clips, and ``.md.bak``. Never creates anything.
+
+    The ``.md``'s own folder; for a ``.md`` under a campaign root,
+    ``<data>/transcript-files/<transcript id>`` instead, so a vault holds only
+    Markdown. None for a ``.md`` under a campaign root with no transcript row
+    yet: the caller writes nothing rather than write it beside the ``.md``.
+    Decided by where the ``.md`` is, not by its row.
     """
     md_path = Path(md_path)
     output = Path(output_dir) if output_dir is not None else get_output_root()
     with db.connection(data_dir) as conn:
         r = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
-        # Decided by where the .md is, not by its row, so a missing row can
-        # never send the audio into the vault.
-        external = any(root == "campaign" for root, _rel in r.readings(md_path))
-        if external:
-            loc = locate_path(md_path, conn=conn, data_dir=data_dir, output_dir=output)
-            if loc is None:
-                return None
-            return r.data / file_registry.TRANSCRIPT_AUDIO_DIR / f"{loc.id}.flac"
-    return safe_path(md_path.stem, ".flac", md_path.parent)
+        if not _under_campaign_root(md_path.parent, r):
+            return md_path.parent
+        loc = locate_path(md_path, conn=conn, data_dir=data_dir, output_dir=output)
+        return None if loc is None else _transcript_files_dir(loc.id, r)
+
+
+def companion_target(md_path: Path, suffix: str, *, data_dir: Optional[Path] = None,
+                     output_dir: Optional[Path] = None) -> Optional[Path]:
+    """``<stem><suffix>`` in :func:`companion_dir_for`, or None (no place yet,
+    or an unsafe stem)."""
+    directory = companion_dir_for(md_path, data_dir=data_dir, output_dir=output_dir)
+    if directory is None:
+        return None
+    return safe_path(Path(md_path).stem, suffix, directory)
+
+
+def backup_target(md_path: Path, *, data_dir: Optional[Path] = None,
+                  output_dir: Optional[Path] = None) -> Path:
+    """Where a refine writes the transcript's ``.md.bak``: in
+    :func:`companion_dir_for` (created), else beside the ``.md``."""
+    target = companion_target(md_path, ".md.bak", data_dir=data_dir, output_dir=output_dir)
+    if target is None:
+        md_path = Path(md_path)
+        return md_path.with_suffix(md_path.suffix + ".bak")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def audio_target(md_path: Path, *, data_dir: Optional[Path] = None,
+                 output_dir: Optional[Path] = None) -> Optional[Path]:
+    """Where a transcript's kept audio copy belongs (``<stem>.flac`` in
+    :func:`companion_dir_for`). Never creates anything."""
+    return companion_target(md_path, ".flac", data_dir=data_dir, output_dir=output_dir)
 
 
 def _under_campaign_root(directory: Path, r: "file_registry.Roots") -> bool:
@@ -2767,14 +2823,14 @@ def _under_campaign_root(directory: Path, r: "file_registry.Roots") -> bool:
     return any(root == "campaign" for root, _rel in r.readings(Path(directory) / "x"))
 
 
-def audio_home(transcript_id: int, name: str, directory: Path,
-               r: "file_registry.Roots") -> Path:
-    """Where a transcript's audio file belongs when its ``.md`` is in
-    ``directory``: ``directory / name`` normally; for a campaign root,
-    ``<data>/transcript-audio/<transcript id><suffix of name>``. Used by every
-    move and rename so audio never lands in a vault."""
+def companion_home(transcript_id: int, name: str, directory: Path,
+                   r: "file_registry.Roots") -> Path:
+    """Where a non-Markdown companion called ``name`` belongs when its ``.md``
+    is in ``directory``: ``directory / name``, or for a campaign root
+    ``<data>/transcript-files/<transcript id>/<name>``. Every move and rename
+    uses it, so these files never land in a vault."""
     if _under_campaign_root(directory, r):
-        return r.data / file_registry.TRANSCRIPT_AUDIO_DIR / f"{transcript_id}{Path(name).suffix}"
+        return _transcript_files_dir(transcript_id, r) / name
     return Path(directory) / name
 
 
@@ -2852,9 +2908,10 @@ def write_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) ->
                 embeddings[str(label)] = arr
     audio: Optional[Path] = None
     if diar.get("input_path"):
-        # The audio copy must sit in the .md's own folder; the registry root is separate.
+        # The audio copy must sit in the transcript's companion folder (the
+        # .md's own, or its data-dir folder under a campaign root).
         loc_for_audio = locate_path(md_path, data_dir=data_dir, output_dir=output)
-        guard = loc_for_audio.dir if loc_for_audio is not None else md_path.parent
+        guard = loc_for_audio.companion_dir if loc_for_audio is not None else md_path.parent
         try:
             db.to_rel(Path(diar["input_path"]), guard)
             audio = Path(diar["input_path"])
@@ -2881,7 +2938,9 @@ def write_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) ->
                  None if emb is None else emb.tobytes(), None if emb is None else space),
             )
 
-    sidecar = md_path.with_name(md_path.stem + SIDECAR_SUFFIX)
+    r = file_registry.roots(data_dir=data_dir, output_dir=output)
+    sidecar = companion_home(tid, md_path.stem + SIDECAR_SUFFIX, md_path.parent, r)
+    _make_files_dir(sidecar, r)
     atomic_write_text(
         sidecar,
         json.dumps({"diarization_segments": diar.get("diarization_segments") or []}, indent=2),

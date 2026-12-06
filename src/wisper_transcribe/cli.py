@@ -1989,7 +1989,8 @@ def refine(transcript: Path, tasks_raw: str, provider: Optional[str],
                    f"A backup {transcript.name}.bak will be created first.")
         return
 
-    backup = transcript.with_suffix(transcript.suffix + ".bak")
+    from .transcript_store import backup_target
+    backup = backup_target(transcript)
     atomic_write_text(backup, original)
     file_registry.add_if_owned(
         backup, kind="backup", owner=file_registry.Owner.for_path(transcript))
@@ -2084,7 +2085,8 @@ def summarize(transcript: Path, provider: Optional[str], model: Optional[str],
             refined_md, applied_edits = current_md, []
 
         if applied_edits and refined_md != current_md:
-            backup = transcript.with_suffix(transcript.suffix + ".bak")
+            from .transcript_store import backup_target
+            backup = backup_target(transcript)
             atomic_write_text(backup, current_md)
             file_registry.add_if_owned(
                 backup, kind="backup", owner=file_registry.Owner.for_path(transcript))

@@ -586,7 +586,8 @@ async def enroll_form(request: Request, job_id: str) -> Response:
     import re as _re
     speaker_excerpt_texts: dict[str, str] = {}
     if job.output_path:
-        out_dir = Path(job.output_path).parent
+        from wisper_transcribe.web.enroll_shared import clip_dir
+        out_dir = clip_dir(Path(job.output_path))
         stem = Path(job.output_path).stem
         for speaker_name in speakers_in_transcript:
             safe_label = _re.sub(r"[^\w\-]", "_", speaker_name)
@@ -640,10 +641,10 @@ async def speaker_excerpt(request: Request, job_id: str, speaker_name: str) -> R
     # transcript-centric excerpt route serves clips after a restart.
     if job is not None and job.output_path and (not clip_path or not Path(clip_path).exists()):
         # Shared lookup + CodeQL guard (also used by the transcript wizard).
-        from wisper_transcribe.web.enroll_shared import find_excerpt_clip
+        from wisper_transcribe.web.enroll_shared import clip_dir, find_excerpt_clip
 
         found = find_excerpt_clip(
-            Path(job.output_path).parent, Path(job.output_path).stem, [speaker_name]
+            clip_dir(Path(job.output_path)), Path(job.output_path).stem, [speaker_name]
         )
         if found is not None:
             clip_path = str(found)

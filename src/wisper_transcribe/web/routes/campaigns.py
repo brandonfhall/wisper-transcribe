@@ -1,7 +1,6 @@
 """Campaigns route — manage per-campaign speaker rosters."""
 from __future__ import annotations
 
-import os
 import re
 from typing import Annotated, Optional
 
@@ -284,16 +283,13 @@ async def campaign_folder_set(
         target, sub, create = None, None, False
     else:
         index = _pick_index(root)
-        here = resolve_pick(index, path) if index is not None else None
+        new_folder = new_folder.strip()
+        if new_folder and not valid_subfolder(new_folder):
+            return error_redirect(back, "invalid_subfolder")
+        here = resolve_pick(index, path, new_folder) if index is not None else None
         if here is None:
             return error_redirect(back, "bad_pick")
-        create = False
-        new_folder = new_folder.strip()
-        if new_folder:
-            if not valid_subfolder(new_folder):
-                return error_redirect(back, "invalid_subfolder")
-            here = here / os.path.basename(new_folder)
-            create = True
+        create = bool(new_folder)
         sub = subfolder.strip() or None
         if sub is not None and not valid_subfolder(sub):
             return error_redirect(back, "invalid_subfolder")
