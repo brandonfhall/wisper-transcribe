@@ -51,6 +51,51 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 ---
 
+## Campaign folder per campaign (external roots)
+
+**Goal:** a campaign can live anywhere, typically inside an Obsidian vault next to the user's hand-written notes (`<vault>/TTRPG/<system>/<campaign>/`). wisper writes only into a dedicated subfolder there (`<campaign root>/Transcripts/`), so its files and the user's notes never mix. Campaigns without a root keep today's layout (`<output root>/<folder>/`).
+
+### Today
+
+- A campaign's folder is always `<output root>/<campaigns.folder>`; `folder` is a single name (no separators, CHECKed in the schema). `folder_claimed` marks folders wisper created or found empty, and an unclaimed folder is never read, written, or deleted.
+- Every stored path is relative to one of two roots: `files.root IN ('output', 'data')` with `rel_path` POSIX-relative (`db.to_rel`/`from_rel`). `transcripts` has no path column; a transcript's directory is derived from its campaign.
+- Path resolution is centralized: `transcript_store.expected_dir()`, `dir_campaign()`, `transcript_dirs()` (what reconcile/sync scan), `campaign_folders.ensure_folder()`, `journal.journal_path()`, `campaign_digest.*_path()`, `file_registry._root_dir()`. About 80 call sites reach `get_output_root()`, most through these helpers.
+- Symlinks/junctions don't work as a shortcut: `db.to_rel` takes `realpath` of both sides, so a file under a junction pointing outside the output root fails "not under root".
+
+### Proposed design
+
+1. **Schema (new migration):** `campaigns.root_path TEXT NULL`, an absolute path to the campaign root, and `campaigns.subfolder TEXT NOT NULL DEFAULT 'Transcripts'` with the same name CHECK as `folder`. Add `'campaign'` to `files.root` (a `files` rebuild like v12/v14/v15); a `root = 'campaign'` row's `rel_path` is relative to `<root_path>/<subfolder>` of its owner's campaign. `NULL` root_path = today's behaviour, so no existing row changes.
+2. **One resolver.** `campaign_folders.campaign_dir(campaign_id) -> Path` returns `<root_path>/<subfolder>` or `<output root>/<folder>`. `expected_dir`, `dir_campaign`, `transcript_dirs`, `journal_path`, digest paths, and `file_registry._root_dir` (which gains the campaign lookup for `root = 'campaign'`) all go through it. Search index, reconcile, sync, and storage trim then follow without their own changes beyond using it.
+3. **Claim rule unchanged, applied to the subfolder.** wisper claims `<root>/Transcripts` when it's absent, empty, or wisper-only; it never touches anything else in the campaign root. The root itself must already exist (wisper never creates it).
+4. **Unavailable, not missing.** A root that isn't there (drive unplugged, OneDrive offline, path only valid on the host) makes that campaign *unavailable*: its transcripts aren't flagged MISSING, nothing is recreated, writes to it are refused ("campaign folder unavailable"). Same semantics the output root has today.
+5. **Validation when setting a root:** absolute, exists, is a directory, not inside the data dir, not inside the output root, not inside/containing another campaign's root, and the subfolder is claimable. Compared with `realpath` + case-fold, as `_dirs_equal` does.
+6. **Moving a campaign to a new root** reuses the folder-rename machinery (`rename_campaign`'s `folder_pending` crash-safety): mark pending → copy each registered file through a verified temp (roots can be different volumes, like `adopt_legacy_journal`) → rewrite `files` rows to `root = 'campaign'` in one transaction → delete the old copies. An open file blocks the move as it does today ("Folder renames to finish"). Setting the root back to empty moves everything back to `<output root>/<folder>`.
+7. **Setting it:** `wisper campaigns set-folder <slug> <path> [--subfolder NAME]` and `--clear`. The web Campaign page shows the folder and its state.
+
+### Decisions needed
+
+- **Web UI for setting the path.** `.claude/rules/web-security.md` forbids accepting file paths from form data. Options: (a) **CLI only**, web shows read-only (recommended for v1); (b) an allowlist setting (`campaign_roots = [...]`, CLI/config only) and the web form picks a relative subpath under one of them, validated with `basename` + `abspath/startswith`; (c) a server-side folder browser limited to the allowlist.
+- **Where the journal, combined summary, and recaps go.** (a) in `Transcripts/` with everything else (recommended: one claimed folder, claim rule unchanged); (b) at the campaign root so they sit beside the user's notes in Obsidian, which means wisper writes named files into a folder it doesn't own.
+- **Audio copies (`<stem>.flac`, ~100+ MB per session) in a synced vault.** (a) keep them beside the transcript as today; (b) store an external-root campaign's audio under the data dir (`files.root = 'data'`) so the vault holds only text (recommended for OneDrive/iCloud vaults); (c) per-campaign setting.
+- **Subfolder name:** fixed `Transcripts`, or per-campaign `--subfolder` (proposed above).
+- **Docker:** a host path stored in `root_path` doesn't exist in the container. (a) document "mount the vault at the same path" and treat a missing root as unavailable (recommended); (b) a per-runtime path map.
+- **Moving a session between an external-root campaign and another campaign** crosses roots and maybe volumes: same copy-verify-delete as the root move. Confirm that's acceptable rather than refusing cross-root moves in v1.
+
+### Risks to test
+
+- OneDrive Files On-Demand placeholders: `stat()` works without downloading, reads hydrate the file. Reconcile compares size+mtime only, so check that sync doesn't rewrite mtimes and make every transcript "changed".
+- Sync clients hold files open briefly: rename/move retries exist for Windows locks; cover the external root in those tests.
+- Case-insensitive/NFC comparisons across two roots on different filesystems (`_fold` is per-root today).
+- `SCHEMA_FROZEN = False` while the migration is unmerged; test against copies with `WISPER_DATA_DIR` and `WISPER_OUTPUT_DIR`.
+
+### Phases
+
+1. Migration + `campaign_dir()` resolver + unavailable state; every path helper routed through it; no way to set a root yet (all campaigns behave as today). Tests: schema, resolver, unchanged behaviour.
+2. `wisper campaigns set-folder` with validation, the root move (both directions), reconcile/sync/search over external roots, Campaign page display. Tests with two tmp roots, cross-volume copy mocked.
+3. Whatever the decisions above add (allowlist/web form, audio placement, digest placement), docs (`docs/configuration.md`, `docs/scenarios.md` "Keep a campaign in my Obsidian vault", `docs/cli-reference.md`, `docs/web-ui.md`), and a manual check on a real OneDrive vault.
+
+---
+
 ## Forced word alignment — follow-ups
 
 Design in `architecture.md` ("Forced word alignment"). The `forced_alignment = auto` default rests on spot-check evidence, not a full labelled set: on a 2 h episode, aligned and unaligned runs disagreed on 155 of 20,675 words; one-word "islands" inside another speaker's run were 10 (unaligned) vs 3 (aligned); 4 of 4 hand-checked disputed words were right with alignment.
