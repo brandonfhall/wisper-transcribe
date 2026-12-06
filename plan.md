@@ -70,16 +70,17 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 4. **Unavailable, not missing.** A root that isn't there (drive unplugged, OneDrive offline, path only valid on the host) makes that campaign *unavailable*: its transcripts aren't flagged MISSING, nothing is recreated, writes to it are refused ("campaign folder unavailable"). Same semantics the output root has today.
 5. **Validation when setting a root:** absolute, exists, is a directory, not inside the data dir, not inside the output root, not inside/containing another campaign's root, and the subfolder is claimable. Compared with `realpath` + case-fold, as `_dirs_equal` does.
 6. **Moving a campaign to a new root** reuses the folder-rename machinery (`rename_campaign`'s `folder_pending` crash-safety): mark pending → copy each registered file through a verified temp (roots can be different volumes, like `adopt_legacy_journal`) → rewrite `files` rows to `root = 'campaign'` in one transaction → delete the old copies. An open file blocks the move as it does today ("Folder renames to finish"). Setting the root back to empty moves everything back to `<output root>/<folder>`.
-7. **Setting it:** `wisper campaigns set-folder <slug> <path> [--subfolder NAME]` and `--clear`. The web Campaign page shows the folder and its state.
+7. **Setting it:** `wisper campaigns set-folder <slug> <path> [--subfolder NAME]` and `--clear`, plus the web picker below.
 
-### Decisions needed
+### Decisions (settled)
 
-- **Web UI for setting the path.** `.claude/rules/web-security.md` forbids accepting file paths from form data. Options: (a) **CLI only**, web shows read-only (recommended for v1); (b) an allowlist setting (`campaign_roots = [...]`, CLI/config only) and the web form picks a relative subpath under one of them, validated with `basename` + `abspath/startswith`; (c) a server-side folder browser limited to the allowlist.
-- **Where the journal, combined summary, and recaps go.** (a) in `Transcripts/` with everything else (recommended: one claimed folder, claim rule unchanged); (b) at the campaign root so they sit beside the user's notes in Obsidian, which means wisper writes named files into a folder it doesn't own.
-- **Audio copies (`<stem>.flac`, ~100+ MB per session) in a synced vault.** (a) keep them beside the transcript as today; (b) store an external-root campaign's audio under the data dir (`files.root = 'data'`) so the vault holds only text (recommended for OneDrive/iCloud vaults); (c) per-campaign setting.
-- **Subfolder name:** fixed `Transcripts`, or per-campaign `--subfolder` (proposed above).
-- **Docker:** a host path stored in `root_path` doesn't exist in the container. (a) document "mount the vault at the same path" and treat a missing root as unavailable (recommended); (b) a per-runtime path map.
-- **Moving a session between an external-root campaign and another campaign** crosses roots and maybe volumes: same copy-verify-delete as the root move. Confirm that's acceptable rather than refusing cross-root moves in v1.
+- **Setting the path: allowlist + web picker.** A `campaign_roots` setting lists allowed parent folders (e.g. the vault). It is set only through the CLI/config (`wisper config set campaign_roots ...`), never through a web form. The Campaign page offers a picker: choose one allowed root by index, then a subfolder under it. The server resolves it with `os.path.basename` per component + `abspath/startswith(root + os.sep)` (per `.claude/rules/web-security.md`), so no absolute path is ever accepted from form data. The CLI `set-folder` accepts any path that passes validation, also outside the allowlist. Tests in `tests/test_path_traversal.py` (null bytes, `..`, separators, an index out of range, a root removed from the allowlist).
+- **Journal, combined summary, recaps: in the subfolder** with everything else. wisper never writes outside `<root>/<subfolder>`; the claim rule is unchanged.
+- **Audio stays in the data dir** for an external-root campaign: `<data>/campaign-audio/<campaign id>/<stem>.flac` (`files.root = 'data'`, still a transcript-owned `audio` row), so a synced vault holds only text. `transcript_store.audio_path()` resolves it; playback is unchanged. Default-layout campaigns keep audio beside the transcript. Moving a session between the two layouts moves its audio accordingly.
+- **Subfolder: `Transcripts` by default, changeable** per campaign (`--subfolder`, and on the picker). Changing it is a folder move like a root change.
+- **Docker: mount the vault; otherwise unavailable.** `docs/docker.md` explains mounting the vault at the same path the host uses (or setting the root from inside the container). A root that doesn't exist reads as unavailable and nothing is deleted, recreated, or flagged missing.
+- **Moves across roots: copy, verify, delete,** for a session moving between any two campaigns and for a whole campaign changing root. One code path for both.
+- **Existing sessions move with the campaign.** `set-folder` (CLI or web) moves the campaign's registered transcripts, summaries, sidecars, clips, backups, and journal into `<root>/<subfolder>`, keeping campaign order, speaker names, and journal entries. Audio moves into the data dir per the audio decision.
 
 ### Risks to test
 
@@ -90,9 +91,9 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 ### Phases
 
-1. Migration + `campaign_dir()` resolver + unavailable state; every path helper routed through it; no way to set a root yet (all campaigns behave as today). Tests: schema, resolver, unchanged behaviour.
-2. `wisper campaigns set-folder` with validation, the root move (both directions), reconcile/sync/search over external roots, Campaign page display. Tests with two tmp roots, cross-volume copy mocked.
-3. Whatever the decisions above add (allowlist/web form, audio placement, digest placement), docs (`docs/configuration.md`, `docs/scenarios.md` "Keep a campaign in my Obsidian vault", `docs/cli-reference.md`, `docs/web-ui.md`), and a manual check on a real OneDrive vault.
+1. Migration (`root_path`, `subfolder`, `files.root = 'campaign'`, the `campaign-audio` data path) + `campaign_dir()` resolver + unavailable state; every path helper routed through it; no way to set a root yet (all campaigns behave as today). Tests: schema, resolver, unchanged behaviour.
+2. `wisper campaigns set-folder` with validation; the copy-verify-delete move for a campaign root change (both directions, including audio into/out of the data dir) and for a session moving across roots; reconcile/sync/search over external roots. Tests with two tmp roots, cross-volume copy mocked.
+3. `campaign_roots` setting and the Campaign page picker (path-traversal tests), the folder and its state on the Campaign page, docs (`docs/configuration.md`, `docs/scenarios.md` "Keep a campaign in my Obsidian vault", `docs/cli-reference.md`, `docs/web-ui.md`, `docs/docker.md`), and a manual check on a real OneDrive vault.
 
 ---
 
