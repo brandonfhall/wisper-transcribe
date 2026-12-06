@@ -51,7 +51,7 @@ src/wisper_transcribe/
 ├── models.py            Dataclasses shared across modules (segments, profiles, campaigns, recordings, LLM results)
 ├── campaign_manager.py  Campaign CRUD, rosters, Discord ID binding, transcript association and order (tables campaigns, campaign_members; a transcript's `campaign_id`/`position`)
 ├── campaign_folders.py  Campaign folder names, `check_available`, claiming a folder (`ensure_folder`), `rename_campaign`/`finish_folder_rename`, reserved-name and clutter checks; where a campaign's folder is (`folder_path`, `campaign_dir`: `<output root>/<folder>`, or `<root_path>/<subfolder>` for a campaign root)
-├── campaign_roots.py    Setting a campaign's root (`set_root`, `validate_root`): the copy-verify-delete move of its files, `finish_pending_root_moves` at startup, and `describe()` for the folder's state
+├── campaign_roots.py    Setting a campaign's root (`set_root`, `validate_root`): the copy-verify-delete move of its files, `finish_pending_root_moves` at startup, `describe()` for the folder's state, and the web picker's `resolve_pick`/`list_subfolders`
 ├── storage_trim.py      `wisper storage trim`: plan() reads, apply() moves sessions into campaign folders, converts audio and legacy recording WAVs to FLAC, and deletes redundant copies (see "Storage trim")
 ├── recording_manager.py Recording CRUD, segment manifest, markers, crash recovery, denoised listening copy (ensure_listen_copy/start_listen_copy)
 ├── refine.py            LLM vocabulary correction + unknown-speaker suggestions
@@ -617,6 +617,17 @@ else under `root_path` is the user's and is never read, scanned, or written.
   `finish_pending_renames` at startup and in the scanning CLI commands),
   which re-runs the move (a copy already in place with the same contents is
   kept) or rolls it back when the new root is gone.
+- **The web picker never takes a path.** `GET/POST /campaigns/{slug}/folder`
+  take an index into `campaign_roots` (`config.get_campaign_roots`, set only
+  from the CLI or `config.toml`) and folder names joined by `/`.
+  `campaign_roots.resolve_pick` puts each name through `os.path.basename` and
+  `valid_subfolder` (no separators, `..`, null bytes, leading dots, or device
+  names), checks the joined path with `abspath`/`startswith`, and checks the
+  `realpath` too, so a link or junction can't lead out. `list_subfolders`
+  returns folder names only (no files, dot folders, links, or junctions),
+  capped at `PICK_LIMIT`. A new folder named in the form is one more checked
+  name, created by `set_root(create=True)`. Refusals redirect with
+  `set_root`'s status as the error code.
 - **Files cross volumes by copying.** `file_registry.move_file` renames, and
   on `EXDEV`/`ERROR_NOT_SAME_DEVICE` copies, verifies, and deletes.
   `file_registry.move` (every session move and rename) uses it, so a session
@@ -749,7 +760,7 @@ Full-text search over every transcript and its `.summary.md`. The index is deriv
 - **Snippets** are rebuilt from the current file by `block_idx`, after checking its stat against the state row (and again after the read). Each piece of text is HTML-escaped and only the `<mark>` tags are markup. Highlighting is approximate: porter can't be reproduced in Python, so each query word is matched by prefix after dropping `-ing`, `-es`, `-ed`, or `-s`. A hit with nothing highlighted is acceptable.
 
 ### Config keys
-`model`, `language`, `device`, `compute_type`, `vad_filter`, `timestamps`, `similarity_threshold`, `min_speakers`, `max_speakers`, `hf_token`, `hotwords`, `use_mlx`, `forced_alignment`, `parallel_stages`, `ml_worker`, `denoise_playback`, `denoise_filter`, `llm_provider`, `llm_model`, `llm_endpoint`, `llm_temperature`, `anthropic_api_key`, `openai_api_key`, `google_api_key`, `ollama_cloud_api_key`, `discord_bot_token`, `discord_default_guild`, `discord_default_channel`, `discord_presets`, `output_dir`.
+`model`, `language`, `device`, `compute_type`, `vad_filter`, `timestamps`, `similarity_threshold`, `min_speakers`, `max_speakers`, `hf_token`, `hotwords`, `use_mlx`, `forced_alignment`, `parallel_stages`, `ml_worker`, `denoise_playback`, `denoise_filter`, `llm_provider`, `llm_model`, `llm_endpoint`, `llm_temperature`, `anthropic_api_key`, `openai_api_key`, `google_api_key`, `ollama_cloud_api_key`, `discord_bot_token`, `discord_default_guild`, `discord_default_channel`, `discord_presets`, `output_dir`, `campaign_roots`.
 
 `default_mic_profile_key` is also stored, written by the Record page (not in `DEFAULTS`, so not settable via `config set`).
 

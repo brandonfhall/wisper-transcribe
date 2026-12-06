@@ -414,6 +414,69 @@ def finish_pending_root_moves(data_dir: Optional[Path] = None,
             log.exception("Could not finish the folder move for campaign %s", campaign_id)
 
 
+#: The most folders the picker lists at one level.
+PICK_LIMIT = 500
+
+
+def _within(path: str, base: str) -> bool:
+    base = base.rstrip(os.sep)
+    return path == base or path.startswith(base + os.sep)
+
+
+def resolve_pick(index: int, rel: str, *, roots: Optional[list[Path]] = None) -> Optional[Path]:
+    """The folder the web picker means: allowed root number ``index``
+    (``config.get_campaign_roots``) and ``rel``, folder names joined by ``/``.
+
+    None for an index out of range, an allowed root that isn't there, or any
+    name that isn't a plain, visible folder name (``..``, a separator, a null
+    byte, a leading dot), or a path that leads outside the allowed root,
+    through a link or junction too. Every name passes ``os.path.basename``
+    and the joined path is checked with ``abspath``/``startswith``.
+    """
+    from .config import get_campaign_roots
+
+    allowed = roots if roots is not None else get_campaign_roots()
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(allowed):
+        return None
+    base = os.path.abspath(str(allowed[index]))
+    if not os.path.isdir(base):
+        return None
+    current = base
+    for part in (rel.split("/") if rel else []):
+        safe = os.path.basename(part)
+        if safe != part or not valid_subfolder(safe):
+            return None
+        candidate = os.path.abspath(os.path.join(current, safe))
+        if not _within(candidate, base) or candidate == base.rstrip(os.sep):
+            return None
+        current = candidate
+    if not os.path.isdir(current):
+        return None
+    if not _within(os.path.realpath(current), os.path.realpath(base)):
+        return None
+    return Path(current)
+
+
+def list_subfolders(path: Path) -> list[str]:
+    """The plain folders directly in ``path``, sorted: no files, hidden
+    (dot) folders, links, junctions, or names the picker would refuse."""
+    names = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if (entry.is_symlink() or entry.is_junction()
+                            or not entry.is_dir(follow_symlinks=False)):
+                        continue
+                except OSError:
+                    continue
+                if valid_subfolder(entry.name):
+                    names.append(entry.name)
+    except OSError:
+        return []
+    return sorted(names, key=str.casefold)[:PICK_LIMIT]
+
+
 def describe(slug: str, *, data_dir: Optional[Path] = None,
              output_dir: Optional[Path] = None) -> dict:
     """The campaign's folder and its state, for display: ``folder`` (path),
@@ -437,6 +500,6 @@ def describe(slug: str, *, data_dir: Optional[Path] = None,
             "state": state}
 
 
-__all__ = ["DEFAULT_SUBFOLDER", "ROOT_ERROR_MESSAGES", "RootError", "RootMove", "describe",
-           "finish_pending_root_moves", "normalize_root", "set_root", "valid_subfolder",
-           "validate_root"]
+__all__ = ["DEFAULT_SUBFOLDER", "PICK_LIMIT", "ROOT_ERROR_MESSAGES", "RootError", "RootMove",
+           "describe", "finish_pending_root_moves", "list_subfolders", "normalize_root",
+           "resolve_pick", "set_root", "valid_subfolder", "validate_root"]

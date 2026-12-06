@@ -713,3 +713,120 @@ def test_cli_set_folder_reports_a_refusal(out, tmp_path):
     assert "doesn't exist" in result.output
     result = runner.invoke(main, ["campaigns", "set-folder", "the-game"])
     assert result.exit_code != 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: the campaign_roots setting and the web picker
+# ---------------------------------------------------------------------------
+
+def _allow(*roots: Path) -> None:
+    from wisper_transcribe.config import load_config, save_config
+
+    cfg = load_config()
+    cfg["campaign_roots"] = [str(r) for r in roots]
+    save_config(cfg)
+
+
+def test_get_campaign_roots_drops_blank_and_relative_entries(tmp_path):
+    from wisper_transcribe.config import get_campaign_roots
+
+    assert get_campaign_roots({"campaign_roots": [str(tmp_path), "", "relative"]}) == [tmp_path]
+    assert get_campaign_roots({"campaign_roots": []}) == []
+    assert get_campaign_roots({}) == []
+
+
+def test_cli_config_set_campaign_roots_splits_like_path(tmp_path):
+    import os
+
+    from click.testing import CliRunner
+
+    from wisper_transcribe.cli import main
+    from wisper_transcribe.config import get_campaign_roots
+
+    a, b = tmp_path / "A, with comma", tmp_path / "B"
+    result = CliRunner().invoke(main, ["config", "set", "campaign_roots",
+                                       f"{a}{os.pathsep}{b}"])
+    assert result.exit_code == 0, result.output
+    assert get_campaign_roots() == [a, b]
+
+
+def test_list_subfolders_hides_files_and_dot_folders(tmp_path):
+    (tmp_path / "b").mkdir()
+    (tmp_path / "A").mkdir()
+    (tmp_path / ".obsidian").mkdir()
+    (tmp_path / "note.md").write_text("x", encoding="utf-8")
+    assert cr.list_subfolders(tmp_path) == ["A", "b"]
+
+
+def test_picker_browses_and_moves_the_campaign(tmp_path, out):
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    allowed = tmp_path / "Vault"
+    (allowed / "TTRPG" / ".obsidian").mkdir(parents=True)
+    (allowed / "TTRPG" / "Draw Steel").mkdir()
+    _allow(allowed)
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    tid = _session(out / "The Game", "Session 1")
+    client = TestClient(create_app())
+
+    page = client.get("/campaigns/the-game/folder")
+    assert page.status_code == 200 and str(allowed) in page.text
+    page = client.get("/campaigns/the-game/folder", params={"root": "0", "path": "TTRPG"})
+    assert "Draw Steel/" in page.text and ".obsidian" not in page.text
+
+    resp = client.post("/campaigns/the-game/folder",
+                       data={"root": "0", "path": "TTRPG/Draw Steel", "new_folder": "The Game",
+                             "subfolder": "Transcripts"},
+                       follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/campaigns/the-game?folder=moved"
+    target = allowed / "TTRPG" / "Draw Steel" / "The Game" / "Transcripts"
+    assert cf.campaign_dir(cid) == target
+    assert ts.locate(tid).md == target / "Session 1.md"
+    assert "Transcripts" in client.get("/campaigns/the-game").text
+
+    resp = client.post("/campaigns/the-game/folder", data={"clear": "1"},
+                       follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game?folder=moved"
+    assert cf.campaign_dir(cid) == out / "The Game"
+
+
+def test_picker_reports_a_refused_move(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    allowed = tmp_path / "Vault"
+    (allowed / "Transcripts").mkdir(parents=True)
+    (allowed / "Transcripts" / "mine.md").write_text("x", encoding="utf-8")
+    _allow(allowed)
+    _seed.seed_campaign("The Game", claimed=True)
+    client = TestClient(create_app())
+    resp = client.post("/campaigns/the-game/folder", data={"root": "0", "path": ""},
+                       follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=subfolder_taken"
+    page = client.get(resp.headers["location"])
+    assert "already holds files" in page.text
+
+
+def test_picker_without_campaign_roots_explains_the_setting(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    _seed.seed_campaign("The Game", claimed=True)
+    page = TestClient(create_app()).get("/campaigns/the-game/folder")
+    assert "wisper config set campaign_roots" in page.text
+
+
+def test_new_campaign_can_go_straight_to_the_picker():
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    resp = TestClient(create_app()).post("/campaigns", data={"display_name": "New Game",
+                                                             "choose_folder": "1"},
+                                         follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/new-game/folder"

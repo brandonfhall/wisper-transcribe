@@ -582,6 +582,11 @@ def config_set(key: str, value: str):
         coerced = int(value)
     elif isinstance(schema_value, float):
         coerced = float(value)
+    elif key == "campaign_roots":
+        # Folders, separated like PATH (";" on Windows, ":" elsewhere): a
+        # folder name may contain a comma. Stored absolute.
+        coerced = [str(Path(p.strip()).expanduser().resolve())
+                   for p in value.split(os.pathsep) if p.strip()]
     elif isinstance(schema_value, list):
         # Accept comma-separated input: "Kyra, Golarion, Zeldris" → ["Kyra", "Golarion", "Zeldris"]
         coerced = [w.strip() for w in value.split(",") if w.strip()]

@@ -50,6 +50,7 @@ Stored in `config.toml`. View with `wisper config show`, change with `wisper con
 | `discord_default_guild` / `discord_default_channel` | — | Used when `record start` gets no `--guild`/`--voice-channel`/`--preset` |
 | `discord_presets` | `[]` | Saved guild/channel pairs; manage with `wisper config discord-presets` |
 | `output_dir` | — | Transcripts folder. Blank = `output/` in the data directory. `wisper config set` stores it as an absolute path; env `WISPER_OUTPUT_DIR` takes precedence |
+| `campaign_roots` | — | Folders the web UI may place a campaign's folder under, such as your Obsidian vault. Set it with `wisper config set campaign_roots "<folder>"`; separate several with `;` on Windows or `:` on macOS/Linux. Stored as absolute paths. The web UI can't change it. `wisper campaigns set-folder` accepts any folder, listed here or not. See [Keep a campaign in my Obsidian vault](scenarios.md#keep-a-campaign-in-my-obsidian-vault) |
 
 ---
 

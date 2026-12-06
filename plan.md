@@ -53,35 +53,17 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 ## Campaign folder per campaign (external roots)
 
-**Goal:** a campaign can live anywhere, typically inside an Obsidian vault next to the user's hand-written notes (`<vault>/TTRPG/<system>/<campaign>/`). wisper writes only into a dedicated subfolder there (`<campaign root>/Transcripts/`), so its files and the user's notes never mix. Campaigns without a root keep today's layout (`<output root>/<folder>/`).
-
-### Built (phases 1–2)
-
-Schema v16, the resolver, data-dir audio, the unavailable state, `wisper campaigns set-folder` (`campaign_roots.set_root`: validation and the copy-verify-delete move, finished or rolled back at startup), cross-volume session moves, and the folder's state in `wisper campaigns show`. See architecture.md "Campaign roots" and docs/cli-reference.md.
-
-### Remaining (phase 3)
-
-- **`campaign_roots` setting:** a list of allowed parent folders (e.g. the vault), set only through the CLI/config (`wisper config set campaign_roots ...`), never a web form.
-- **Web picker** on the New campaign form (optional) and the Campaign page. It chooses one allowed root by index, then browses existing subfolders one level at a time (a listing endpoint returns a level's directory names, never files, hidden folders, or anything outside the root), with a box to name a new folder at the current level. The server resolves each component with `os.path.basename` + `abspath/startswith(root + os.sep)` (`.claude/rules/web-security.md`); no absolute path is accepted from form data. A root picked under an allowed root may be created (`set_root(create=True)`), missing parents included, never above the allowed root; the CLI path must already exist. Submits `set_root` as a job-free request (it holds `_LOCATION_LOCK` and is refused while a job holds the campaign).
-- **Tests** in `tests/test_path_traversal.py`: null bytes, `..`, separators, an index out of range, a root removed from the allowlist, a symlink/junction leading outside the root.
-- **Campaign page:** the folder path and its state (`campaign_roots.describe`: ok, unavailable, missing, pending, unclaimed).
-- **Docs:** `docs/configuration.md` (`campaign_roots`), `docs/scenarios.md` "Keep a campaign in my Obsidian vault", `docs/web-ui.md`, `docs/docker.md` (mount the vault at the same path, else unavailable).
-- **Manual check** on a real OneDrive vault.
+Built on `feat/campaign-folder-roots` (schema v16, `wisper campaigns set-folder`, the `campaign_roots` setting and the web picker); see architecture.md "Campaign roots" and docs/scenarios.md "Keep a campaign in my Obsidian vault". Waiting on the user's manual test before the PR; v16 stays unfrozen (`SCHEMA_FROZEN = False`) until then, so test against copies with `WISPER_DATA_DIR` and `WISPER_OUTPUT_DIR`.
 
 ### Open
 
 - **Excerpt clips in the vault.** The per-speaker `<stem>_excerpt_<label>.mp3`/`.txt`, `_diar.json`, and `.md.bak` still sit beside the transcript, so they appear in the vault's `Transcripts` folder (and Obsidian's file explorer). Moving them to the data dir means v16 CHECKs, `jobs._extract_speaker_excerpts`, `enroll_shared.find_excerpt_clip`, the wizard's paths, the delete glob, and the registry scan. Ask before building.
 
-### Risks to test
+### Risks to test (manual, on a real OneDrive vault)
 
 - OneDrive Files On-Demand placeholders: `stat()` works without downloading, reads hydrate the file. Reconcile compares size+mtime only, so check that sync doesn't rewrite mtimes and make every transcript "changed". The root move copies with `copystat`, so mtimes survive the move.
 - Sync clients hold files open briefly: an old copy that can't be deleted after a move is reported (`RootMove.kept`) and left for Needs attention.
 - Case-insensitive/NFC comparisons across two roots on different filesystems (`_fold` is per root).
-- `SCHEMA_FROZEN = False` while the migration is unmerged; test against copies with `WISPER_DATA_DIR` and `WISPER_OUTPUT_DIR`.
-
-### Delivery
-
-Each phase is a commit on `feat/campaign-folder-roots`, pushed; one PR after the user has tested. The migration stays unfrozen until then.
 
 ---
 
