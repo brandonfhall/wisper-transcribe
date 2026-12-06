@@ -1404,6 +1404,59 @@ def test_llm_job_error_is_generic(tmp_path):
     assert job.error == "Post-processing failed — see server logs"
 
 
+class _UnavailableClient:
+    """An LLM client whose every call fails as a rejected key or dead server does."""
+    provider = "fake"
+    model = "fake-model"
+
+    def complete(self, system, user):
+        from wisper_transcribe.llm.errors import LLMUnavailableError
+        raise LLMUnavailableError("401 Unauthorized")
+
+    complete_json = lambda self, system, user, schema: self.complete(system, user)  # noqa: E731
+
+
+@pytest.mark.parametrize("job_type", ["summarize", "refine"])
+def test_standalone_llm_job_fails_when_provider_unavailable(tmp_path, job_type):
+    """A key the provider rejects fails the job instead of completing it."""
+    from wisper_transcribe.web.jobs import FAILED, LLM_UNAVAILABLE_ERROR, JobQueue
+
+    q = JobQueue()
+    md = tmp_path / "t.md"
+    md.write_text("**Alice:** Kira went north.\n", encoding="utf-8")
+    job = _make_failed_job(job_type, None, llm_transcript_path=str(md))
+
+    with patch("wisper_transcribe.llm.get_client", return_value=_UnavailableClient()), \
+         patch("wisper_transcribe.speaker_manager.load_profiles", return_value={}), \
+         patch("wisper_transcribe.config.load_config",
+               return_value={"llm_provider": "ollama", "hotwords": ["Kyra"]}):
+        with pytest.raises(Exception):
+            q._run_job(job)
+
+    assert job.status == FAILED
+    assert job.error == LLM_UNAVAILABLE_ERROR
+    assert not (tmp_path / "t.summary.md").exists()
+
+
+def test_post_process_soft_fails_when_provider_unavailable(tmp_path):
+    """Chained after a transcription, a provider failure is logged and the
+    step skipped: the transcript is already saved."""
+    from wisper_transcribe.web.jobs import JobQueue
+
+    q = JobQueue()
+    md = tmp_path / "t.md"
+    md.write_text("**Alice:** hello\n", encoding="utf-8")
+    job = _make_failed_job("transcription", None, post_summarize=True)
+
+    with patch("wisper_transcribe.llm.get_client", return_value=_UnavailableClient()), \
+         patch("wisper_transcribe.speaker_manager.load_profiles", return_value={}), \
+         patch("wisper_transcribe.config.load_config", return_value={"llm_provider": "ollama"}):
+        q._run_post_process(job, md)
+
+    assert any(line.startswith("Summarize failed") for line in job.log_lines)
+    assert not any("Post-processing failed" in line for line in job.log_lines)
+
+
 def test_file_not_found_maps_to_short_safe_message():
     """Known input errors get short safe text, still with no path."""
     from wisper_transcribe.web.jobs import FAILED, JobQueue

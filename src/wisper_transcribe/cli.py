@@ -1406,10 +1406,13 @@ def campaigns_journal(slug: str, session: Optional[str], fold_all: bool,
         click.echo(f"Rebuilding {safe!r} with {client.provider} / {client.model} "
                    f"({transcript_count} session(s)) ...", err=True)
         rebuild_fn = rebuild_campaign if resummarize else refold_campaign
-        result = rebuild_fn(
-            safe, client, load_profiles(), data_dir=None,
-            on_progress=lambda msg: click.echo(f"  {msg}", err=True),
-        )
+        try:
+            result = rebuild_fn(
+                safe, client, load_profiles(), data_dir=None,
+                on_progress=lambda msg: click.echo(f"  {msg}", err=True),
+            )
+        except LLMUnavailableError as exc:
+            raise click.ClickException(str(exc))
         click.echo(f"Summarized: {len(result.resummarized)}")
         if result.skipped:
             click.echo(f"Skipped: {len(result.skipped)}")
@@ -1418,6 +1421,8 @@ def campaigns_journal(slug: str, session: Optional[str], fold_all: bool,
         if result.journal is not None:
             click.echo(f"Wrote {result.journal.path}")
             click.echo(f"  journaled sessions: {len(result.journal.journaled_sessions)}")
+        elif result.skipped:
+            raise click.ClickException("No session could be folded; the journal is unchanged.")
         return
 
     # Decide the work list up front so we can report 'nothing to do' cleanly.
