@@ -1019,3 +1019,27 @@ def test_a_data_dir_companion_must_be_in_its_own_transcripts_folder(vault):
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute("INSERT INTO files (kind, root, rel_path, transcript_id) "
                              "VALUES ('sidecar', 'data', ?, ?)", (rel, tid))
+
+
+def test_web_pages_with_a_campaign_folder_offline(vault):
+    """An offline vault: the list shows its sessions as unavailable and a
+    session's own page redirects with a message, never a 500 or "not found"."""
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    offline = vault.with_name(vault.name + " offline")
+    vault.rename(offline)
+    client = TestClient(create_app())
+    page = client.get("/transcripts")
+    assert page.status_code == 200
+    assert 'data-testid="transcript-unavailable"' in page.text
+    assert client.get("/transcripts/partials/recent").status_code == 200
+    resp = client.get(f"/transcripts/{tid}", follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/transcripts?error=campaign_root_unavailable"
+    offline.rename(vault)
+    assert client.get(f"/transcripts/{tid}").status_code == 200

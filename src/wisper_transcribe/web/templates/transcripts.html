@@ -322,7 +322,9 @@
       <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--color-paper-dim);text-align:right">—</div>
       <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--color-paper-faint);text-align:right">{{ t.speakers | length if t.speakers else '—' }}</div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-        {% if t.has_summary %}
+        {% if t.unavailable %}
+          <span class="pill pill-dim" data-testid="transcript-unavailable" title="This campaign's folder isn't available right now (an unplugged drive or a sync app offline).">UNAVAILABLE</span>
+        {% elif t.has_summary %}
           <span class="pill pill-cyan">SUMMARY</span>
         {% else %}
           <span class="pill pill-dim">RAW</span>

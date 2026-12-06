@@ -203,11 +203,17 @@ def _located_or_redirect(transcript_id: int) -> "transcript_store.Located | Redi
     """The :class:`Located` for ``transcript_id``, or a 303 to the list page.
 
     A row that doesn't exist redirects; a row flagged missing is returned so
-    the caller renders its missing state (the ``.md`` is gone).
+    the caller renders its missing state (the ``.md`` is gone). A session
+    whose campaign folder is offline (an unplugged drive) redirects with
+    ``campaign_root_unavailable``: it isn't missing, just out of reach.
     """
     loc = transcript_store.locate(transcript_id)
     if loc is None:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
+    if (loc.campaign_id is not None and not loc.md.exists()
+            and loc.campaign_id in file_registry.roots().unavailable):
+        return RedirectResponse(url="/transcripts?error=campaign_root_unavailable",
+                                status_code=303)
     return loc
 
 
@@ -322,13 +328,26 @@ def _misplaced_note(loc: "transcript_store.Located") -> Optional[dict]:
     return {"where": where, "target": loc.expected_dir.name}
 
 
+def _list_meta(loc) -> tuple[dict, bool]:
+    """A listed transcript's frontmatter, and whether its file could be read.
+
+    A session in a campaign whose own folder is offline (an unplugged drive)
+    is listed but not missing: its ``.md`` can't be read until it is back.
+    """
+    try:
+        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return {}, False
+    return meta, True
+
+
 @router.get("/partials/recent", response_class=HTMLResponse)
 async def recent_transcripts_partial(request: Request) -> HTMLResponse:
     """HTMX partial: 6 most recent transcripts for the dashboard archive section."""
     found = transcript_store.list_transcripts()[:6]
     items = []
     for loc in found:
-        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+        meta, _readable = _list_meta(loc)
         items.append({
             "id": loc.id,
             "stem": loc.stem,
@@ -374,8 +393,9 @@ async def transcripts_list(request: Request) -> HTMLResponse:
 
     items = []
     for loc in transcript_store.list_transcripts(output_dir=out_dir):
-        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+        meta, readable = _list_meta(loc)
         items.append({
+            "unavailable": not readable,
             "id": loc.id,
             "stem": loc.stem,
             "name": loc.md.name,
