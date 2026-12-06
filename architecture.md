@@ -51,6 +51,7 @@ src/wisper_transcribe/
 ├── models.py            Dataclasses shared across modules (segments, profiles, campaigns, recordings, LLM results)
 ├── campaign_manager.py  Campaign CRUD, rosters, Discord ID binding, transcript association and order (tables campaigns, campaign_members; a transcript's `campaign_id`/`position`)
 ├── campaign_folders.py  Campaign folder names, `check_available`, claiming a folder (`ensure_folder`), `rename_campaign`/`finish_folder_rename`, reserved-name and clutter checks; where a campaign's folder is (`folder_path`, `campaign_dir`: `<output root>/<folder>`, or `<root_path>/<subfolder>` for a campaign root)
+├── campaign_roots.py    Setting a campaign's root (`set_root`, `validate_root`): the copy-verify-delete move of its files, `finish_pending_root_moves` at startup, and `describe()` for the folder's state
 ├── storage_trim.py      `wisper storage trim`: plan() reads, apply() moves sessions into campaign folders, converts audio and legacy recording WAVs to FLAC, and deletes redundant copies (see "Storage trim")
 ├── recording_manager.py Recording CRUD, segment manifest, markers, crash recovery, denoised listening copy (ensure_listen_copy/start_listen_copy)
 ├── refine.py            LLM vocabulary correction + unknown-speaker suggestions
@@ -393,7 +394,7 @@ Cancel only sets `job._cancel_event`, and the job thread can't notice until its 
   - **v13** drops `recording_devices`. Device names were display-only (the detail page's `mic:`/`sys:` lines and the recordings API's `devices` field, both removed); the capture threads hold the device ids in memory, so nothing else reads the table.
   - **v14** adds the campaign digests (see "Campaign digests"): it rebuilds `files` (mirroring v12) to add the `combined_summary` and `recap` kinds, their path CHECKs, the recap-label CHECK, and the widened `files_campaign` unique index `(campaign_id, kind, coalesce(label, ''))`; adds `campaign_digests` and `campaign_digest_sessions` (both `ON DELETE CASCADE`); and rebuilds `jobs` to add the `campaign_summary` and `campaign_recap` types. No row or file changes; the rebuilds mirror v11/v12 (same columns, every other CHECK, FKs, indexes, and triggers), and the runner keeps foreign keys off across the DROP TABLE.
   - **v15** adds the recording-owned `listen` kind (`recordings/<id>/listen.flac`, path CHECK `rel_path = 'recordings/' || recording_id || '/listen.flac'`) with one more `files` rebuild mirroring v14. No row or file changes.
-  - **v16** campaign roots (see "Campaign roots"). `campaigns` gains `root_path` (NULL: the folder is under the output root), `subfolder` (default `Transcripts`), and `root_path_pending`/`subfolder_pending`/`root_move_pending` for a root move; `campaigns_root` makes `(root_path, subfolder)` unique ignoring ASCII case. `files` is rebuilt (mirroring v15) with a third root, `campaign`, whose `rel_path` is `<campaign id>/<file name>` (never deeper); a campaign-owned `campaign` row must name its own campaign. The transcript-folder kinds may be `output` or `campaign`; `audio` may also be `data`, only as `transcript-audio/<transcript id>.flac`. A `BEFORE DELETE` trigger on `campaigns` refuses to delete a campaign whose folder still holds another owner's rows, so a reused campaign id can never inherit them. No row or file changes.
+  - **v16** campaign roots (see "Campaign roots"). `campaigns` gains `root_path` (NULL: the folder is under the output root), `subfolder` (default `Transcripts`), and `root_path_pending`/`subfolder_pending`/`root_move_pending` for a root move; `campaigns_root` makes `(root_path, subfolder)` unique ignoring ASCII case. `files` is rebuilt (mirroring v15) with a third root, `campaign`, whose `rel_path` is `<campaign id>/<file name>` (never deeper); a campaign-owned `campaign` row must name its own campaign. The transcript-folder kinds may be `output` or `campaign`; `audio` may also be `data`, only as `transcript-audio/<transcript id>.<ext>` (a new copy is `.flac`; a legacy file moved there keeps its extension). A `BEFORE DELETE` trigger on `campaigns` refuses to delete a campaign whose folder still holds another owner's rows, so a reused campaign id can never inherit them. No row or file changes.
 - **File registry** (`file_registry.py`) is the only code that writes `files` besides the v9 import.
   - Write sites register with `add_if_owned()`, which never raises: no owner, or a path outside the kind's root (a CLI `--output`), registers nothing, so CLI use outside the roots keeps working.
   - `add()` looks up the path first, then the owner's slot, then inserts, because an upsert on `(root, rel_path)` can't express the owner's existing row conflicting on its own index. It returns the path it replaced.
@@ -590,9 +591,40 @@ else under `root_path` is the user's and is never read, scanned, or written.
   sessions and files, Needs attention lists nothing for it, moves and uploads
   into it are refused, and a rename is refused, so nothing is flagged missing or
   recreated.
-- **A root move is pending, not half-done.** `root_move_pending` makes the
-  campaign own neither folder: it isn't scanned, claimed, or renamed until the
-  move finishes.
+- **Setting a root moves the campaign** (`campaign_roots.set_root`, CLI
+  `wisper campaigns set-folder`). `validate_root` requires an absolute path
+  that is not inside or containing the output root or the data dir, a
+  directory (created only when the caller allows it), a `<root>/<subfolder>`
+  not inside or containing another campaign's folder, and a subfolder that is
+  a valid folder name and absent, empty, or wisper-only. Moving back
+  (`root=None`) needs `<output root>/<folder>` absent or wisper-only.
+  1. Commit `root_move_pending` with `root_path_pending`/`subfolder_pending`.
+     The campaign then owns neither folder: it isn't scanned, claimed, or
+     renamed.
+  2. Copy every file of the campaign and of its sessions that is in the old
+     folder, plus each session's audio, with `file_registry.copy_verified`
+     (a temp file beside the target, fsync, size and SHA-256 checked).
+     Audio goes to `transcript-audio/<id><ext>` for a root, and back to
+     `<stem><ext>` beside the transcript without one. A misplaced session's
+     files elsewhere stay put.
+  3. One transaction re-points every row (`repoint_stored`) and commits the
+     root: the commit point, compare-and-swapped on the pending value and
+     re-checking busy.
+  4. Delete the old files, then the old folder if empty (never a root).
+
+  A failure before step 3 deletes the copies and clears the pending columns.
+  A crash leaves them for `finish_pending_root_moves` (run by
+  `finish_pending_renames` at startup and in the scanning CLI commands),
+  which re-runs the move (a copy already in place with the same contents is
+  kept) or rolls it back when the new root is gone.
+- **Files cross volumes by copying.** `file_registry.move_file` renames, and
+  on `EXDEV`/`ERROR_NOT_SAME_DEVICE` copies, verifies, and deletes.
+  `file_registry.move` (every session move and rename) uses it, so a session
+  can move between a vault on one drive and the output root on another.
+  Audio follows `transcript_store.audio_home`: into the data dir when the
+  `.md` goes under a campaign root, back beside it otherwise.
+  `Located.strays` marks audio left in a vault folder as misplaced, so Needs
+  attention and storage trim move it.
 - **Ids can't inherit files.** Campaign ids are reused after a delete, so the
   `campaigns_files_bd` trigger refuses to delete a campaign while `campaign`
   rows under its id belong to another owner.

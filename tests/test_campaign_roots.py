@@ -396,3 +396,320 @@ def test_resubmitting_kept_audio_is_not_treated_as_an_upload(vault):
                             output_dir=str(vault / "Transcripts"), overwrite=True)
     # Only a wisper_upload_* file is deleted after extraction; the kept copy stays.
     assert not job.is_web_upload and not job.upload_dir
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: setting a root moves the campaign (copy, verify, delete)
+# ---------------------------------------------------------------------------
+
+from wisper_transcribe import campaign_roots as cr  # noqa: E402
+
+
+def _session(directory: Path, stem: str) -> int:
+    """A session with a summary and kept audio, registered the way a job does."""
+    md = _write_session(directory, stem)
+    tid = ts.register(md, origin="job")
+    summary = directory / f"{stem}.summary.md"
+    summary.write_text("notes", encoding="utf-8")
+    _seed.seed_file(summary, "summary", file_registry.Owner("transcript", tid))
+    audio = ts.audio_target(md)
+    audio.parent.mkdir(parents=True, exist_ok=True)
+    audio.write_bytes(b"fLaC" + stem.encode())
+    ts.set_audio(md, audio)
+    return tid
+
+
+def _journal(directory: Path, cid: int, folder: str = "The Game") -> Path:
+    path = directory / f"{folder} Journal.md"
+    path.write_text("---\ntype: campaign-journal\n---\n\nbody\n", encoding="utf-8")
+    _seed.seed_file(path, "journal", file_registry.Owner("campaign", cid))
+    return path
+
+
+def _audio_dir() -> Path:
+    return db._data_dir(None) / "transcript-audio"
+
+
+def test_set_root_moves_the_campaign_into_the_vault(vault, out):
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    tid = _session(out / "The Game", "Session 1")
+    _journal(out / "The Game", cid)
+    result = cr.set_root("the-game", str(vault))
+    assert result.status == "moved", result
+    sub = vault / "Transcripts"
+    assert sorted(p.name for p in sub.iterdir()) == [
+        "Session 1.md", "Session 1.summary.md", "The Game Journal.md"]
+    assert (_audio_dir() / f"{tid}.flac").read_bytes() == b"fLaCSession 1"
+    assert not (out / "The Game").exists()  # the vacated default folder is removed
+    assert (vault / "My notes.md").read_text(encoding="utf-8") == "hand-written\n"
+    rows = _files_rows(tid)
+    assert ("transcript", "campaign", f"{cid}/Session 1.md") in rows
+    assert ("audio", "data", f"transcript-audio/{tid}.flac") in rows
+    loc = ts.locate(tid)
+    assert loc.md == sub / "Session 1.md" and not loc.misplaced
+    assert journal.journal_path("the-game") == sub / "The Game Journal.md"
+    ts.reconcile(out)
+    assert ts.locate(tid).campaign_id == cid and not ts.locate(tid).missing
+    assert not file_registry.sync(out, scan_only=True).missing
+
+
+def test_clear_moves_it_back_and_the_audio_beside_the_transcript(vault, out):
+    cid = _campaign(vault, claimed=True)
+    tid = _session(vault / "Transcripts", "Session 1")
+    _journal(vault / "Transcripts", cid)
+    result = cr.set_root("the-game", None)
+    assert result.status == "moved", result
+    home = out / "The Game"
+    assert sorted(p.name for p in home.iterdir()) == [
+        "Session 1.flac", "Session 1.md", "Session 1.summary.md", "The Game Journal.md"]
+    assert not (vault / "Transcripts").exists()
+    assert vault.is_dir() and (vault / "My notes.md").is_file()
+    assert not list(_audio_dir().glob("*"))
+    assert ("audio", "output", "The Game/Session 1.flac") in _files_rows(tid)
+    assert cf.campaign_dir(cid) == home
+
+
+def test_a_move_between_two_roots_leaves_the_audio_in_place(vault, tmp_path):
+    cid = _campaign(vault, claimed=True)
+    tid = _session(vault / "Transcripts", "Session 1")
+    other = tmp_path / "Other vault"
+    other.mkdir()
+    result = cr.set_root("the-game", str(other), "Logs")
+    assert result.status == "moved", result
+    assert (other / "Logs" / "Session 1.md").is_file()
+    assert not (vault / "Transcripts").exists()
+    assert (_audio_dir() / f"{tid}.flac").is_file()
+    assert cf.campaign_dir(cid) == other / "Logs"
+    assert ts.locate(tid).md == other / "Logs" / "Session 1.md"
+
+
+@pytest.mark.parametrize("where,code", [
+    ("missing", "not_found"),
+    ("output", "in_output"),
+    ("data", "in_data_dir"),
+    ("relative", "not_absolute"),
+])
+def test_set_root_refuses_unusable_folders(where, code, out, tmp_path):
+    _seed.seed_campaign("The Game", claimed=True)
+    path = {"missing": str(tmp_path / "nope"), "output": str(out / "inside"),
+            "data": str(db._data_dir(None) / "x"), "relative": "relative/path"}[where]
+    if where in ("output", "data"):
+        Path(path).mkdir(parents=True, exist_ok=True)
+    assert cr.set_root("the-game", path).status == code
+
+
+def test_set_root_refuses_a_bad_subfolder_name(vault):
+    _seed.seed_campaign("The Game", claimed=True)
+    for bad in ("../up", "a/b", ".hidden", "CON", ""):
+        assert cr.set_root("the-game", str(vault), bad).status == "invalid_subfolder"
+
+
+def test_set_root_refuses_a_subfolder_holding_the_users_files(vault):
+    _seed.seed_campaign("The Game", claimed=True)
+    (vault / "Transcripts").mkdir()
+    (vault / "Transcripts" / "mine.md").write_text("x", encoding="utf-8")
+    assert cr.set_root("the-game", str(vault)).status == "subfolder_taken"
+
+
+def test_set_root_refuses_another_campaigns_folder(vault):
+    _campaign(vault, name="First", claimed=True)
+    _seed.seed_campaign("Second", claimed=True)
+    assert cr.set_root("second", str(vault)).status == "overlaps_campaign"
+    assert cr.set_root("second", str(vault / "Transcripts")).status == "overlaps_campaign"
+    assert cr.set_root("second", str(vault), "Second").status == "moved"
+
+
+def test_set_root_to_the_same_place_is_unchanged(vault):
+    _campaign(vault, claimed=True)
+    assert cr.set_root("the-game", str(vault)).status == "unchanged"
+    assert cr.set_root("the-game", str(vault), "Transcripts").status == "unchanged"
+
+
+def test_set_root_is_refused_while_a_job_holds_the_campaign(vault, out):
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    _seed.seed_job("00000000-0000-4000-8000-000000000001", job_type="campaign_journal", status="running",
+                   kwargs={"campaign": "the-game"})
+    assert cr.set_root("the-game", str(vault)).status == "busy"
+    with db.connection() as conn:
+        assert conn.execute("SELECT root_move_pending FROM campaigns WHERE id = ?",
+                            (cid,)).fetchone()[0] == 0
+
+
+def test_a_failed_copy_changes_nothing(vault, out, monkeypatch):
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    tid = _session(out / "The Game", "Session 1")
+    real = file_registry.copy_verified
+    calls = []
+
+    def flaky(src, dst):
+        calls.append(src)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        real(src, dst)
+
+    monkeypatch.setattr(file_registry, "copy_verified", flaky)
+    assert cr.set_root("the-game", str(vault)).status == "failed"
+    assert (out / "The Game" / "Session 1.md").is_file()
+    assert not list((vault / "Transcripts").glob("*.md"))
+    assert ts.locate(tid).md == out / "The Game" / "Session 1.md"
+    with db.connection() as conn:
+        row = conn.execute("SELECT root_path, root_move_pending, root_path_pending "
+                           "FROM campaigns WHERE id = ?", (cid,)).fetchone()
+    assert tuple(row) == (None, 0, None)
+
+
+def test_a_move_left_pending_by_a_crash_finishes_at_startup(vault, out):
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    tid = _session(out / "The Game", "Session 1")
+    # The crash came after one file was copied, before the commit.
+    (vault / "Transcripts").mkdir()
+    file_registry.copy_verified(out / "The Game" / "Session 1.md",
+                                vault / "Transcripts" / "Session 1.md")
+    with db.transaction() as conn:
+        conn.execute("UPDATE campaigns SET root_move_pending = 1, root_path_pending = ?, "
+                     "subfolder_pending = 'Transcripts' WHERE id = ?", (str(vault), cid))
+    assert cid not in {c for _p, c in ts.transcript_dirs()}
+    cf.finish_pending_renames()
+    assert cf.campaign_dir(cid) == vault / "Transcripts"
+    assert ts.locate(tid).md == vault / "Transcripts" / "Session 1.md"
+    assert not (out / "The Game").exists()
+
+
+def test_a_pending_move_to_a_vanished_root_rolls_back(vault, out, tmp_path):
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    tid = _session(out / "The Game", "Session 1")
+    with db.transaction() as conn:
+        conn.execute("UPDATE campaigns SET root_move_pending = 1, root_path_pending = ?, "
+                     "subfolder_pending = 'Transcripts' WHERE id = ?",
+                     (str(tmp_path / "unplugged"), cid))
+    cf.finish_pending_renames()
+    assert cf.campaign_dir(cid) == out / "The Game"
+    assert ts.locate(tid).md == out / "The Game" / "Session 1.md"
+    assert not (tmp_path / "unplugged").exists()
+
+
+# ---------------------------------------------------------------------------
+# Files cross volumes by copying
+# ---------------------------------------------------------------------------
+
+def test_move_file_copies_verifies_and_deletes_across_devices(tmp_path, monkeypatch):
+    import errno
+
+    from wisper_transcribe import transcript_store
+
+    src = tmp_path / "a.md"
+    src.write_text("hello", encoding="utf-8")
+    dst = tmp_path / "b" / "a.md"
+    dst.parent.mkdir()
+    real = transcript_store._replace
+
+    def refuse_rename(a, b):
+        if Path(a) == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real(a, b)
+
+    monkeypatch.setattr(transcript_store, "_replace", refuse_rename)
+    assert file_registry.move_file(src, dst)
+    assert dst.read_text(encoding="utf-8") == "hello"
+    assert not src.exists()
+    assert not [p for p in dst.parent.iterdir() if p.name != "a.md"]  # no temp left
+
+
+def test_a_copy_that_does_not_verify_leaves_the_original(tmp_path, monkeypatch):
+    src = tmp_path / "a.md"
+    src.write_text("hello", encoding="utf-8")
+    dst = tmp_path / "b.md"
+    monkeypatch.setattr(file_registry, "_sha256",
+                        lambda p: "x" if Path(p).name.endswith(f".copy-{__import__('os').getpid()}")
+                        else "y")
+    with pytest.raises(OSError):
+        file_registry.copy_verified(src, dst)
+    assert src.is_file() and not dst.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["a.md"]
+
+
+# ---------------------------------------------------------------------------
+# Sessions moving between layouts
+# ---------------------------------------------------------------------------
+
+def test_moving_a_session_into_a_vault_campaign_sends_its_audio_to_the_data_dir(vault, out):
+    _campaign(vault, claimed=True)
+    tid = _session(out, "Session 1")
+    outcome = ts.move_transcript(tid, "the-game")
+    assert outcome.status == "moved", outcome
+    sub = vault / "Transcripts"
+    assert sorted(p.name for p in sub.iterdir()) == ["Session 1.md", "Session 1.summary.md"]
+    assert (_audio_dir() / f"{tid}.flac").is_file()
+    assert not (out / "Session 1.flac").exists()
+    assert not ts.locate(tid).misplaced
+
+
+def test_moving_a_session_out_of_a_vault_campaign_brings_its_audio_back(vault, out):
+    _campaign(vault, claimed=True)
+    tid = _session(vault / "Transcripts", "Session 1")
+    outcome = ts.move_transcript(tid, None)
+    assert outcome.status == "moved", outcome
+    assert (out / "Session 1.flac").read_bytes() == b"fLaCSession 1"
+    assert not list(_audio_dir().glob("*"))
+    assert not ts.locate(tid).misplaced
+
+
+def test_renaming_a_session_in_a_vault_campaign_renames_its_companions(vault):
+    _campaign(vault, claimed=True)
+    tid = _session(vault / "Transcripts", "Session 1")
+    outcome = ts.rename_transcript(tid, "Opening night")
+    assert outcome.status == "moved", outcome
+    sub = vault / "Transcripts"
+    assert sorted(p.name for p in sub.iterdir()) == ["Opening night.md",
+                                                     "Opening night.summary.md"]
+    assert (_audio_dir() / f"{tid}.flac").is_file()  # named by id: a rename leaves it
+
+
+def test_audio_left_in_a_vault_folder_is_misplaced_and_moved_home(vault):
+    cid = _campaign(vault, claimed=True)
+    md = _write_session(vault / "Transcripts", "Session 1")
+    tid = ts.register(md, origin="job")
+    stray = vault / "Transcripts" / "Session 1.flac"
+    stray.write_bytes(b"fLaC")
+    _seed.seed_file(stray, "audio", file_registry.Owner("transcript", tid))
+    assert ts.locate(tid).misplaced
+    assert ts.move_files_home(tid).status == "moved"
+    assert not stray.exists()
+    assert (_audio_dir() / f"{tid}.flac").is_file()
+    assert not ts.locate(tid).misplaced
+    assert cid
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def test_cli_set_folder_and_clear(vault, out):
+    from click.testing import CliRunner
+
+    from wisper_transcribe.cli import main
+
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    _session(out / "The Game", "Session 1")
+    runner = CliRunner()
+    result = runner.invoke(main, ["campaigns", "set-folder", "the-game", str(vault)])
+    assert result.exit_code == 0, result.output
+    assert "Transcripts" in result.output
+    assert cf.campaign_dir(cid) == vault / "Transcripts"
+    result = runner.invoke(main, ["campaigns", "set-folder", "the-game", "--clear"])
+    assert result.exit_code == 0, result.output
+    assert cf.campaign_dir(cid) == out / "The Game"
+
+
+def test_cli_set_folder_reports_a_refusal(out, tmp_path):
+    from click.testing import CliRunner
+
+    from wisper_transcribe.cli import main
+
+    _seed.seed_campaign("The Game", claimed=True)
+    runner = CliRunner()
+    result = runner.invoke(main, ["campaigns", "set-folder", "the-game", str(tmp_path / "nope")])
+    assert result.exit_code != 0
+    assert "doesn't exist" in result.output
+    result = runner.invoke(main, ["campaigns", "set-folder", "the-game"])
+    assert result.exit_code != 0

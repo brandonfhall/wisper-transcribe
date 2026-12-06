@@ -1,0 +1,442 @@
+"""Setting a campaign's root: where its folder lives outside the output root.
+
+A campaign's folder is ``<output root>/<folder>`` until a root is set; then it
+is ``<root_path>/<subfolder>`` (see ``campaign_folders.folder_path``). Setting,
+changing, or clearing the root moves the campaign's files: every file of the
+campaign and of its sessions that is in the campaign's current folder, plus
+its sessions' audio (kept in the data dir for a campaign root, beside the
+transcript otherwise).
+
+The move is copy, verify, then delete, so the old files stay until the new
+location is committed, and roots on different drives work:
+
+1. ``root_move_pending`` with ``root_path_pending``/``subfolder_pending`` is
+   committed first. While it is set the campaign owns neither folder: it is
+   not scanned, written, or renamed.
+2. Each file is copied to its new place through a verified temp file. A file
+   already there with the same contents (a resumed move) is kept.
+3. One transaction re-points every row and sets the campaign's root, clearing
+   the pending columns. That is the commit point.
+4. The old files are deleted, then the old folder if it is empty. A campaign
+   root itself is never deleted or created above the subfolder.
+
+A failure before step 3 deletes the copies and clears the pending state. A
+move interrupted by a crash is finished (or rolled back) by
+:func:`finish_pending_root_moves` at startup.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from . import db, file_registry
+from .campaign_folders import (
+    _LOCATION_LOCK, folder_name, folder_path, holds_only_wisper, is_reserved,
+    rmdir_if_empty,
+)
+from .config import get_output_root
+
+log = logging.getLogger(__name__)
+
+DEFAULT_SUBFOLDER = "Transcripts"
+
+
+class RootError(ValueError):
+    """A root or subfolder that can't be used. ``code`` says why."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+#: Why a root was refused, for the CLI and the web.
+ROOT_ERROR_MESSAGES = {
+    "not_absolute": "Give the full path of the folder.",
+    "not_found": "That folder doesn't exist.",
+    "not_a_folder": "That path is a file, not a folder.",
+    "in_data_dir": "That folder is inside wisper's data folder.",
+    "contains_data_dir": "That folder contains wisper's data folder.",
+    "in_output": "That folder is inside your transcripts folder; campaigns there need no root.",
+    "contains_output": "That folder contains your transcripts folder.",
+    "overlaps_campaign": "That folder overlaps another campaign's folder.",
+    "invalid_subfolder": "Choose a subfolder name without / \\ : * ? \" < > |, control characters, "
+                         "or a leading dot.",
+    "subfolder_taken": "That subfolder already holds files that aren't this campaign's.",
+    "output_taken": "Your transcripts folder already holds a different folder with this "
+                    "campaign's name.",
+    "unchanged": "The campaign already uses that folder.",
+    "busy": "A job is running for this campaign; try again when it finishes.",
+    "pending": "A rename or move of this campaign's folder hasn't finished yet.",
+    "unavailable": "The campaign's current folder isn't available; reconnect it first.",
+    "output_unavailable": "Your transcripts folder isn't available.",
+    "clash": "A different file with the same name is already in the new folder.",
+    "failed": "Some files couldn't be copied; nothing was moved.",
+}
+
+
+@dataclass
+class RootMove:
+    """What :func:`set_root` did: ``status`` is ``moved``, or a refusal code
+    from :data:`ROOT_ERROR_MESSAGES`. ``kept`` names old files that were moved
+    but couldn't be deleted afterwards."""
+
+    status: str
+    moved: int = 0
+    kept: list = field(default_factory=list)
+    directory: Optional[Path] = None
+
+
+def _key(path: Path) -> str:
+    return file_registry._key(os.path.realpath(str(path)), True)
+
+
+def _inside(path: Path, parent: Path) -> bool:
+    """Whether ``path`` is ``parent`` or below it (resolved, NFC, casefolded)."""
+    p, q = _key(path), _key(parent)
+    return p == q or p.startswith(q.rstrip(os.sep) + os.sep)
+
+
+def valid_subfolder(name: str) -> bool:
+    return bool(name) and folder_name(name) == name and not is_reserved(name)
+
+
+def normalize_root(path: str) -> Path:
+    """The absolute, normalized form a root is stored in."""
+    import unicodedata
+
+    if not path or "\x00" in path:
+        raise RootError("not_absolute")
+    raw = os.path.expanduser(path)
+    if not os.path.isabs(raw):
+        raise RootError("not_absolute")
+    return Path(unicodedata.normalize("NFC", os.path.normpath(raw)))
+
+
+def validate_root(conn: sqlite3.Connection, campaign_id: int, root: Path, subfolder: str, *,
+                  data_dir: Path, output: Path, create: bool = False) -> Path:
+    """Check a new root and return the campaign's new folder. Raises
+    :class:`RootError`. ``create`` makes a missing root (and its parents);
+    the caller decides when that is allowed (under ``campaign_roots``)."""
+    if not valid_subfolder(subfolder):
+        raise RootError("invalid_subfolder")
+    # The output root first: by default it is inside the data dir.
+    if _inside(root, output):
+        raise RootError("in_output")
+    if _inside(output, root):
+        raise RootError("contains_output")
+    if _inside(root, data_dir):
+        raise RootError("in_data_dir")
+    if _inside(data_dir, root):
+        raise RootError("contains_data_dir")
+    if os.path.lexists(root) and not root.is_dir():
+        raise RootError("not_a_folder")
+    if not root.is_dir():
+        if not create:
+            raise RootError("not_found")
+    target = root / subfolder
+    for other in conn.execute(
+            "SELECT id, folder, root_path, subfolder FROM campaigns "
+            "WHERE id <> ? AND root_path IS NOT NULL", (campaign_id,)):
+        theirs = folder_path(output, other["folder"], other["root_path"], other["subfolder"])
+        if _inside(target, theirs) or _inside(theirs, target):
+            raise RootError("overlaps_campaign")
+    return target
+
+
+@dataclass
+class _Plan:
+    """One file's move: its row, where it goes, and the stored path there."""
+    row: file_registry.FileRow
+    dst: Path
+    root: str
+    rel: str
+    copy: bool          # False when the file already is at ``dst`` (data-dir audio)
+
+
+def _campaign(conn: sqlite3.Connection, slug_or_id) -> sqlite3.Row:
+    col = "id" if isinstance(slug_or_id, int) else "slug"
+    row = conn.execute(
+        "SELECT id, slug, folder, folder_pending, folder_claimed, root_path, subfolder, "
+        f"root_path_pending, subfolder_pending, root_move_pending FROM campaigns WHERE {col} = ?",
+        (slug_or_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"Campaign {slug_or_id!r} not found")
+    return row
+
+
+def _plan(conn: sqlite3.Connection, c: sqlite3.Row, old_dir: Path, new_dir: Path,
+          new_root: Optional[str], r: file_registry.Roots) -> list[_Plan]:
+    """Every file that moves: the campaign's own, and each session's file in
+    the old folder (a misplaced session's files elsewhere stay put), plus
+    each session's audio wherever it is."""
+    cid = c["id"]
+    rows = [file_registry._file_row(row, r) for row in conn.execute(
+        "SELECT f.* FROM files f LEFT JOIN transcripts t ON t.id = f.transcript_id "
+        "WHERE f.campaign_id = ? OR t.campaign_id = ? ORDER BY f.id", (cid, cid))]
+    audio_dir = r.data / file_registry.TRANSCRIPT_AUDIO_DIR
+    stems = {row[0]: row[1] for row in conn.execute(
+        "SELECT id, stem FROM transcripts WHERE campaign_id = ?", (cid,))}
+    plans: list[_Plan] = []
+    for row in rows:
+        in_old = file_registry._key(str(row.path.parent), True) == \
+            file_registry._key(str(old_dir), True)
+        in_data = row.root == "data" and row.kind == "audio"
+        if not in_old and not in_data:
+            continue
+        if row.root == "data" and row.kind != "audio":
+            continue
+        if row.kind == "audio" and row.owner.kind == "transcript":
+            tid = row.owner.id
+            if new_root is not None:
+                dst = audio_dir / f"{tid}{row.path.suffix}"
+                plans.append(_Plan(row, dst, "data", f"{file_registry.TRANSCRIPT_AUDIO_DIR}/"
+                                   f"{tid}{row.path.suffix}", copy=not in_data))
+            else:
+                name = f"{stems.get(tid, row.path.stem)}{row.path.suffix}" if in_data \
+                    else row.path.name
+                plans.append(_Plan(row, new_dir / name, "output", "", copy=True))
+            continue
+        plans.append(_Plan(row, new_dir / row.path.name, "", "", copy=True))
+    for p in plans:
+        if p.root == "data":
+            continue
+        if new_root is not None:
+            p.root, p.rel = "campaign", f"{cid}/{p.dst.name}"
+        else:
+            p.root, p.rel = "output", db.to_rel_pure(p.dst, r.output)
+    return plans
+
+
+def set_root(slug: str, root: Optional[str], subfolder: Optional[str] = None, *,
+             create: bool = False, data_dir: Optional[Path] = None,
+             output_dir: Optional[Path] = None) -> RootMove:
+    """Give campaign ``slug`` a root (``root`` None: back to the output root)
+    and move its files there. Raises ``KeyError`` for an unknown campaign."""
+    from .campaign_folders import root_available
+    from .job_history import active_jobs
+
+    data = db._data_dir(data_dir)
+    output = Path(output_dir) if output_dir is not None else get_output_root()
+    with db.connection(data_dir) as conn:
+        c = _campaign(conn, slug)
+        if c["folder_pending"] is not None or c["root_move_pending"]:
+            return RootMove("pending")
+        if active_jobs(conn, campaign_ids={c["id"]}, campaign_slugs={c["slug"]}):
+            return RootMove("busy")
+        sub = subfolder if subfolder is not None else (c["subfolder"] or DEFAULT_SUBFOLDER)
+        try:
+            if root is None:
+                new_root = None
+                if not output.is_dir():
+                    return RootMove("output_unavailable")
+                new_dir = output / c["folder"]
+            else:
+                new_root_path = normalize_root(root)
+                new_dir = validate_root(conn, c["id"], new_root_path, sub, data_dir=data,
+                                        output=output, create=create)
+                new_root = str(new_root_path)
+        except RootError as exc:
+            return RootMove(exc.code)
+    if new_root == c["root_path"] and (new_root is None or sub == c["subfolder"]):
+        return RootMove("unchanged")
+    if not root_available(c["root_path"]):
+        return RootMove("unavailable")
+    if new_root is None and not _output_folder_free(output / c["folder"], c["folder"]):
+        return RootMove("output_taken")
+    if new_root is not None and new_dir.is_dir() and not holds_only_wisper(new_dir, c["folder"]):
+        return RootMove("subfolder_taken")
+    if create and new_root is not None:
+        Path(new_root).mkdir(parents=True, exist_ok=True)
+
+    with db.transaction(data_dir) as conn:
+        cur = conn.execute(
+            "UPDATE campaigns SET root_move_pending = 1, root_path_pending = ?, "
+            "subfolder_pending = ? WHERE id = ? AND root_move_pending = 0 "
+            "AND folder_pending IS NULL",
+            (new_root, sub if new_root is not None else None, c["id"]))
+        if cur.rowcount != 1:
+            return RootMove("pending")
+    return _finish(c["id"], data_dir=data_dir, output=output)
+
+
+def _output_folder_free(path: Path, folder: str) -> bool:
+    """Whether ``<output root>/<folder>`` is absent or holds only this campaign's documents."""
+    return not path.is_dir() or holds_only_wisper(path, folder)
+
+
+def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> RootMove:
+    """Steps 2-4 for a campaign whose root move is pending."""
+    from .job_history import active_jobs
+
+    with _LOCATION_LOCK:
+        with db.connection(data_dir) as conn:
+            c = _campaign(conn, campaign_id)
+            if not c["root_move_pending"]:
+                return RootMove("unchanged")
+            r = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
+            old_dir = folder_path(output, c["folder"], c["root_path"], c["subfolder"])
+            new_root = c["root_path_pending"]
+            new_dir = folder_path(output, c["folder"], new_root,
+                                  c["subfolder_pending"] or c["subfolder"])
+            plans = _plan(conn, c, old_dir, new_dir, new_root, r)
+        if new_root is not None and not Path(new_root).is_dir():
+            return _abort(campaign_id, [], "unavailable", data_dir)
+        if new_root is None and not output.is_dir():
+            return _abort(campaign_id, [], "output_unavailable", data_dir)
+
+        made: list[Path] = []
+        try:
+            new_dir.mkdir(exist_ok=True)
+        except OSError:
+            log.warning("Could not create %s", new_dir, exc_info=True)
+            return _abort(campaign_id, made, "failed", data_dir)
+        for p in plans:
+            if not p.copy:
+                continue
+            if not os.path.lexists(p.row.path):
+                continue  # already gone: its row moves and reads missing there too
+            if os.path.lexists(p.dst):
+                if not _same_contents(p.row.path, p.dst):
+                    return _abort(campaign_id, made, "clash", data_dir)
+                continue
+            try:
+                p.dst.parent.mkdir(parents=True, exist_ok=True)
+                file_registry.copy_verified(p.row.path, p.dst)
+            except OSError:
+                log.warning("Could not copy %s", p.row.path.name, exc_info=True)
+                return _abort(campaign_id, made, "failed", data_dir)
+            made.append(p.dst)
+
+        try:
+            with db.transaction(data_dir) as conn:
+                c2 = _campaign(conn, campaign_id)
+                if not c2["root_move_pending"] or c2["root_path_pending"] != new_root:
+                    raise _Changed()
+                if active_jobs(conn, campaign_ids={campaign_id}, campaign_slugs={c2["slug"]}):
+                    raise _Busy()
+                for p in plans:
+                    file_registry.repoint_stored(conn, p.row.id, p.root, p.rel)
+                conn.execute(
+                    "UPDATE campaigns SET root_path = root_path_pending, "
+                    "subfolder = coalesce(subfolder_pending, subfolder), root_path_pending = NULL, "
+                    "subfolder_pending = NULL, root_move_pending = 0, folder_claimed = 1 "
+                    "WHERE id = ?", (campaign_id,))
+        except _Busy:
+            return _abort(campaign_id, made, "busy", data_dir)
+        except _Changed:
+            _delete(made)
+            return RootMove("pending")
+        except sqlite3.IntegrityError:
+            log.warning("Could not commit the root move for campaign %s", campaign_id,
+                        exc_info=True)
+            return _abort(campaign_id, made, "overlaps_campaign", data_dir)
+
+        kept = [p.row.path for p in plans
+                if p.copy and os.path.lexists(p.row.path)
+                and not _same_path(p.row.path, p.dst) and not _unlink(p.row.path)]
+        rmdir_if_empty(c["folder"], output_dir=output, root_path=c["root_path"],
+                       subfolder=c["subfolder"])
+    log.info("Moved campaign %s's folder to %s (%d files)", campaign_id, new_dir, len(plans))
+    return RootMove("moved", moved=len(plans), kept=kept, directory=new_dir)
+
+
+class _Busy(Exception):
+    pass
+
+
+class _Changed(Exception):
+    pass
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    return _key(a) == _key(b)
+
+
+def _same_contents(a: Path, b: Path) -> bool:
+    try:
+        if _same_path(a, b):
+            return True
+        return (os.path.getsize(a) == os.path.getsize(b)
+                and file_registry._sha256(a) == file_registry._sha256(b))
+    except OSError:
+        return False
+
+
+def _unlink(path: Path) -> bool:
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        log.warning("Could not delete %s after moving it", path.name, exc_info=True)
+        return False
+
+
+def _delete(paths: list[Path]) -> None:
+    for path in paths:
+        _unlink(path)
+
+
+def _abort(campaign_id: int, made: list[Path], code: str,
+           data_dir: Optional[Path]) -> RootMove:
+    """Delete the copies made so far and clear the pending move."""
+    _delete(made)
+    with db.transaction(data_dir) as conn:
+        conn.execute(
+            "UPDATE campaigns SET root_move_pending = 0, root_path_pending = NULL, "
+            "subfolder_pending = NULL WHERE id = ?", (campaign_id,))
+    return RootMove(code)
+
+
+def finish_pending_root_moves(data_dir: Optional[Path] = None,
+                              output_dir: Optional[Path] = None) -> None:
+    """Finish (or roll back) every root move a crash left pending. Startup
+    calls this before reconcile. A move that can't finish is rolled back: the
+    copies it made are deleted and the campaign keeps its old folder."""
+    output = Path(output_dir) if output_dir is not None else get_output_root()
+    try:
+        with db.connection(data_dir) as conn:
+            ids = [row[0] for row in conn.execute(
+                "SELECT id FROM campaigns WHERE root_move_pending = 1 ORDER BY id")]
+    except sqlite3.Error:
+        log.warning("Could not list campaigns with a pending folder move", exc_info=True)
+        return
+    for campaign_id in ids:
+        try:
+            outcome = _finish(campaign_id, data_dir=data_dir, output=output)
+            log.info("Pending folder move for campaign %s: %s", campaign_id, outcome.status)
+        except Exception:
+            log.exception("Could not finish the folder move for campaign %s", campaign_id)
+
+
+def describe(slug: str, *, data_dir: Optional[Path] = None,
+             output_dir: Optional[Path] = None) -> dict:
+    """The campaign's folder and its state, for display: ``folder`` (path),
+    ``root`` (None for the output root), ``subfolder``, and ``state``
+    (``ok``, ``unavailable``, ``missing``, ``pending``, ``unclaimed``)."""
+    output = Path(output_dir) if output_dir is not None else get_output_root()
+    with db.connection(data_dir) as conn:
+        c = _campaign(conn, slug)
+    path = folder_path(output, c["folder"], c["root_path"], c["subfolder"])
+    if c["root_move_pending"] or c["folder_pending"] is not None:
+        state = "pending"
+    elif c["root_path"] and not Path(c["root_path"]).is_dir():
+        state = "unavailable"
+    elif not c["folder_claimed"]:
+        state = "unclaimed"
+    elif not path.is_dir():
+        state = "missing"
+    else:
+        state = "ok"
+    return {"folder": path, "root": c["root_path"], "subfolder": c["subfolder"],
+            "state": state}
+
+
+__all__ = ["DEFAULT_SUBFOLDER", "ROOT_ERROR_MESSAGES", "RootError", "RootMove", "describe",
+           "finish_pending_root_moves", "normalize_root", "set_root", "valid_subfolder",
+           "validate_root"]

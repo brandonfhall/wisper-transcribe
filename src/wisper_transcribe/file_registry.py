@@ -13,7 +13,7 @@ Rules that hold throughout:
   root and its campaign folders, ``campaign`` (``<campaign id>/<name>``) for a
   campaign whose folder is outside it (``campaigns.root_path``). ``data``
   holds everything else, including a transcript's audio when its campaign is
-  outside the output root (``transcript-audio/<transcript id>.flac``). The
+  outside the output root (``transcript-audio/<transcript id>.<ext>``). The
   default output root sits inside the data dir, so the path alone can't say
   which root a row belongs to: :meth:`Roots.place` decides from the kind too.
 - ``rel_path`` keeps the on-disk spelling. Lookups compare NFC, and casefolded
@@ -29,6 +29,7 @@ Rules that hold throughout:
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -631,8 +632,7 @@ def move(row: FileRow, new_path: Path, *, data_dir: Optional[Path] = None,
     if os.path.lexists(dst) and not _same_file(src, dst):
         return "conflict"
     try:
-        from .transcript_store import _replace
-        if not _replace(src, dst):
+        if not move_file(src, dst):
             return "error"
     except OSError as exc:
         log.warning("Could not move %s to %s: %s", src, dst, exc)
@@ -645,11 +645,80 @@ def move(row: FileRow, new_path: Path, *, data_dir: Optional[Path] = None,
                       (new_root, new_rel, size, mtime, row.id))
     except BaseException:
         try:
-            os.replace(dst, src)
+            move_file(dst, src)
         except OSError:
             log.error("Could not move %s back to %s", dst, src)
         raise
     return "moved"
+
+
+_CROSS_DEVICE_ERRNOS = {errno.EXDEV}
+_CROSS_DEVICE_WINERRORS = {17}  # ERROR_NOT_SAME_DEVICE
+
+
+def _is_cross_device(exc: OSError) -> bool:
+    return (exc.errno in _CROSS_DEVICE_ERRNOS
+            or getattr(exc, "winerror", None) in _CROSS_DEVICE_WINERRORS)
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def copy_verified(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` through a temp file beside ``dst``, fsynced and
+    checked (size and SHA-256) before it takes the name. ``src`` is left in
+    place. Raises ``OSError`` on any failure, leaving ``dst`` untouched."""
+    from .transcript_store import TEMP_PREFIX, _replace
+
+    src, dst = Path(src), Path(dst)
+    tmp = dst.with_name(f"{TEMP_PREFIX}{dst.name}.copy-{os.getpid()}")
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1 << 20)
+            fout.flush()
+            os.fsync(fout.fileno())
+        shutil.copystat(src, tmp)
+        if os.path.getsize(tmp) != os.path.getsize(src) or _sha256(tmp) != _sha256(src):
+            raise OSError(f"copy of {src.name} did not verify")
+        if not _replace(tmp, dst):
+            raise OSError(f"{dst.name} is locked by another program")
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Could not remove the temp copy %s", tmp.name)
+
+
+def move_file(src: Path, dst: Path) -> bool:
+    """Move a file: a rename when ``src`` and ``dst`` are on one volume, else
+    copy, verify, delete (a campaign root on another drive, a container
+    mount). Returns False when Windows held the file through every retry.
+
+    After a verified copy the original is deleted; if that fails the new copy
+    still stands and the original is left for Needs attention.
+    """
+    from .transcript_store import _replace
+
+    try:
+        return _replace(src, dst)
+    except OSError as exc:
+        if not _is_cross_device(exc) or os.path.isdir(src):
+            raise
+    copy_verified(src, dst)
+    try:
+        os.unlink(src)
+    except OSError as exc:
+        log.warning("Moved %s by copying, but could not delete the original: %s", src.name, exc)
+    return True
 
 
 def forget_id(file_id: int, conn: Optional[sqlite3.Connection] = None, *,
@@ -674,6 +743,13 @@ def repoint(row: FileRow, new_path: Path, conn: Optional[sqlite3.Connection] = N
 def repoint_rel(conn: sqlite3.Connection, file_id: int, rel_path: str) -> None:
     """Point a row at a new stored path, unchanged on disk (a folder rename)."""
     conn.execute("UPDATE files SET rel_path = ? WHERE id = ?", (rel_path, file_id))
+
+
+def repoint_stored(conn: sqlite3.Connection, file_id: int, root: str, rel_path: str) -> None:
+    """Point a row at a new ``(root, rel_path)`` its file was already copied to
+    (a campaign root move commits every row this way in one transaction)."""
+    conn.execute("UPDATE files SET root = ?, rel_path = ? WHERE id = ?",
+                 (root, rel_path, file_id))
 
 
 def refresh(row: FileRow, conn: Optional[sqlite3.Connection] = None, *,
@@ -893,8 +969,8 @@ def _scan_data(data: Path, in_output, recordings: dict[str, str],
     audio = data / TRANSCRIPT_AUDIO_DIR
     if not in_output(audio):
         for clip in listing(audio):
-            # wisper's own folder: `<transcript id>.flac`, registered to that transcript.
-            if clip.suffix == ".flac" and clip.stem.isdigit() and clip.is_file():
+            # wisper's own folder: `<transcript id>.<ext>`, registered to that transcript.
+            if clip.suffix and clip.stem.isdigit() and clip.is_file():
                 tid = int(clip.stem)
                 owner = Owner("transcript", tid) if tid in ids else None
                 found.append(_Found("audio", clip, "data", owner))

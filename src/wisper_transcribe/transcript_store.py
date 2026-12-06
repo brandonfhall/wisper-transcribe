@@ -343,6 +343,9 @@ class Located:
     # Companion keys kept in the data dir by design (a campaign root's audio,
     # ``transcript-audio/<id>.flac``): never beside the ``.md``, never misplaced.
     detached: frozenset = frozenset()
+    # Companion keys beside the ``.md`` that belong elsewhere: audio in a
+    # campaign root's folder, which goes to the data dir.
+    strays: frozenset = frozenset()
 
     @property
     def dir(self) -> Path:
@@ -360,7 +363,7 @@ class Located:
         """
         if self.target_blocked:
             return False
-        if not _dirs_equal(self.dir, self.expected_dir, self.fold):
+        if not _dirs_equal(self.dir, self.expected_dir, self.fold) or self.strays:
             return True
         for key, path in self.companions.items():
             if key in self.detached:
@@ -507,6 +510,7 @@ def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path,
     md = None
     companions: dict = {}
     detached: set = set()
+    strays: set = set()
     external = campaign_id in roots.campaigns
     for kind, label, root, rel_path in files:
         path = roots.path(root, rel_path)
@@ -517,6 +521,8 @@ def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path,
             key = (kind, label or "")
             if key not in companions and root == "data" and external:
                 detached.add(key)
+            if key not in companions and kind == "audio" and root == "campaign":
+                strays.add(key)
             companions.setdefault(key, path)
     if md is None:
         md = expected / f"{stem}.md"
@@ -524,7 +530,7 @@ def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path,
             else roots.fold("output", ""))
     return Located(tid, stem, campaign_id, expected, md, missing_since is not None,
                    companions, _target_blocked(conn, campaign_id, output), fold,
-                   frozenset(detached))
+                   frozenset(detached), frozenset(strays))
 
 
 def _target_blocked(conn: sqlite3.Connection, campaign_id: Optional[int], output: Path) -> bool:
@@ -851,14 +857,18 @@ def _check_move_in(conn: sqlite3.Connection, transcript_id: int, campaign_slug: 
         target_dir = output
     else:
         row = conn.execute(
-            "SELECT id, folder, folder_pending, folder_claimed FROM campaigns WHERE slug = ?",
+            "SELECT id, folder, folder_pending, folder_claimed, root_path, subfolder, "
+            "root_move_pending FROM campaigns WHERE slug = ?",
             (campaign_slug,),
         ).fetchone()
         if row is None:
             return MoveCheck("invalid", output, nfc(new_stem or ""), None, False, None)
         target_cid, target_folder, target_pending, target_claimed = (
             row[0], row[1], row[2], bool(row[3]))
-        target_dir = output / target_folder
+        target_dir = campaign_folders.folder_path(output, target_folder, row[4], row[5])
+        if row[6] or not campaign_folders.root_available(row[4]):
+            # Mid root move, or its root is offline: _folder_taken_detail says which.
+            return MoveCheck("folder_taken", target_dir, nfc(new_stem or ""), None, False, None)
 
     stem = ""
     if new_stem is not None:
@@ -1287,12 +1297,25 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
         if not expected.is_dir():
             return MoveOutcome("unavailable")
 
+    r = file_registry.roots(data_dir=data_dir, output_dir=output)
+
+    def home(key: tuple, path: Path) -> Path:
+        if key[0] != "audio":
+            return expected / path.name
+        # Data-dir audio is named by id; beside the .md it is <stem><suffix>.
+        name = (f"{stem}{path.suffix}"
+                if _dirs_equal(path.parent, r.data / file_registry.TRANSCRIPT_AUDIO_DIR, False)
+                else path.name)
+        return audio_home(transcript_id, name, expected, r)
+
     md_moves = not _dirs_equal(old_dir, expected, fold)
-    if not md_moves and all(_dirs_equal(p.parent, expected, fold) for p in companions.values()):
+    homes = {key: home(key, path) for key, path in companions.items()}
+    if not md_moves and all(_same_location(path, homes[key], fold)
+                            for key, path in companions.items()):
         return MoveOutcome("unchanged", new_stem=stem)
 
-    targets = [(path, expected / path.name) for path in companions.values()
-               if os.path.lexists(path) and not _dirs_equal(path.parent, expected, fold)]
+    targets = [(path, homes[key]) for key, path in companions.items()
+               if os.path.lexists(path) and not _same_location(path, homes[key], fold)]
     if md_moves:
         targets.insert(0, (md, expected / f"{stem}.md"))
     for src, dst in targets:
@@ -1300,7 +1323,7 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
             return MoveOutcome("clash", new_stem=stem, clash_modified=_modified_local(dst))
 
     owner = file_registry.Owner("transcript", transcript_id)
-    rows = {(r.kind, r.label or ""): r for r in
+    rows = {(row.kind, row.label or ""): row for row in
             file_registry.files_for(owner, data_dir=data_dir, output_dir=output)}
     kept: list = []
     if md_moves:
@@ -1311,12 +1334,15 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
                                   data_dir=data_dir, output_dir=output)
             return MoveOutcome("locked", kept=[md])
     for key, path in companions.items():
-        if _dirs_equal(path.parent, expected, fold):
+        target = homes[key]
+        if _same_location(path, target, fold):
             continue
         row = rows.get(key)
         if row is None:
             continue
-        if file_registry.move(row, expected / path.name,
+        if target.parent == r.data / file_registry.TRANSCRIPT_AUDIO_DIR:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        if file_registry.move(row, target,
                               data_dir=data_dir, output_dir=output) in ("conflict", "error"):
             kept.append(path)
     if kept:
@@ -2329,17 +2355,28 @@ def rename_companions(transcript_id: int, old_stem: str, new_stem: str, *,
     if registered:
         rows = file_registry.files_for(owner, data_dir=data_dir, output_dir=output_dir)
 
+    r = file_registry.roots(data_dir=data_dir, output_dir=output_dir)
     kept: list[Path] = []
     for row in rows:
-        if row.kind == "transcript" or row.root != "output":
+        if row.kind == "transcript" or (row.root == "data" and row.kind != "audio"):
             continue
-        if is_old(row.path.name):
+        if row.root == "data":
+            # Audio kept in the data dir is named by id: a rename leaves it,
+            # and a move out of a campaign root brings it back beside the .md.
+            if dst_dir is None:
+                continue
+            target = audio_home(transcript_id, new_stem + row.path.suffix, dst_dir, r)
+            if _same_location(row.path, target, False):
+                continue
+        elif is_old(row.path.name):
             tail = nfc(row.path.name)[len(old_stem):]
             target = target_dir / (new_stem + tail)
         elif dst_dir is not None:
             target = dst_dir / row.path.name
         else:
             continue
+        if row.kind == "audio" and row.root != "data":
+            target = audio_home(transcript_id, target.name, target.parent, r)
         # A companion the user already moved along with the .md is re-pointed,
         # not moved (its source is gone and its target is already there).
         if dst_dir is not None and not os.path.lexists(row.path) and os.path.lexists(target):
@@ -2348,6 +2385,8 @@ def rename_companions(transcript_id: int, old_stem: str, new_stem: str, *,
             except (ValueError, sqlite3.Error, OSError):
                 pass
             continue
+        if target.parent == r.data / file_registry.TRANSCRIPT_AUDIO_DIR:
+            target.parent.mkdir(parents=True, exist_ok=True)
         result = file_registry.move(row, target, data_dir=data_dir, output_dir=output_dir)
         if result in ("conflict", "error"):
             kept.append(row.path)
@@ -2721,6 +2760,27 @@ def audio_target(md_path: Path, *, data_dir: Optional[Path] = None,
                 return None
             return r.data / file_registry.TRANSCRIPT_AUDIO_DIR / f"{loc.id}.flac"
     return safe_path(md_path.stem, ".flac", md_path.parent)
+
+
+def _under_campaign_root(directory: Path, r: "file_registry.Roots") -> bool:
+    """Whether ``directory`` is a campaign root's folder (or inside one)."""
+    return any(root == "campaign" for root, _rel in r.readings(Path(directory) / "x"))
+
+
+def audio_home(transcript_id: int, name: str, directory: Path,
+               r: "file_registry.Roots") -> Path:
+    """Where a transcript's audio file belongs when its ``.md`` is in
+    ``directory``: ``directory / name`` normally; for a campaign root,
+    ``<data>/transcript-audio/<transcript id><suffix of name>``. Used by every
+    move and rename so audio never lands in a vault."""
+    if _under_campaign_root(directory, r):
+        return r.data / file_registry.TRANSCRIPT_AUDIO_DIR / f"{transcript_id}{Path(name).suffix}"
+    return Path(directory) / name
+
+
+def _same_location(a: Path, b: Path, fold: bool) -> bool:
+    return (_dirs_equal(a.parent, b.parent, fold)
+            and file_registry._key(a.name, fold) == file_registry._key(b.name, fold))
 
 
 def _same_file(a: Path, b: Path) -> bool:

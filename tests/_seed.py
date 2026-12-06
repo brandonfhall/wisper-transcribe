@@ -69,8 +69,11 @@ def sidecar_data(sidecar_path: Path) -> dict:
 
 
 def seed_job(job_id: str, *, job_type: str = "transcription", status: str = "pending",
-             recording_id: Optional[str] = None, data_dir: Optional[Path] = None) -> None:
-    """A row in job history (e.g. an active transcription for a recording)."""
+             recording_id: Optional[str] = None, kwargs: Optional[dict] = None,
+             data_dir: Optional[Path] = None) -> None:
+    """A row in job history (e.g. an active transcription for a recording).
+    ``kwargs`` are the job's submit arguments (``{"campaign": slug}`` ties it
+    to a campaign, as a real submit does)."""
     import types
     from datetime import datetime
 
@@ -81,7 +84,8 @@ def seed_job(job_id: str, *, job_type: str = "transcription", status: str = "pen
         id=job_id, job_type=job_type, status=status, created_at=now,
         started_at=now if status != "pending" else None,
         finished_at=now if status in ("completed", "failed") else None,
-        error="Cancelled" if status == "failed" else None, kwargs={}, log_lines=[],
+        error="Cancelled" if status == "failed" else None, kwargs=dict(kwargs or {}),
+        log_lines=[],
         recording_id=recording_id, output_path=None,
     ), data_dir)
 

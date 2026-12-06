@@ -1107,6 +1107,46 @@ def campaigns_rename(slug: str, new_name: str):
     raise click.ClickException(_CAMPAIGN_CODE_MESSAGES.get(outcome.status, outcome.status))
 
 
+@campaigns.command("set-folder")
+@click.argument("slug")
+@click.argument("path", required=False)
+@click.option("--subfolder", default=None,
+              help="The folder inside PATH that wisper writes to (default: Transcripts).")
+@click.option("--clear", is_flag=True,
+              help="Move the campaign back into your transcripts folder.")
+def campaigns_set_folder(slug: str, path: Optional[str], subfolder: Optional[str], clear: bool):
+    """Keep a campaign's files in PATH/<subfolder>, e.g. a folder in your Obsidian vault.
+
+    PATH must already exist. Everything else in PATH is left alone. The
+    campaign's sessions, summaries, journal, and recaps move there; their
+    audio moves to wisper's data folder. With --clear they move back.
+    """
+    from .campaign_manager import _validate_campaign_slug
+    from .campaign_roots import ROOT_ERROR_MESSAGES, set_root
+
+    safe = _validate_campaign_slug(slug)
+    if safe is None:
+        raise click.ClickException(f"Invalid campaign slug: {slug!r}")
+    if clear == (path is not None):
+        raise click.UsageError("Give a PATH, or --clear (not both).")
+    if clear and subfolder is not None:
+        raise click.UsageError("--subfolder needs a PATH.")
+    from . import campaign_folders
+    campaign_folders.finish_pending_renames()
+    try:
+        outcome = set_root(safe, None if clear else path, subfolder)
+    except KeyError:
+        raise click.ClickException(f"Campaign {safe!r} not found.")
+    if outcome.status == "unchanged":
+        click.echo(ROOT_ERROR_MESSAGES["unchanged"])
+        return
+    if outcome.status != "moved":
+        raise click.ClickException(ROOT_ERROR_MESSAGES.get(outcome.status, outcome.status))
+    click.echo(f"Moved {outcome.moved} file(s); the campaign's folder is now {outcome.directory}.")
+    for kept in outcome.kept:
+        click.echo(f"  Couldn't delete the old copy of {kept.name}; it is still at {kept}.")
+
+
 @campaigns.command("show")
 @click.argument("slug")
 def campaigns_show(slug: str):
@@ -1132,7 +1172,12 @@ def campaigns_show(slug: str):
         pending = conn.execute(
             "SELECT folder_pending FROM campaigns WHERE id = ?", (campaign.id,)
         ).fetchone()
-    click.echo(f"Folder:   {campaign.folder}")
+    from .campaign_roots import describe
+    where = describe(safe)
+    state = {"ok": "", "unavailable": "  (UNAVAILABLE: reconnect the drive or folder)",
+             "missing": "  (MISSING: see Needs attention)", "pending": "  (move pending)",
+             "unclaimed": "  (not created yet)"}[where["state"]]
+    click.echo(f"Folder:   {where['folder']}{state}")
     if pending is not None and pending[0] is not None:
         click.echo(f"Rename pending → {pending[0]}")
     from .journal import journal_path, journal_stale_since, sync_journal

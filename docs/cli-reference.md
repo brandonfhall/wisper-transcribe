@@ -227,8 +227,11 @@ Campaigns let you track multiple games with separate player rosters. Speaker voi
 ```bash
 wisper campaigns list                                    # show all campaigns
 wisper campaigns create "D&D Mondays"                   # create a campaign and its folder (prints the slug and folder)
-wisper campaigns show d-d-mondays                       # roster table with the folder name
+wisper campaigns show d-d-mondays                       # roster table with the folder and its state
 wisper campaigns rename d-d-mondays "D&D Tuesdays"     # rename the display name, slug, folder, and journal file
+wisper campaigns set-folder d-d-mondays "C:\Vault\TTRPG\D&D Mondays"  # keep its files in <that folder>\Transcripts
+wisper campaigns set-folder d-d-mondays "C:\Vault\TTRPG\D&D Mondays" --subfolder "Session logs"
+wisper campaigns set-folder d-d-mondays --clear         # move it back into the transcripts folder
 wisper campaigns add-member d-d-mondays alice --role DM # add a player (must be enrolled)
 wisper campaigns add-member d-d-mondays bob --role Player --character "Theron"
 wisper campaigns remove-member d-d-mondays charlie      # remove from roster only (keeps voice profile)
@@ -242,6 +245,8 @@ wisper campaigns reorder d-d-mondays --set "s01,s02,s03" # replace the whole ord
 `delete` exits 1 and prints the sessions when any of them can't be deleted or moved (a file open in another program): the campaign is kept with what's left. Without `--delete-transcripts` the campaign's journal, combined summary, and recaps and its folder stay on disk; creating a campaign of that name again re-claims them.
 
 `rename` changes the display name, the slug, the campaign's folder on disk, and its journal file together. A rename that can't finish (a file open in another program) prints a notice and stays pending; `wisper campaigns show` reports `Rename pending → <folder>`, and the Transcripts page's Needs attention panel offers Retry.
+
+`set-folder` keeps a campaign somewhere other than your transcripts folder, such as next to your own notes in an Obsidian vault. wisper writes only into one subfolder of the folder you give (`Transcripts` unless you pass `--subfolder`) and never reads or changes anything else there. The folder must already exist and can't be inside your transcripts folder or wisper's data folder, or overlap another campaign's folder. The subfolder must be absent, empty, or hold only this campaign's own files. The campaign's sessions, summaries, journal, and recaps move into the subfolder; their audio moves to wisper's data folder (`transcript-audio/`), so a synced vault holds no large audio files. Files are copied and checked before the originals are deleted, so a folder on another drive works, and nothing changes if a copy fails. `--clear` moves everything back. A job running for the campaign refuses the move. When the folder is unavailable (an unplugged drive, a sync app offline), `wisper campaigns show` says so and the campaign's sessions are left alone until it is back: nothing is flagged missing.
 
 `reorder` sets the order sessions are folded into the journal and numbered on the campaign page. The order is when each transcript was added to the campaign, not its date, so a late-added session can land out of place. `--set` takes every transcript stem in the campaign, comma-separated, and errors unless it is an exact permutation of the current list.
 

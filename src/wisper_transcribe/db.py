@@ -1254,7 +1254,7 @@ END;
 # `files` gains the `campaign` root: rel_path is `<campaign id>/<file name>`,
 # resolved through that campaign's folder, so a row keeps its location when its
 # owner changes and a root change needs no row rewrite. A transcript's audio
-# may live in the data dir as `transcript-audio/<transcript id>.flac`, so a
+# may live in the data dir as `transcript-audio/<transcript id>.<ext>` (a new copy is always `.flac`; a legacy file keeps its own extension), so a
 # synced vault holds only text. The root no longer follows from the kind alone.
 #
 # Campaign ids aren't AUTOINCREMENT, so a deleted campaign's id can be reused:
@@ -1329,7 +1329,10 @@ CREATE TABLE files_new (
   CHECK (root <> 'campaign' OR campaign_id IS NULL
          OR substr(rel_path, 1, instr(rel_path, '/') - 1) = CAST(campaign_id AS TEXT)),
   CHECK (kind <> 'audio' OR root <> 'data'
-         OR rel_path = 'transcript-audio/' || transcript_id || '.flac'),
+         OR (substr(rel_path, 1, length('transcript-audio/' || transcript_id || '.'))
+               = 'transcript-audio/' || transcript_id || '.'
+             AND length(rel_path) > length('transcript-audio/' || transcript_id || '.')
+             AND instr(substr(rel_path, 18), '/') = 0)),
   CHECK ((kind IN ('excerpt', 'excerpt_text', 'per_user', 'recap')) = (label IS NOT NULL)),
   CHECK (kind <> 'per_user' OR label IN ('mic', 'system') OR label NOT GLOB '*[^0-9]*'),
   CHECK ((size IS NULL) = (mtime_ns IS NULL)),

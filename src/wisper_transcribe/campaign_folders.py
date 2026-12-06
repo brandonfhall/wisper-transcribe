@@ -979,8 +979,12 @@ def finish_pending_renames(data_dir: Optional[Path] = None) -> None:
 
     Startup calls this before reconcile. A rename that can't finish (a locked
     folder, an absent output root, a job) logs and stays pending for Needs
-    attention; the next startup or Retry finishes it.
+    attention; the next startup or Retry finishes it. A pending campaign root
+    move is finished or rolled back here too
+    (``campaign_roots.finish_pending_root_moves``).
     """
+    from .campaign_roots import finish_pending_root_moves
+
     try:
         with db.connection(data_dir) as conn:
             ids = [r[0] for r in conn.execute(
@@ -993,6 +997,7 @@ def finish_pending_renames(data_dir: Optional[Path] = None) -> None:
             finish_folder_rename(campaign_id, data_dir=data_dir)
         except Exception:
             log.exception("Could not finish the folder rename for campaign %s", campaign_id)
+    finish_pending_root_moves(data_dir)
 
 
 def claim_folder(campaign_id: int, conn: Optional[sqlite3.Connection] = None, *,
