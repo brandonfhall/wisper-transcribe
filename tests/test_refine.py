@@ -186,15 +186,43 @@ def test_fix_vocabulary_no_known_terms_returns_empty():
     assert out == []
 
 
-def test_fix_vocabulary_soft_fails_on_llm_error():
+def test_fix_vocabulary_raises_when_first_call_unavailable():
+    # A rejected key or dead server fails the first call: the pass never ran,
+    # so the caller must see an error rather than "no changes needed".
     from wisper_transcribe.llm.errors import LLMUnavailableError
 
     client = MagicMock()
     client.complete_json.side_effect = LLMUnavailableError("unreachable")
+    with pytest.raises(LLMUnavailableError):
+        fix_vocabulary("**Alice**: Kira\n", hotwords=["Kyra"],
+                       character_names=[], client=client)
+
+
+def test_fix_vocabulary_soft_fails_on_bad_response():
+    from wisper_transcribe.llm.errors import LLMResponseError
+
+    client = MagicMock()
+    client.complete_json.side_effect = LLMResponseError("not json")
     with pytest.warns(UserWarning, match="LLM call failed"):
         edits = fix_vocabulary("**Alice**: Kira\n", hotwords=["Kyra"],
                                 character_names=[], client=client)
     assert edits == []
+
+
+def test_fix_vocabulary_keeps_partial_results_when_provider_drops(monkeypatch):
+    from wisper_transcribe import refine as _refine
+    from wisper_transcribe.llm.errors import LLMUnavailableError
+
+    monkeypatch.setattr(_refine, "VOCABULARY_BATCH_SIZE", 1)
+    client = MagicMock()
+    client.complete_json.side_effect = [
+        {"changes": [{"original": "Kira", "corrected": "Kyra", "reason": "name"}]},
+        LLMUnavailableError("dropped"),
+    ]
+    with pytest.warns(UserWarning, match="LLM call failed"):
+        edits = fix_vocabulary("**Alice**: Kira\n**Bob**: Kira again\n", hotwords=["Kyra"],
+                                character_names=[], client=client)
+    assert [(e.original, e.corrected) for e in edits] == [("Kira", "Kyra")]
 
 
 def test_fix_vocabulary_dedupes_across_batches():

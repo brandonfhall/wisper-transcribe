@@ -131,7 +131,9 @@ def fix_vocabulary(body: str, hotwords: list[str], character_names: list[str],
 
     Returns validated Edit objects ready to be applied. Invalid edits
     (freeform rewrites, changes to tokens not in the known list) are dropped
-    silently with a warning count emitted at the end.
+    silently with a warning count emitted at the end. An LLM failure after
+    the first chunk returns the edits so far; ``LLMUnavailableError`` on the
+    first call propagates.
     """
     known_terms = sorted({t.strip() for t in (hotwords or []) + (character_names or []) if t and t.strip()})
     if not known_terms:
@@ -147,15 +149,21 @@ def fix_vocabulary(body: str, hotwords: list[str], character_names: list[str],
     rejected = 0
 
     known_header = "Proper nouns (must be spelled exactly): " + ", ".join(known_terms)
+    answered = 0
     for chunk in _batch(lines, VOCABULARY_BATCH_SIZE):
         numbered = "\n".join(f"{i + 1}. {line}" for i, line in enumerate(chunk))
         user = f"{known_header}\n\nLines:\n{numbered}"
         try:
             data = client.complete_json(_VOCAB_SYSTEM, user, _VOCAB_SCHEMA)
         except (LLMUnavailableError, LLMResponseError) as exc:
+            # Unreachable on the first call (bad key, server down): fail, so
+            # the caller doesn't report a pass that never ran.
+            if isinstance(exc, LLMUnavailableError) and not answered:
+                raise
             warnings.warn(f"fix_vocabulary: LLM call failed ({exc}); returning partial results.",
                           stacklevel=2)
             break
+        answered += 1
 
         changes = data.get("changes") if isinstance(data, dict) else None
         if not isinstance(changes, list):
@@ -312,6 +320,7 @@ def identify_unknown_speakers(body: str, profiles: dict[str, SpeakerProfile],
 
     suggestions: list[SpeakerSuggestion] = []
     seen_keys: set[tuple[int, str]] = set()
+    answered = 0
 
     step = max(1, UNKNOWN_WINDOW_SIZE - UNKNOWN_WINDOW_OVERLAP)
     for start in range(0, len(lines), step):
@@ -331,11 +340,14 @@ def identify_unknown_speakers(body: str, profiles: dict[str, SpeakerProfile],
         try:
             data = client.complete_json(_UNKNOWN_SYSTEM, user, _UNKNOWN_SCHEMA)
         except (LLMUnavailableError, LLMResponseError) as exc:
+            if isinstance(exc, LLMUnavailableError) and not answered:
+                raise
             warnings.warn(
                 f"identify_unknown_speakers: LLM call failed ({exc}); returning partial results.",
                 stacklevel=2,
             )
             break
+        answered += 1
 
         raw = data.get("suggestions") if isinstance(data, dict) else None
         if not isinstance(raw, list):

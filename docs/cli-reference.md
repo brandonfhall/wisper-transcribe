@@ -285,7 +285,7 @@ wisper campaigns journal d-d-mondays --export -o journal.md
 
 A session is "pending" once it has a `.summary.md`. With no flags the command folds the single oldest unjournalled session; re-run (or use `--all`) to catch up the rest. Sessions already folded are tracked in wisper's database and skipped. `--export` adds that list back as `journaled_sessions:` in the frontmatter (`journal.md` itself doesn't carry it).
 
-`--rebuild` starts the journal over from each session's existing `.summary.md`, in campaign order — one LLM call per session, plus one for any session that has no summary yet. Your edits to summaries are kept. Add `--resummarize` to re-summarize every transcript first, overwriting the summaries (two calls per session) — for when the summaries themselves are bad. Both ask for confirmation, showing the call count, unless `--yes` is passed. Sessions whose transcript is missing or whose summary fails are skipped and reported. `--session`, `--all`, `--rebuild`, and `--export` are mutually exclusive.
+`--rebuild` starts the journal over from each session's existing `.summary.md`, in campaign order — one LLM call per session, plus one for any session that has no summary yet. Your edits to summaries are kept. Add `--resummarize` to re-summarize every transcript first, overwriting the summaries (two calls per session) — for when the summaries themselves are bad. Both ask for confirmation, showing the call count, unless `--yes` is passed. Sessions whose transcript is missing or whose LLM response is unusable are skipped and reported. If the provider can't be reached or rejects the API key, the rebuild stops and exits non-zero. The old journal is replaced only once the first session folds, so a rebuild that folds nothing leaves it unchanged (and exits non-zero). `--session`, `--all`, `--rebuild`, and `--export` are mutually exclusive.
 
 **Stale journal:** moving a folded session to another campaign, removing it from the campaign, deleting it, or re-transcribing it never edits the journal text; it marks the journal stale instead. `wisper campaigns show <slug>` prints `Journal: STALE since …` with the rebuild command. Deleting the journal file by hand starts a fresh journal (every session becomes pending again); editing it by hand is fine, and later folds build on your edits.
 
@@ -409,7 +409,7 @@ wisper refine session05.md --provider anthropic         # override default provi
 
 Options: `--tasks`, `--provider {ollama,ollama-cloud,lmstudio,anthropic,openai,google}`, `--model NAME`, `--endpoint URL` (ollama/lmstudio), `--dry-run/--apply`, `--no-color`.
 
-Safety: YAML frontmatter is never sent to the LLM and is preserved byte-for-byte. Network failures soft-fail with a warning and leave the transcript untouched.
+Safety: YAML frontmatter is never sent to the LLM and is preserved byte-for-byte. If the provider can't be reached or rejects the API key, the command exits with an error and the transcript is untouched. If it drops partway through, the edits found so far are kept, with a warning.
 
 ---
 

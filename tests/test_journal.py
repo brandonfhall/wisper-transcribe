@@ -345,6 +345,84 @@ def test_rebuild_campaign_partial_llm_failure_still_folds_successes(tmp_path, ou
     assert result.journal.journaled_sessions == ["s2"]
 
 
+class _UnavailableClient(FakeClient):
+    """Every call fails the way a rejected key or a dead server does."""
+
+    def complete(self, system, user):
+        from wisper_transcribe.llm.errors import LLMUnavailableError
+        self.calls.append((system, user))
+        raise LLMUnavailableError("401 Unauthorized")
+
+    def complete_json(self, system, user, schema):
+        from wisper_transcribe.llm.errors import LLMUnavailableError
+        self.json_calls.append((system, user))
+        raise LLMUnavailableError("401 Unauthorized")
+
+
+def _journal_with_one_fold(tmp_path, out_dir):
+    create_campaign("My Game", data_dir=tmp_path)
+    for stem in ("s1", "s2"):
+        _seed.seed_transcript(stem, campaign="my-game", write_md=True, data_dir=tmp_path)
+        _write_transcript(out_dir, stem)
+    _write_summary(out_dir, "s1")
+    journal.update_journal("my-game", FakeClient(body="## Story So Far\n\nKeep this."),
+                           {}, data_dir=tmp_path)
+    return journal.journal_path("my-game", data_dir=tmp_path)
+
+
+@pytest.mark.parametrize("rebuild", ["rebuild_campaign", "refold_campaign"])
+def test_rebuild_with_provider_unavailable_raises_and_keeps_the_journal(tmp_path, out_dir,
+                                                                        rebuild):
+    from wisper_transcribe.llm.errors import LLMUnavailableError
+
+    jpath = _journal_with_one_fold(tmp_path, out_dir)
+    client = _UnavailableClient()
+    with pytest.raises(LLMUnavailableError):
+        getattr(journal, rebuild)("my-game", client, {}, data_dir=tmp_path)
+
+    # One failed call, not one per session: the provider is down for all of them.
+    assert len(client.calls) + len(client.json_calls) == 1
+    assert "Keep this." in jpath.read_text(encoding="utf-8")
+    assert journal.journaled_stems("my-game", tmp_path) == ["s1"]
+
+
+def test_refold_with_provider_unavailable_at_the_fold_keeps_the_journal(tmp_path, out_dir):
+    from wisper_transcribe.llm.errors import LLMUnavailableError
+
+    jpath = _journal_with_one_fold(tmp_path, out_dir)
+    _write_summary(out_dir, "s2")  # every session summarized: the first LLM call is a fold
+    client = _UnavailableClient()
+    with pytest.raises(LLMUnavailableError):
+        journal.refold_campaign("my-game", client, {}, data_dir=tmp_path)
+
+    assert client.json_calls == [] and len(client.calls) == 1
+    assert "Keep this." in jpath.read_text(encoding="utf-8")
+    assert journal.journaled_stems("my-game", tmp_path) == ["s1"]
+
+
+def test_rebuild_where_every_session_fails_keeps_the_journal(tmp_path, out_dir):
+    from wisper_transcribe.llm.errors import LLMResponseError
+
+    jpath = _journal_with_one_fold(tmp_path, out_dir)
+    result = journal.rebuild_campaign("my-game", FakeClient(json_error=LLMResponseError("bad")),
+                                      {}, data_dir=tmp_path)
+
+    assert result.journal is None and len(result.skipped) == 2
+    assert "Keep this." in jpath.read_text(encoding="utf-8")
+    assert journal.journaled_stems("my-game", tmp_path) == ["s1"]
+
+
+def test_rebuild_replaces_the_journal_once_the_first_fold_succeeds(tmp_path, out_dir):
+    jpath = _journal_with_one_fold(tmp_path, out_dir)
+    _write_summary(out_dir, "s2")
+    result = journal.refold_campaign("my-game", FakeClient(body="## Story So Far\n\nNew."),
+                                     {}, data_dir=tmp_path)
+
+    assert result.journal.journaled_sessions == ["s1", "s2"]
+    assert "Keep this." not in jpath.read_text(encoding="utf-8")
+    assert _campaign_row(tmp_path)["journal_stale_since"] is None
+
+
 def test_rebuild_campaign_unknown_campaign_raises(tmp_path, out_dir):
     with pytest.raises(KeyError):
         journal.rebuild_campaign("ghost", FakeClient(), {}, data_dir=tmp_path)
@@ -636,6 +714,61 @@ def test_run_journal_job_rebuild_refolds_existing_summaries(tmp_path, out_dir, m
     assert (out_dir / "s1.summary.md").read_text(encoding="utf-8") == "KEEP ME"
     assert client.json_calls == [] and len(client.calls) == 1
     assert "KEEP ME" in client.calls[0][1]
+
+
+def test_run_journal_job_rebuild_fails_when_provider_unavailable(tmp_path, out_dir, monkeypatch):
+    """A rejected key fails the rebuild job and leaves the journal alone."""
+    monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
+    from wisper_transcribe.llm.errors import LLMUnavailableError
+    from wisper_transcribe.web import jobs as jobs_mod
+
+    jpath = _journal_with_one_fold(tmp_path, out_dir)
+    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
+    import wisper_transcribe.llm as llm_mod
+    monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: _UnavailableClient())
+
+    q = jobs_mod.JobQueue()
+    job = q.submit_journal("my-game", rebuild=True)
+    with pytest.raises(LLMUnavailableError):
+        q._run_journal_job(job)
+
+    assert job.status == jobs_mod.FAILED
+    assert job.error == jobs_mod.LLM_UNAVAILABLE_ERROR
+    assert any(line.startswith("LLM unavailable") for line in job.log_lines)
+    assert "Keep this." in jpath.read_text(encoding="utf-8")
+
+
+def test_run_journal_job_rebuild_fails_when_nothing_folds(tmp_path, out_dir, monkeypatch):
+    monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
+    from wisper_transcribe.llm.errors import LLMResponseError
+    from wisper_transcribe.web import jobs as jobs_mod
+
+    _journal_with_one_fold(tmp_path, out_dir)
+    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
+    import wisper_transcribe.llm as llm_mod
+    monkeypatch.setattr(llm_mod, "get_client",
+                        lambda *a, **k: FakeClient(json_error=LLMResponseError("bad")))
+
+    q = jobs_mod.JobQueue()
+    job = q.submit_journal("my-game", rebuild=True, resummarize=True)
+    q._run_journal_job(job)
+
+    assert job.status == jobs_mod.FAILED
+    assert job.error == jobs_mod.NOTHING_FOLDED_ERROR
+
+
+def test_cli_rebuild_exits_nonzero_when_provider_unavailable(tmp_path, out_dir, monkeypatch):
+    from click.testing import CliRunner
+    from wisper_transcribe import cli
+
+    monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
+    jpath = _journal_with_one_fold(tmp_path, out_dir)
+    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: _UnavailableClient())
+    res = CliRunner().invoke(cli.main, ["campaigns", "journal", "my-game", "--rebuild", "--yes"])
+
+    assert res.exit_code != 0
+    assert "401 Unauthorized" in res.output
+    assert "Keep this." in jpath.read_text(encoding="utf-8")
 
 
 class _Devnull:

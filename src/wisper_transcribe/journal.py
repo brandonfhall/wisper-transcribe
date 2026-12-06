@@ -399,10 +399,20 @@ def _reset_rows(conn, campaign_id: int) -> None:
     )
 
 
+def _legacy_leftovers(safe: str, data_dir: Optional[Path]) -> list[Path]:
+    """The legacy journal and its side files, which a rebuild deletes so it
+    never re-adopts old text."""
+    legacy = legacy_journal_path(safe, data_dir)
+    return [legacy, _pending_path(legacy), legacy.with_name(legacy.name + ADOPTED_SUFFIX)]
+
+
 def reset_journal(slug: str, data_dir: Optional[Path] = None) -> None:
-    """Delete the journal file and its entries (the start of a rebuild).
+    """Delete the journal file and its entries.
 
     The legacy journal is deleted too, so a rebuild never re-adopts old text.
+    A rebuild with sessions to fold doesn't call this: its first successful
+    fold replaces the journal (``update_journal(fresh=True)``), so a failed
+    rebuild leaves the old journal in place.
     """
     safe = _validate_campaign_slug(slug)
     if safe is None:
@@ -416,8 +426,7 @@ def reset_journal(slug: str, data_dir: Optional[Path] = None) -> None:
         file_registry.forget_kind(file_registry.Owner("campaign", row["id"]), "journal",
                                   conn=conn, data_dir=data_dir, output_dir=output)
         _reset_rows(conn, row["id"])
-    legacy = legacy_journal_path(safe, data_dir)
-    doomed = [legacy, _pending_path(legacy), legacy.with_name(legacy.name + ADOPTED_SUFFIX)]
+    doomed = _legacy_leftovers(safe, data_dir)
     if jpath is not None:
         doomed += [jpath, _pending_path(jpath)]
     for path in doomed:
@@ -528,12 +537,19 @@ def _user_prompt(current_body: str, session_stem: str, summary_md: str,
 def update_journal(slug: str, client: LLMClient,
                    profiles: dict[str, SpeakerProfile], *,
                    session_stem: Optional[str] = None,
-                   data_dir: Optional[Path] = None) -> Optional[JournalResult]:
+                   data_dir: Optional[Path] = None,
+                   fresh: bool = False) -> Optional[JournalResult]:
     """Fold one session summary into the campaign journal.
 
     Picks ``session_stem`` if given, else the next unjournalled session in
     campaign order. Returns the JournalResult, or None when there is nothing
     to fold (no pending sessions and no explicit stem).
+
+    ``fresh=True`` starts the journal over with this session: the LLM sees an
+    empty journal, and the commit that records this fold also forgets every
+    earlier entry. The old journal is replaced only once the LLM call has
+    succeeded, so a failure leaves it untouched. Rebuilds use it for their
+    first fold.
 
     Raises:
         ValueError: invalid slug.
@@ -569,7 +585,8 @@ def update_journal(slug: str, client: LLMClient,
     if jpath.exists():
         raw = jpath.read_bytes()
         base_sha = hashlib.sha256(raw).hexdigest()
-        _, body = parse_journal(raw.decode("utf-8"))
+        if not fresh:
+            _, body = parse_journal(raw.decode("utf-8"))
 
     # Choose the session to fold.
     if session_stem is not None:
@@ -620,6 +637,11 @@ def update_journal(slug: str, client: LLMClient,
             ).fetchone()
             if member is None:
                 raise KeyError(f"Session {target!r} is not in campaign {safe!r}")
+            if fresh:
+                file_registry.forget_kind(file_registry.Owner("campaign", campaign["id"]),
+                                          "journal", conn=conn, data_dir=data_dir,
+                                          output_dir=output)
+                _reset_rows(conn, campaign["id"])
             conn.execute(
                 "INSERT INTO journal_entries (transcript_id, campaign_id, folded_at) "
                 "VALUES (?, ?, ?) ON CONFLICT (transcript_id) DO UPDATE SET folded_at = excluded.folded_at",
@@ -637,6 +659,9 @@ def update_journal(slug: str, client: LLMClient,
         log.warning("%s is locked by another program; writing it in place", jpath.name)
         jpath.write_bytes(pending_file.read_bytes())
         pending_file.unlink(missing_ok=True)
+    if fresh:
+        for path in _legacy_leftovers(safe, data_dir):
+            path.unlink(missing_ok=True)
 
     # Registered after the file move: journal.md doesn't exist inside the commit above on a first fold.
     try:
@@ -684,8 +709,12 @@ def _summarize_into_sidecar(campaign_id: int, stem: str, client: LLMClient,
                             sections: Optional[list[str]], result: RebuildResult,
                             report: Callable[[str], None],
                             data_dir: Optional[Path] = None) -> bool:
-    """Summarize a campaign session's ``.md`` into its ``.summary.md``. False = skipped."""
-    from .llm.errors import LLMResponseError, LLMUnavailableError
+    """Summarize a campaign session's ``.md`` into its ``.summary.md``. False = skipped.
+
+    An unusable response skips the session. ``LLMUnavailableError`` (provider
+    unreachable, key rejected) propagates: every later call would fail too.
+    """
+    from .llm.errors import LLMResponseError
     from .summarize import default_summary_path, render_markdown, summarize_transcript
     from .transcript_store import save_summary
 
@@ -700,7 +729,7 @@ def _summarize_into_sidecar(campaign_id: int, stem: str, client: LLMClient,
             transcript_path.read_text(encoding="utf-8"), profiles, client,
             sections=sections, source_transcript=transcript_path.name,
         )
-    except (LLMUnavailableError, LLMResponseError) as exc:
+    except LLMResponseError as exc:
         result.skipped.append((stem, str(exc)))
         report(f"Skipping {stem}: summarize failed ({exc})")
         return False
@@ -713,16 +742,30 @@ def _summarize_into_sidecar(campaign_id: int, stem: str, client: LLMClient,
 def _fold_all(safe: str, stems: list[str], client: LLMClient,
               profiles: dict[str, SpeakerProfile], data_dir: Optional[Path],
               result: RebuildResult, report: Callable[[str], None]) -> None:
-    from .llm.errors import LLMResponseError, LLMUnavailableError
+    """Fold ``stems`` into a journal that starts over.
 
+    The first successful fold replaces the old journal (``fresh=True``), so a
+    rebuild that folds nothing leaves it as it was. A campaign with no
+    sessions at all (nothing folded, nothing skipped) is reset outright.
+    ``LLMUnavailableError`` propagates; any other per-session failure skips
+    that session.
+    """
+    from .llm.errors import LLMResponseError
+
+    if not stems:
+        if not result.skipped:
+            reset_journal(safe, data_dir)
+        return
     for stem in stems:
         report(f"Folding {stem} ...")
         try:
-            result.journal = update_journal(safe, client, profiles,
-                                            session_stem=stem, data_dir=data_dir)
-        except (LLMUnavailableError, LLMResponseError, FileNotFoundError, KeyError) as exc:
+            folded = update_journal(safe, client, profiles, session_stem=stem,
+                                    data_dir=data_dir, fresh=result.journal is None)
+        except (LLMResponseError, FileNotFoundError, KeyError) as exc:
             result.skipped.append((stem, f"fold failed: {exc}"))
             report(f"Fold failed for {stem}: {exc}")
+            continue
+        result.journal = folded
 
 
 def refold_campaign(slug: str, client: LLMClient,
@@ -733,14 +776,18 @@ def refold_campaign(slug: str, client: LLMClient,
                     ) -> RebuildResult:
     """Rebuild the journal from the sessions' existing summaries.
 
-    Resets the journal (file and entries, which also clears the stale flag),
-    then folds every session's ``.summary.md`` in campaign order: one LLM
-    call per session. Summaries are reused as they are, including any edits;
-    a session with no summary yet is summarized first. The default rebuild.
+    Folds every session's ``.summary.md`` in campaign order into a journal
+    that starts over (which also clears the stale flag): one LLM call per
+    session. Summaries are reused as they are, including any edits; a session
+    with no summary yet is summarized first. The default rebuild. The old
+    journal is replaced only when the first fold succeeds; ``journal`` is None
+    in the result when nothing was folded.
 
     Raises:
         ValueError: invalid slug.
         KeyError: campaign not found.
+        LLMUnavailableError: the provider is unreachable or rejected the key.
+            Sessions folded before it stay folded.
     """
     safe = _check_campaign(slug, data_dir)
     report = on_progress or (lambda msg: None)
@@ -756,7 +803,6 @@ def refold_campaign(slug: str, client: LLMClient,
         elif _summarize_into_sidecar(cid, stem, client, profiles, sections, result, report, data_dir):
             foldable.append(stem)
 
-    reset_journal(safe, data_dir)
     _fold_all(safe, foldable, client, profiles, data_dir, result, report)
     return result
 
@@ -768,18 +814,21 @@ def rebuild_campaign(slug: str, client: LLMClient,
                      on_progress: Optional[Callable[[str], None]] = None
                      ) -> RebuildResult:
     """Redrive a campaign from its transcripts: re-summarize every session
-    (overwriting its ``.summary.md``) and fold them all into a freshly-reset
-    journal, in campaign order.
+    (overwriting its ``.summary.md``) and fold them all into a journal that
+    starts over, in campaign order.
 
     Two LLM calls per session, so callers must get the user's confirmation
     first. Use it when the summaries themselves are bad; otherwise
-    :func:`refold_campaign` is cheaper. A missing transcript or a failed
-    summary skips that session (``RebuildResult.skipped``); only freshly
-    summarized sessions are folded.
+    :func:`refold_campaign` is cheaper. A missing transcript or an unusable
+    summary response skips that session (``RebuildResult.skipped``); only
+    freshly summarized sessions are folded. The old journal is replaced only
+    when the first fold succeeds.
 
     Raises:
         ValueError: invalid slug.
         KeyError: campaign not found.
+        LLMUnavailableError: the provider is unreachable or rejected the key.
+            Summaries already rewritten stay rewritten.
     """
     safe = _check_campaign(slug, data_dir)
     report = on_progress or (lambda msg: None)
@@ -790,7 +839,5 @@ def rebuild_campaign(slug: str, client: LLMClient,
     for stem in get_transcripts_for_campaign(safe, data_dir):
         _summarize_into_sidecar(cid, stem, client, profiles, sections, result, report, data_dir)
 
-    # Reset so the fold pass starts clean rather than building on stale content.
-    reset_journal(safe, data_dir)
     _fold_all(safe, list(result.resummarized), client, profiles, data_dir, result, report)
     return result

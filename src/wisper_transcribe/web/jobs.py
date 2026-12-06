@@ -70,6 +70,9 @@ _GENERIC_JOB_ERRORS = {
     JOB_CAMPAIGN_SUMMARY: "Summary generation failed — see server logs",
     JOB_CAMPAIGN_RECAP: "Recap generation failed — see server logs",
 }
+LLM_UNAVAILABLE_ERROR = "LLM provider unavailable — check its API key and that it's reachable"
+LLM_RESPONSE_ERROR = "The LLM returned an unusable response — see the log"
+NOTHING_FOLDED_ERROR = "No session could be folded — see the log"
 
 
 def _record_history(job: "Job", *, required: bool = False) -> None:
@@ -100,7 +103,14 @@ def _set_job_error(job: "Job", exc: BaseException) -> None:
         job.error = job.error or "Cancelled"
         return
     log.error("Job %s (%s) failed", job.id, job.job_type, exc_info=exc)
+    from wisper_transcribe.llm.errors import LLMResponseError, LLMUnavailableError
     from wisper_transcribe.transcript_store import TranscriptExistsError
+    if isinstance(exc, LLMUnavailableError):
+        job.error = LLM_UNAVAILABLE_ERROR
+        return
+    if isinstance(exc, LLMResponseError):
+        job.error = LLM_RESPONSE_ERROR
+        return
     if isinstance(exc, TranscriptExistsError):
         job.error = "Transcript already exists"
         return
@@ -1273,6 +1283,7 @@ class JobQueue:
             rebuild_campaign, refold_campaign, unjournalled_sessions, update_journal,
         )
         from wisper_transcribe.llm import get_client
+        from wisper_transcribe.llm.errors import LLMUnavailableError
         from wisper_transcribe.speaker_manager import load_profiles
 
         slug = job.kwargs["slug"]
@@ -1304,6 +1315,12 @@ class JobQueue:
                             f"Journal written: {result.journal.path.name} "
                             f"({len(result.journal.journaled_sessions)} session(s) folded)"
                         )
+                    elif result.skipped:
+                        # Every session failed: the old journal is untouched.
+                        job.append_log("Nothing was folded; the journal is unchanged.")
+                        job.status = FAILED
+                        job.error = NOTHING_FOLDED_ERROR
+                        return
                     job.status = COMPLETED
                     return
 
@@ -1332,6 +1349,8 @@ class JobQueue:
             job.status = FAILED
             job.error = job.error or "Cancelled"
         except Exception as exc:
+            if isinstance(exc, LLMUnavailableError):
+                job.append_log(f"LLM unavailable: {exc}")
             job.status = FAILED
             _set_job_error(job, exc)
             raise
@@ -1552,6 +1571,7 @@ class JobQueue:
                     transcript_path=transcript_path,
                     do_refine=job.post_refine,
                     do_summarize=job.post_summarize,
+                    soft_fail=True,
                 )
         except InterruptedError:
             # The transcript is already saved; Stop only ends the LLM step.
@@ -1908,8 +1928,15 @@ class JobQueue:
         transcript_path: "Path",  # type: ignore[name-defined]
         do_refine: bool,
         do_summarize: bool,
+        soft_fail: bool = False,
     ) -> None:
-        """Core LLM logic shared by post-processing and standalone LLM jobs."""
+        """Core LLM logic shared by post-processing and standalone LLM jobs.
+
+        A provider error (``LLMUnavailableError``, ``LLMResponseError``)
+        propagates, so a standalone job fails. With ``soft_fail`` (chained
+        after a transcription, whose transcript is already saved) it is
+        logged and the step is skipped.
+        """
         from wisper_transcribe.config import load_config
         from wisper_transcribe.llm import get_client
         from wisper_transcribe.llm.errors import LLMUnavailableError, LLMResponseError
@@ -1946,6 +1973,8 @@ class JobQueue:
                 )
             except (LLMUnavailableError, LLMResponseError) as exc:
                 job.append_log(f"Refine failed: {exc}")
+                if not soft_fail:
+                    raise
                 refined_md, edits = md, []
             if edits and refined_md != md:
                 backup = transcript_path.with_suffix(transcript_path.suffix + ".bak")
@@ -1984,4 +2013,6 @@ class JobQueue:
                 job.summary_path = str(out_path)
             except (LLMUnavailableError, LLMResponseError) as exc:
                 job.append_log(f"Summarize failed: {exc}")
+                if not soft_fail:
+                    raise
             job.output_path = str(transcript_path)
