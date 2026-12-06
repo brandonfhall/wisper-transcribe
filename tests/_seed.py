@@ -214,9 +214,12 @@ def save_campaigns(campaigns: dict[str, Campaign], data_dir: Optional[Path] = No
 
 
 def seed_campaign(display_name: str, slug: Optional[str] = None, *, claimed: bool = False,
+                  root_path: Optional[Path] = None, subfolder: Optional[str] = None,
                   data_dir: Optional[Path] = None) -> int:
     """A campaign row; returns its id. Without ``slug`` the slug derives from the
-    name. ``claimed`` also creates and claims its folder.
+    name. ``claimed`` also creates and claims its folder. ``root_path`` gives it
+    a folder outside the output root (``<root_path>/<subfolder>``, default
+    ``Transcripts``); the root itself must exist for ``claimed``.
 
     A direct insert (test seeding): it makes no folder, so a test that needs one
     on disk makes it, or claims it with ``claimed=True``.
@@ -225,10 +228,11 @@ def seed_campaign(display_name: str, slug: Optional[str] = None, *, claimed: boo
 
     with db.transaction(data_dir) as conn:
         cid = conn.execute(
-            "INSERT INTO campaigns (slug, display_name, folder, created_at) "
-            "VALUES (?, ?, ?, ?) RETURNING id",
+            "INSERT INTO campaigns (slug, display_name, folder, created_at, root_path, "
+            "subfolder) VALUES (?, ?, ?, ?, ?, coalesce(?, 'Transcripts')) RETURNING id",
             (slug or cm._make_slug(display_name), display_name,
-             campaign_folders.unique_folder(display_name, conn), db.now_utc()),
+             campaign_folders.unique_folder(display_name, conn), db.now_utc(),
+             str(root_path) if root_path is not None else None, subfolder),
         ).fetchone()[0]
     if claimed:
         campaign_folders.ensure_folder(cid, data_dir=data_dir)

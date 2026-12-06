@@ -97,7 +97,8 @@ def _digest_path(slug: str, kind: str, label: Optional[str] = None,
 
     def lookup(c: sqlite3.Connection) -> Optional[Path]:
         row = c.execute(
-            "SELECT id, folder, folder_claimed FROM campaigns WHERE slug = ?", (safe,)
+            "SELECT id, folder, folder_claimed, root_path, subfolder FROM campaigns "
+            "WHERE slug = ?", (safe,)
         ).fetchone()
         if row is None:
             return None
@@ -114,7 +115,8 @@ def _digest_path(slug: str, kind: str, label: Optional[str] = None,
                 if not label:
                     return None
                 name = campaign_folders.recap_name(folder, label)
-            return output / folder / name
+            return campaign_folders.folder_path(
+                output, folder, row["root_path"], row["subfolder"]) / name
         return None
 
     if conn is not None:
@@ -509,19 +511,22 @@ def _generate(slug: str, kind: str, target: Path, stems: list[str], *, label: Op
                         model=getattr(client, "model", ""), replaced=replaced)
 
 
-def _prepare(slug: str, data_dir: Optional[Path]) -> tuple[str, int, Path]:
-    """Validate the campaign and resolve its folder; returns (slug, id, folder)."""
+def _prepare(slug: str, data_dir: Optional[Path]) -> tuple[str, int, Path, str]:
+    """Validate the campaign and resolve its folder; returns (slug, id, folder,
+    folder name). Documents are named after the folder name, which for a
+    campaign root is not the directory's name (``Transcripts``)."""
     safe = _check_campaign(slug, data_dir)
     output = get_output_root()
     with db.connection(data_dir) as conn:
-        cid = conn.execute("SELECT id FROM campaigns WHERE slug = ?", (safe,)).fetchone()["id"]
+        row = conn.execute("SELECT id, folder FROM campaigns WHERE slug = ?", (safe,)).fetchone()
+        cid, name = row["id"], row["folder"]
     try:
         folder = campaign_folders.ensure_folder(cid, data_dir=data_dir, output_dir=output)
     except campaign_folders.FolderTakenError:
         raise DigestLocationError("digest_folder_taken") from None
     except FileNotFoundError:
         raise DigestLocationError("digest_output_unavailable") from None
-    return safe, cid, folder
+    return safe, cid, folder, name
 
 
 def generate_combined_summary(slug: str, client: LLMClient,
@@ -537,7 +542,7 @@ def generate_combined_summary(slug: str, client: LLMClient,
         DigestLocationError: the folder or output root is unusable.
         LLMUnavailableError / LLMResponseError: provider failure (propagated).
     """
-    safe, cid, folder = _prepare(slug, data_dir)
+    safe, cid, folder, name = _prepare(slug, data_dir)
     stems = summarized_sessions(safe, data_dir)
     if not stems:
         return None
@@ -546,7 +551,7 @@ def generate_combined_summary(slug: str, client: LLMClient,
         return None
     output = get_output_root()
     target = (combined_summary_path(safe, data_dir, output_dir=output)
-              or folder / campaign_folders.combined_summary_name(folder.name))
+              or folder / campaign_folders.combined_summary_name(name))
     return _generate(safe, COMBINED_SUMMARY, target, stems, label=None,
                      system_prompt=_COMBINED_SYSTEM_PROMPT,
                      user_prompt=combined_summary_prompt(materials, profiles),
@@ -567,7 +572,7 @@ def generate_recap(slug: str, client: LLMClient,
         DigestLocationError: the folder or output root is unusable.
         LLMUnavailableError / LLMResponseError: provider failure (propagated).
     """
-    safe, cid, folder = _prepare(slug, data_dir)
+    safe, cid, folder, name = _prepare(slug, data_dir)
     stems = recap_sessions(safe, sessions, data_dir)
     if not stems:
         return None
@@ -578,7 +583,7 @@ def generate_recap(slug: str, client: LLMClient,
     newest = stems[-1]
     label = nfc(newest)
     target = (recap_path(safe, newest, data_dir, output_dir=output)
-              or folder / campaign_folders.recap_name(folder.name, newest))
+              or folder / campaign_folders.recap_name(name, newest))
     return _generate(safe, RECAP, target, stems, label=label,
                      system_prompt=_RECAP_SYSTEM_PROMPT,
                      user_prompt=recap_prompt(materials, profiles),

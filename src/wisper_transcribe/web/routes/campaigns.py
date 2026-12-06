@@ -39,6 +39,7 @@ _RENAME_ERROR_CODES = {
     "folder_missing": "folder_missing",
     "reserved": "reserved",
     "legacy_journal": "journal_legacy_pending",
+    "unavailable": "campaign_root_unavailable",
 }
 
 

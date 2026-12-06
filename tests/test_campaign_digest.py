@@ -615,9 +615,12 @@ def test_sync_does_not_mistake_a_digest_for_a_session(tmp_path, out_dir):
     (out_dir / "My Game" / "My Game Combined Summary.md").write_text("x", encoding="utf-8")
     (out_dir / "My Game" / "My Game Recap \u2014 s3.md").write_text("x", encoding="utf-8")
     file_registry.sync(output_dir=out_dir, data_dir=tmp_path, scan_only=False)
+    from wisper_transcribe import db
+    with db.connection(tmp_path) as conn:
+        names_by_id = transcript_store.folder_names(conn)
     found = transcript_store._transcript_files(
         transcript_store.transcript_dirs(data_dir=tmp_path, output_dir=out_dir),
-        out_dir, False, set())
+        names_by_id, False, set())
     names = {p.name for p in found.values()}
     assert "My Game Combined Summary.md" not in names
     assert "My Game Recap \u2014 s3.md" not in names

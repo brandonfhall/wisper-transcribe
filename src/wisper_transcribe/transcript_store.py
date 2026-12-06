@@ -57,6 +57,7 @@ MAX_STEM_BYTES = 180
 # their transaction. A page-load reconcile takes it without blocking and skips
 # when it's held. A second process isn't covered (see architecture.md).
 # campaign_folders owns it: it imports nothing that imports this module.
+from . import campaign_folders  # noqa: E402
 from .campaign_folders import _LOCATION_LOCK  # noqa: E402
 
 # os.replace() onto a file another process holds open without
@@ -339,6 +340,9 @@ class Located:
     companions: dict             # (kind, label or "") -> Path, from its files rows
     target_blocked: bool         # campaign folder is taken, pending, or claimed-and-missing
     fold: bool                   # the output root's file_registry._fold
+    # Companion keys kept in the data dir by design (a campaign root's audio,
+    # ``transcript-audio/<id>.flac``): never beside the ``.md``, never misplaced.
+    detached: frozenset = frozenset()
 
     @property
     def dir(self) -> Path:
@@ -358,7 +362,9 @@ class Located:
             return False
         if not _dirs_equal(self.dir, self.expected_dir, self.fold):
             return True
-        for path in self.companions.values():
+        for key, path in self.companions.items():
+            if key in self.detached:
+                continue
             if not _dirs_equal(path.parent, self.dir, self.fold):
                 return True
         return False
@@ -390,32 +396,28 @@ class Located:
 def expected_dir(campaign_id: Optional[int], conn: Optional[sqlite3.Connection] = None, *,
                  output_dir: Optional[Path] = None) -> Path:
     """Where a transcript assigned to ``campaign_id`` belongs. Never creates it."""
+    from .campaign_folders import campaign_dir
+
     output = Path(output_dir) if output_dir is not None else get_output_root()
     if campaign_id is None:
         return output
-    if conn is not None:
-        row = conn.execute(
-            "SELECT folder FROM campaigns WHERE id = ?", (campaign_id,)
-        ).fetchone()
-    else:
-        with db.connection() as c:
-            row = c.execute(
-                "SELECT folder FROM campaigns WHERE id = ?", (campaign_id,)
-            ).fetchone()
-    if row is None:
+    try:
+        return campaign_dir(campaign_id, conn, output_dir=output)
+    except KeyError:
         return output
-    return output / row[0]
 
 
 def _campaign_folder(conn: sqlite3.Connection, campaign_id: Optional[int]) -> Optional[tuple]:
-    """``(folder, folder_pending, folder_claimed)`` for a campaign, else None."""
+    """``(folder, folder_pending, folder_claimed, root_path, subfolder,
+    root_move_pending)`` for a campaign, else None."""
     if campaign_id is None:
         return None
     row = conn.execute(
-        "SELECT folder, folder_pending, folder_claimed FROM campaigns WHERE id = ?",
+        "SELECT folder, folder_pending, folder_claimed, root_path, subfolder, root_move_pending "
+        "FROM campaigns WHERE id = ?",
         (campaign_id,),
     ).fetchone()
-    return None if row is None else (row[0], row[1], bool(row[2]))
+    return None if row is None else (row[0], row[1], bool(row[2]), row[3], row[4], bool(row[5]))
 
 
 def dir_campaign(directory: Path, conn: Optional[sqlite3.Connection] = None, *,
@@ -440,15 +442,26 @@ def dir_campaign(directory: Path, conn: Optional[sqlite3.Connection] = None, *,
 
 def _dir_campaign_in(conn: sqlite3.Connection, directory: Path,
                  output: Path, fold: bool) -> tuple[bool, Optional[int]]:
-    """Whether ``directory`` is the output root or a claimed campaign folder."""
+    """Whether ``directory`` is the output root or a claimed campaign folder
+    (under the output root or a campaign root). A campaign mid root move owns
+    neither folder until the move finishes."""
+    from .campaign_folders import folder_path
+
     if _dirs_equal(directory, output, fold):
         return True, None
     rows = conn.execute(
-        "SELECT id, folder, folder_pending, folder_claimed FROM campaigns"
+        "SELECT id, folder, folder_pending, folder_claimed, root_path, subfolder, "
+        "root_move_pending FROM campaigns"
     ).fetchall()
     for row in rows:
         cid, folder, pending, claimed = row[0], row[1], row[2], bool(row[3])
-        if not claimed:
+        if not claimed or row[6]:
+            continue
+        if row[4]:
+            ext = folder_path(output, folder, row[4], row[5])
+            if _dirs_equal(directory, ext, file_registry._fold(ext)
+                           if ext.is_dir() else fold):
+                return True, cid
             continue
         if _dirs_equal(directory, output / folder, fold):
             return True, cid
@@ -469,12 +482,13 @@ def locate(transcript_id: int, conn: Optional[sqlite3.Connection] = None, *,
     """
     output = Path(output_dir) if output_dir is not None else get_output_root()
     if conn is not None:
-        return _locate_in(conn, transcript_id, output)
+        return _locate_in(conn, transcript_id, output, data_dir)
     with db.connection(data_dir) as c:
-        return _locate_in(c, transcript_id, output)
+        return _locate_in(c, transcript_id, output, data_dir)
 
 
-def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path) -> Optional[Located]:
+def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path,
+               data_dir: Optional[Path] = None) -> Optional[Located]:
     row = conn.execute(
         "SELECT t.id, t.stem, t.campaign_id, t.missing_since, c.folder "
         "FROM transcripts t LEFT JOIN campaigns c ON c.id = t.campaign_id "
@@ -484,44 +498,52 @@ def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path) -> Op
     if row is None:
         return None
     tid, stem, campaign_id, missing_since = row[0], row[1], row[2], row[3]
-    folder = row[4]
-    expected = output / folder if campaign_id is not None and folder is not None else output
+    roots = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
+    expected = roots.campaign_dir(campaign_id, row[4])
     files = conn.execute(
         "SELECT kind, label, root, rel_path FROM files WHERE transcript_id = ? ORDER BY id",
         (tid,),
     ).fetchall()
     md = None
     companions: dict = {}
+    detached: set = set()
+    external = campaign_id in roots.campaigns
     for kind, label, root, rel_path in files:
-        path = db.from_rel(rel_path, output)
+        path = roots.path(root, rel_path)
         if kind == "transcript":
             if md is None:
                 md = path
         else:
-            companions.setdefault((kind, label or ""), path)
+            key = (kind, label or "")
+            if key not in companions and root == "data" and external:
+                detached.add(key)
+            companions.setdefault(key, path)
     if md is None:
         md = expected / f"{stem}.md"
-    fold = file_registry._fold(output)
+    fold = (roots.fold("campaign", f"{campaign_id}/x") if external
+            else roots.fold("output", ""))
     return Located(tid, stem, campaign_id, expected, md, missing_since is not None,
-                   companions, _target_blocked(conn, campaign_id, output), fold)
+                   companions, _target_blocked(conn, campaign_id, output), fold,
+                   frozenset(detached))
 
 
 def _target_blocked(conn: sqlite3.Connection, campaign_id: Optional[int], output: Path) -> bool:
     """Whether the campaign's target folder can't be written to right now.
 
     True for an unclaimed folder holding files wisper doesn't own (taken), a
-    folder rename in progress (pending), or a claimed folder gone from disk
-    (missing). A plain unassigned transcript (campaign_id None) is never blocked.
+    folder rename or root move in progress (pending), a claimed folder gone
+    from disk (missing), or a campaign root that isn't there (unavailable). A
+    plain unassigned transcript (campaign_id None) is never blocked.
     """
-    from .campaign_folders import holds_only_wisper
+    from .campaign_folders import folder_path, holds_only_wisper, root_available
 
     info = _campaign_folder(conn, campaign_id)
     if info is None:
         return False
-    folder, pending, claimed = info
-    if pending is not None:
+    folder, pending, claimed, root_path, subfolder, moving = info
+    if pending is not None or moving or not root_available(root_path):
         return True
-    path = output / folder
+    path = folder_path(output, folder, root_path, subfolder)
     if claimed or not path.is_dir():
         return claimed and not path.is_dir()
     return not holds_only_wisper(path, folder)
@@ -543,10 +565,10 @@ def locate_path(md_path: Path, conn: Optional[sqlite3.Connection] = None, *,
     md_path = Path(md_path)
     output = Path(output_dir) if output_dir is not None else get_output_root()
     if conn is not None:
-        found = _locate_path_in(conn, md_path, output)
+        found = _locate_path_in(conn, md_path, output, data_dir)
     else:
         with db.connection(data_dir) as c:
-            found = _locate_path_in(c, md_path, output)
+            found = _locate_path_in(c, md_path, output, data_dir)
     if found is not None:
         loc = locate(found, conn=conn, data_dir=data_dir, output_dir=output)
         if loc is not None:
@@ -554,14 +576,13 @@ def locate_path(md_path: Path, conn: Optional[sqlite3.Connection] = None, *,
     return None
 
 
-def _locate_path_in(conn: sqlite3.Connection, md_path: Path, output: Path) -> Optional[int]:
+def _locate_path_in(conn: sqlite3.Connection, md_path: Path, output: Path,
+                    data_dir: Optional[Path] = None) -> Optional[int]:
     fold = file_registry._fold(output)
-    try:
-        rel = nfc(db.to_rel(md_path, output))
-    except ValueError:
-        return None  # outside the output root
-    hit = file_registry._find_by_path(conn, "output", rel, fold)
-    if hit is not None:
+    roots = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
+    hits = [h for h in file_registry.rows_at(conn, md_path, roots) if h["root"] != "data"]
+    if hits:
+        hit = hits[0]
         return hit["transcript_id"] if hit["kind"] == "transcript" else None
 
     has_dir, campaign_id = _dir_campaign_in(conn, md_path.parent, output, fold)
@@ -669,7 +690,17 @@ def next_free_stem(directory: Path, stem: str, campaign_id: Optional[int],
 
     directory = Path(directory)
     fold = file_registry._fold(directory)
-    journal = journal_name(directory.name) if campaign_id is not None else None
+    journal = None
+    if campaign_id is not None:
+        # The journal is named after campaigns.folder, which for a campaign
+        # root is not the directory's own name.
+        sql = "SELECT folder FROM campaigns WHERE id = ?"
+        if conn is not None:
+            frow = conn.execute(sql, (campaign_id,)).fetchone()
+        else:
+            with db.connection() as c:
+                frow = c.execute(sql, (campaign_id,)).fetchone()
+        journal = journal_name(frow[0] if frow is not None else directory.name)[:-len(".md")]
 
     queued = {file_registry._key(nfc(n), fold) for n in also_taken}
 
@@ -903,7 +934,9 @@ class MoveOutcome:
     ``status`` is ``moved``, ``unchanged``, ``invalid``, ``busy``,
     ``folder_taken``, ``unavailable``, ``clash``, ``reserved``, ``locked``, or
     ``partial``. ``detail`` carries ``folder_pending``/``folder_missing`` for
-    ``folder_taken`` and ``source_missing`` for ``locked``. ``kept`` names the
+    ``folder_taken`` (``folder_unavailable`` when the campaign's own root isn't
+    there), ``campaign_root`` for ``unavailable`` for the same reason, and
+    ``source_missing`` for ``locked``. ``kept`` names the
     files left behind (a ``partial``); ``busy`` the job ids that refused it.
     """
 
@@ -960,14 +993,17 @@ def _folder_taken_detail(campaign_slug: Optional[str], data_dir: Optional[Path],
         return None
     with db.connection(data_dir) as conn:
         row = conn.execute(
-            "SELECT folder, folder_pending, folder_claimed FROM campaigns WHERE slug = ?",
+            "SELECT folder, folder_pending, folder_claimed, root_path, subfolder, "
+            "root_move_pending FROM campaigns WHERE slug = ?",
             (campaign_slug,)).fetchone()
     if row is None:
         return None
     folder, pending, claimed = row[0], row[1], bool(row[2])
-    if pending is not None:
+    if pending is not None or row[5]:
         return "folder_pending"
-    if claimed and not (output / folder).is_dir():
+    if not campaign_folders.root_available(row[3]):
+        return "folder_unavailable"
+    if claimed and not campaign_folders.folder_path(output, folder, row[3], row[4]).is_dir():
         return "folder_missing"
     return None
 
@@ -1106,7 +1142,8 @@ def move_transcript(transcript_id: int, campaign_slug: Optional[str], *,
         if files_move:
             if target_cid is not None:
                 from .campaign_folders import (FolderMissingError, FolderPendingError,
-                                               FolderTakenError, ensure_folder)
+                                               FolderTakenError, RootUnavailableError,
+                                               ensure_folder)
                 try:
                     dst_dir = ensure_folder(target_cid, data_dir=data_dir, output_dir=output)
                 except FolderPendingError:
@@ -1115,6 +1152,8 @@ def move_transcript(transcript_id: int, campaign_slug: Optional[str], *,
                     return MoveOutcome("folder_taken", detail="folder_missing")
                 except FolderTakenError:
                     return MoveOutcome("folder_taken")
+                except RootUnavailableError:
+                    return MoveOutcome("unavailable", detail="campaign_root")
                 except FileNotFoundError:
                     return MoveOutcome("unavailable")
             else:
@@ -1229,7 +1268,8 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
         return MoveOutcome("unchanged", new_stem=stem)
     if target_cid is not None:
         from .campaign_folders import (FolderMissingError, FolderPendingError,
-                                       FolderTakenError, ensure_folder)
+                                       FolderTakenError, RootUnavailableError,
+                                       ensure_folder)
         try:
             expected = ensure_folder(target_cid, data_dir=data_dir, output_dir=output)
         except FolderPendingError:
@@ -1238,6 +1278,8 @@ def _move_files_home_locked(transcript_id: int, *, data_dir: Optional[Path],
             return MoveOutcome("folder_taken", detail="folder_missing")
         except FolderTakenError:
             return MoveOutcome("folder_taken")
+        except RootUnavailableError:
+            return MoveOutcome("unavailable", detail="campaign_root")
         except FileNotFoundError:
             return MoveOutcome("unavailable")
     else:
@@ -1483,11 +1525,11 @@ def _row_for_path(conn: sqlite3.Connection, md_path: Path, *,
     if row is None:
         return ensure_row(conn, stem, output, campaign_id=campaign_id)
     registered = conn.execute(
-        "SELECT rel_path FROM files WHERE transcript_id = ? AND kind = 'transcript' LIMIT 1",
+        "SELECT root, rel_path FROM files WHERE transcript_id = ? AND kind = 'transcript' LIMIT 1",
         (row[0],),
     ).fetchone()
     if registered is not None:
-        other = db.from_rel(registered[0], output)
+        other = file_registry.roots(conn, output_dir=output).path(registered[0], registered[1])
         if _same_file(other, md_path) or not other.is_file():
             return row[0]
         return None  # a different, present .md already owns that row
@@ -1710,21 +1752,27 @@ def transcript_dirs(conn: Optional[sqlite3.Connection] = None, *,
                     data_dir: Optional[Path] = None,
                     output_dir: Optional[Path] = None) -> list[tuple[Path, Optional[int]]]:
     """The directories reconcile and sync scan: the output root, then each
-    claimed campaign folder that exists.
+    claimed campaign folder that exists (under the output root or a campaign
+    root).
 
     ``(dir, None)`` is the output root; ``(folder, campaign_id)`` is a campaign
-    folder. An unclaimed folder, a campaign mid-rename, and every other
-    subfolder are never scanned.
+    folder. An unclaimed folder, a campaign mid-rename or mid root move, a
+    campaign whose root is unavailable, and every other subfolder are never
+    scanned. A campaign folder's documents are named after
+    ``campaigns.folder``, not the directory's name: see :func:`folder_names`.
     """
+    from .campaign_folders import folder_path
+
     output = Path(output_dir) if output_dir is not None else get_output_root()
     dirs: list[tuple[Path, Optional[int]]] = [(output, None)]
 
     def collect(c: sqlite3.Connection) -> None:
         for r in c.execute(
-            "SELECT id, folder FROM campaigns "
-            "WHERE folder_claimed = 1 AND folder_pending IS NULL ORDER BY id"
+            "SELECT id, folder, root_path, subfolder FROM campaigns "
+            "WHERE folder_claimed = 1 AND folder_pending IS NULL AND root_move_pending = 0 "
+            "ORDER BY id"
         ):
-            path = output / r["folder"]
+            path = folder_path(output, r["folder"], r["root_path"], r["subfolder"])
             if path.is_dir():
                 dirs.append((path, r["id"]))
 
@@ -1736,18 +1784,25 @@ def transcript_dirs(conn: Optional[sqlite3.Connection] = None, *,
     return dirs
 
 
-def _registered_campaign_file(md: Path, output: Path, fold: bool,
-                              campaign_paths: set[tuple[str, str]]) -> bool:
+def folder_names(conn: sqlite3.Connection) -> dict[int, str]:
+    """``campaigns.folder`` by campaign id: what a campaign folder's documents
+    are named after, whichever directory the folder is."""
+    return {r[0]: r[1] for r in conn.execute("SELECT id, folder FROM campaigns")}
+
+
+def _path_key(path: Path) -> str:
+    """A comparison key for a file path: resolved folder, NFC, casefolded.
+    Only for membership tests where a false match costs nothing."""
+    return file_registry._key(str(file_registry._resolve_parent(path)), True)
+
+
+def _registered_campaign_file(md: Path, campaign_paths: set[str]) -> bool:
     """Whether ``md`` has a ``files`` row owned by a campaign (never a session)."""
-    try:
-        rel = nfc(db.to_rel(md, output))
-    except ValueError:
-        return False
-    return ("output", file_registry._key(rel, fold)) in campaign_paths
+    return _path_key(md) in campaign_paths
 
 
-def _transcript_files(dirs: list[tuple[Path, Optional[int]]], output: Path, fold: bool,
-                      campaign_paths: set[tuple[str, str]]) -> dict[tuple[str, str], Path]:
+def _transcript_files(dirs: list[tuple[Path, Optional[int]]], names: dict[int, str],
+                      fold: bool, campaign_paths: set[str]) -> dict[tuple[str, str], Path]:
     """``(dir key, NFC stem) -> path`` for every transcript ``.md`` on disk.
 
     Skips summaries, atomic-write temp files, a campaign folder's own journal,
@@ -1763,11 +1818,12 @@ def _transcript_files(dirs: list[tuple[Path, Optional[int]]], output: Path, fold
             entries = sorted(os.scandir(directory), key=lambda e: e.name)
         except OSError:
             continue
-        journal_key = (file_registry._key(journal_name(directory.name), fold)
-                       if cid is not None else None)
-        digest_key = (file_registry._key(combined_summary_name(directory.name), fold)
-                      if cid is not None else None)
-        recap_prefix = f"{directory.name} Recap \u2014 " if cid is not None else None
+        folder = names.get(cid, directory.name) if cid is not None else None
+        journal_key = (file_registry._key(journal_name(folder), fold)
+                       if folder is not None else None)
+        digest_key = (file_registry._key(combined_summary_name(folder), fold)
+                      if folder is not None else None)
+        recap_prefix = f"{folder} Recap \u2014 " if folder is not None else None
         dir_key = file_registry._key(str(_resolved_dir(directory)), fold)
         for entry in entries:
             name = entry.name
@@ -1789,7 +1845,7 @@ def _transcript_files(dirs: list[tuple[Path, Optional[int]]], output: Path, fold
             if recap_prefix is not None and name.startswith(recap_prefix):
                 continue
             path = Path(entry.path)
-            if _registered_campaign_file(path, output, fold, campaign_paths):
+            if _registered_campaign_file(path, campaign_paths):
                 continue
             found.setdefault((dir_key, nfc(path.stem)), path)
     return found
@@ -1816,6 +1872,19 @@ def _companion_stem(name: str) -> Optional[str]:
 
 def _dir_key(path: Path, fold: bool) -> str:
     return file_registry._key(str(_resolved_dir(path)), fold)
+
+
+def _campaign_states(conn: sqlite3.Connection) -> dict[int, tuple]:
+    """Each campaign's folder state, compared before and after reconcile's
+    write lock: ``(folder, folder_pending, folder_claimed, root_path,
+    subfolder, root_move_pending)``."""
+    return {
+        r["id"]: (r["folder"], r["folder_pending"], bool(r["folder_claimed"]),
+                  r["root_path"], r["subfolder"], bool(r["root_move_pending"]))
+        for r in conn.execute(
+            "SELECT id, folder, folder_pending, folder_claimed, root_path, subfolder, "
+            "root_move_pending FROM campaigns")
+    }
 
 
 def reconcile(output_dir: Optional[Path] = None, data_dir: Optional[Path] = None,
@@ -1861,38 +1930,43 @@ def reconcile(output_dir: Optional[Path] = None, data_dir: Optional[Path] = None
         fold = _is_case_insensitive(output)
         dirs = transcript_dirs(data_dir=data_dir, output_dir=output)
         with db.connection(data_dir) as conn:
-            campaigns = {
-                r["id"]: (r["folder"], r["folder_pending"], bool(r["folder_claimed"]))
-                for r in conn.execute(
-                    "SELECT id, folder, folder_pending, folder_claimed FROM campaigns")
-            }
+            campaigns = _campaign_states(conn)
+            names = folder_names(conn)
+            roots = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
             campaign_paths = {
-                ("output", file_registry._key(r["rel_path"], fold))
+                _path_key(roots.path(r["root"], r["rel_path"]))
                 for r in conn.execute(
-                    "SELECT rel_path FROM files WHERE root = 'output' AND campaign_id IS NOT NULL")
+                    "SELECT root, rel_path FROM files WHERE campaign_id IS NOT NULL")
             }
         # The scanned directory named by a campaign, resolved; a campaign
         # whose folder isn't scanned (unclaimed or missing) gets its plain
         # folder path, which never matches a scanned file.
         dir_paths = {_dir_key(path, fold): path for path, _cid in dirs}
-        pending_cids = {cid for cid, (_f, pending, _c) in campaigns.items() if pending is not None}
-        files = _transcript_files(dirs, output, fold, campaign_paths)
+        # Mid-rename, mid root move, or a campaign root that isn't there:
+        # none of its sessions is matched or flagged missing this pass.
+        pending_cids = {cid for cid, state in campaigns.items()
+                        if state[1] is not None or state[5]
+                        or not campaign_folders.root_available(state[3])}
+        files = _transcript_files(dirs, names, fold, campaign_paths)
         now = db.now_utc()
 
         def identity_dir(cid: Optional[int]) -> Path:
             if cid is None:
                 return output
-            folder = campaigns.get(cid, ("", None, False))[0]
-            scanned = dir_paths.get(_dir_key(output / folder, fold))
-            return scanned if scanned is not None else output / folder
+            state = campaigns.get(cid)
+            if state is None:
+                return output
+            plain = campaign_folders.folder_path(output, state[0], state[3], state[4])
+            scanned = dir_paths.get(_dir_key(plain, fold))
+            return scanned if scanned is not None else plain
 
         with db.connection(data_dir) as conn:
             transcripts = [dict(r) for r in conn.execute(
                 "SELECT id, stem, campaign_id, missing_since FROM transcripts")]
             registered = {
-                r["transcript_id"]: db.from_rel(r["rel_path"], output)
+                r["transcript_id"]: roots.path(r["root"], r["rel_path"])
                 for r in conn.execute(
-                    "SELECT transcript_id, rel_path FROM files WHERE kind = 'transcript'")
+                    "SELECT transcript_id, root, rel_path FROM files WHERE kind = 'transcript'")
             }
         # A row's identity is its registered `.md` when it has one (a
         # misplaced session keeps the location it actually has), else the
@@ -1931,14 +2005,10 @@ def reconcile(output_dir: Optional[Path] = None, data_dir: Optional[Path] = None
 
         pending_moves: list[tuple[int, str, str, Path, Path]] = []
         with db.transaction(data_dir) as conn:
-            # Another process may have renamed a folder between our scan and
-            # now; skip this pass so no row is matched or flagged against it.
-            state_now = {
-                r["id"]: (r["folder"], r["folder_pending"], bool(r["folder_claimed"]))
-                for r in conn.execute(
-                    "SELECT id, folder, folder_pending, folder_claimed FROM campaigns")
-            }
-            if state_now != campaigns:
+            # Another process may have renamed a folder or moved a root
+            # between our scan and now; skip this pass so no row is matched or
+            # flagged against it.
+            if _campaign_states(conn) != campaigns:
                 return counts
 
             missing_by_case = {
@@ -2422,8 +2492,8 @@ def needs_attention(output_dir: Optional[Path] = None,
             "LEFT JOIN campaigns c ON c.id = t.campaign_id "
             "WHERE t.missing_since IS NOT NULL ORDER BY t.stem")]
         campaigns = [dict(r) for r in conn.execute(
-            "SELECT id, slug, display_name, folder, folder_pending, folder_claimed "
-            "FROM campaigns ORDER BY id")]
+            "SELECT id, slug, display_name, folder, folder_pending, folder_claimed, "
+            "root_path, subfolder, root_move_pending FROM campaigns ORDER BY id")]
         present_ids = [r[0] for r in conn.execute(
             "SELECT id FROM transcripts WHERE missing_since IS NULL ORDER BY id")]
 
@@ -2439,6 +2509,20 @@ def needs_attention(output_dir: Optional[Path] = None,
         folder = c["folder"]
         pending = c["folder_pending"]
         claimed = bool(c["folder_claimed"])
+        if c["root_path"]:
+            # A campaign root: unavailable or mid-move is not "missing" or
+            # "taken"; there is nothing for the user to fix here.
+            if legacy_journal_path(c["slug"], data_dir).is_file():
+                legacy_journals.append(c["display_name"])
+            if c["root_move_pending"] or not campaign_folders.root_available(c["root_path"]):
+                continue
+            path = campaign_folders.folder_path(output_dir, folder, c["root_path"], c["subfolder"])
+            if claimed and not path.is_dir():
+                missing_folders.append((c["id"], c["display_name"], folder))
+            elif not claimed and path.is_dir() and not campaign_folders.holds_only_wisper(
+                    path, folder):
+                folder_taken.append((c["id"], c["display_name"], folder))
+            continue
         path = output_dir / folder
         if pending is not None:
             pending_folders.append(PendingFolderRename(
@@ -2472,27 +2556,26 @@ def delete_unowned_file(path: Path, output_dir: Optional[Path] = None,
     """Delete a regular file in a scanned transcript directory that no ``files``
     row names.
 
-    Returns False, deleting nothing, for anything else: a path outside the
-    output root or below one folder depth, a directory or symlink, a registered
-    file, or a file that couldn't be removed. Callers decide which names are
-    eligible.
+    Returns False, deleting nothing, for anything else: a path not directly
+    inside the output root or a scanned campaign folder (under the output root
+    or a campaign root), a directory or symlink, a registered file, or a file
+    that couldn't be removed. Callers decide which names are eligible.
     """
     if output_dir is None:
         output_dir = get_output_root()
-    base = os.path.abspath(str(output_dir))
-    if not base.endswith(os.sep):
-        base += os.sep
     target = os.path.abspath(str(path))
-    if not target.startswith(base):
+    inside_one = False
+    for directory, _cid in transcript_dirs(data_dir=data_dir, output_dir=output_dir):
+        base = os.path.abspath(str(directory))
+        if not base.endswith(os.sep):
+            base += os.sep
+        rest = target[len(base):]
+        if target.startswith(base) and rest and os.sep not in rest:
+            inside_one = True
+            break
+    if not inside_one:
         return False
-    parts = target[len(base):].split(os.sep)
-    if len(parts) not in (1, 2) or any(not p for p in parts):
-        return False  # the root or exactly one folder, never deeper
     if os.path.islink(target) or not os.path.isfile(target):
-        return False
-    parent = Path(target).parent
-    if not any(_dirs_equal(parent, directory, file_registry._fold(output_dir))
-               for directory, _cid in transcript_dirs(data_dir=data_dir, output_dir=output_dir)):
         return False
     if file_registry.is_registered(Path(target), data_dir=data_dir, output_dir=output_dir):
         return False
@@ -2613,6 +2696,31 @@ def _audio_for(md_path: Path, conn: sqlite3.Connection, data_dir: Optional[Path]
         if combined is not None:
             return combined
     return None
+
+
+def audio_target(md_path: Path, *, data_dir: Optional[Path] = None,
+                 output_dir: Optional[Path] = None) -> Optional[Path]:
+    """Where a transcript's kept audio copy belongs. Never creates anything.
+
+    ``<stem>.flac`` beside the ``.md``; for a ``.md`` under a campaign root,
+    ``<data>/transcript-audio/<transcript id>.flac`` instead, so no audio lands
+    in the user's vault. None for an unsafe stem, and for a ``.md`` under a
+    campaign root with no transcript row yet: the caller keeps no new audio
+    rather than write it beside the ``.md``.
+    """
+    md_path = Path(md_path)
+    output = Path(output_dir) if output_dir is not None else get_output_root()
+    with db.connection(data_dir) as conn:
+        r = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
+        # Decided by where the .md is, not by its row, so a missing row can
+        # never send the audio into the vault.
+        external = any(root == "campaign" for root, _rel in r.readings(md_path))
+        if external:
+            loc = locate_path(md_path, conn=conn, data_dir=data_dir, output_dir=output)
+            if loc is None:
+                return None
+            return r.data / file_registry.TRANSCRIPT_AUDIO_DIR / f"{loc.id}.flac"
+    return safe_path(md_path.stem, ".flac", md_path.parent)
 
 
 def _same_file(a: Path, b: Path) -> bool:

@@ -155,11 +155,13 @@ def _size(path: Path) -> int:
 
 
 def _is_kept_flac(row: file_registry.FileRow, stem: str) -> bool:
-    """Already ``<stem>.flac`` at 16 kHz mono. An unprobeable file is not kept."""
+    """Already ``<stem>.flac`` (or, in the data dir, ``<transcript id>.flac``)
+    at 16 kHz mono. An unprobeable file is not kept."""
     from .audio_utils import probe_format
     from .transcript_store import nfc
 
-    if nfc(row.path.name) != nfc(stem) + ".flac":
+    data_name = row.root == "data" and row.path.name == f"{row.owner.id}.flac"
+    if not data_name and nfc(row.path.name) != nfc(stem) + ".flac":
         return False
     try:
         return tuple(probe_format(row.path)) == (16000, 1)
@@ -372,10 +374,11 @@ def _convert(loc, action: Action, output: Path, data: Path, report: TrimReport) 
     md_path = loc.md
     src = action.path
     before = _size(src)
-    target = transcript_store.safe_path(loc.stem, ".flac", loc.dir)
+    target = transcript_store.audio_target(md_path, data_dir=data, output_dir=output)
     if target is None:
         report.errors.append(f"{loc.stem}: unsafe transcript name")
         return
+    target.parent.mkdir(parents=True, exist_ok=True)
     in_place = target.exists() and transcript_store._same_file(src, target)
     if target.exists() and not in_place:
         owner = ("belongs to another transcript"
@@ -496,6 +499,9 @@ def _organize(moves: list[Action], data: Path, output: Path, report: TrimReport,
                 action.transcript_id, data_dir=data, output_dir=output)
             if outcome.status in ("moved", "unchanged"):
                 report.organized.append(action.stem or action.path.name)
+            elif outcome.status == "unavailable" and outcome.detail == "campaign_root":
+                # One campaign's own root is offline; the others can still move.
+                report.errors.append(f"{action.stem}: the campaign's folder isn't available")
             elif outcome.status == "unavailable":
                 report.errors.append("the transcripts folder isn't available")
                 return False

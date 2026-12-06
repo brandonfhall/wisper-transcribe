@@ -110,6 +110,8 @@ async def start_transcribe(
             return error_redirect("/transcribe", "folder_missing")
         except campaign_folders.FolderTakenError:
             return error_redirect("/transcribe", "folder_taken")
+        except campaign_folders.RootUnavailableError:
+            return error_redirect("/transcribe", "campaign_root_unavailable")
         except FileNotFoundError:
             return error_redirect("/transcribe", "output_unavailable")
     else:
@@ -288,12 +290,15 @@ def _name_clashes(filename: Optional[str], campaign_slug: Optional[str] = None) 
                 "SELECT folder, folder_claimed FROM campaigns WHERE id = ?", (campaign_id,)
             ).fetchone()
         claimed = bool(row["folder_claimed"]) if row is not None else False
+        # Documents are named after campaigns.folder, which for a campaign
+        # root is not the directory's name.
+        folder = row["folder"] if row is not None else expected.name
         if (not claimed and expected.is_dir()
-                and not holds_only_wisper(expected, expected.name)):
+                and not holds_only_wisper(expected, folder)):
             result["clashes"].append("folder_taken")
             result["overwrite_allowed"] = False
             return result
-        if _fold(Path(journal_name(expected.name)).stem) == _fold(stem):
+        if _fold(Path(journal_name(folder)).stem) == _fold(stem):
             result["clashes"].append("reserved")
             result["overwrite_allowed"] = False
             return result

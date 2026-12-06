@@ -992,6 +992,8 @@ _CAMPAIGN_CODE_MESSAGES = {
     "reserved": "A session in this campaign is named like the renamed journal; "
                 "rename that session first.",
     "legacy_journal": "This campaign's old journal is waiting to be moved; see Needs attention.",
+    "unavailable": "This campaign's folder is on a drive or synced folder that isn't "
+                   "available right now; reconnect it and try again.",
     "delete_incomplete": "A new session appeared in the campaign while it was being deleted; "
                          "nothing else was removed.",
 }

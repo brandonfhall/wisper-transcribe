@@ -521,7 +521,7 @@ def test_upgrade_v8_to_latest_moves_audio_paths_into_files(monkeypatch, data_dir
             for stem, audio in seeded:
                 conn.execute("INSERT INTO transcripts (stem, created_at, audio_rel_path) VALUES (?, 'now', ?)",
                              (stem, audio))
-    assert db.migrate() == [9, 10, 11, 12, 13, 14, 15]
+    assert db.migrate() == list(range(9, db.LATEST_VERSION + 1))
 
     with db.connection() as conn:
         rows = conn.execute(
@@ -912,7 +912,7 @@ def _upgrade_seeded_v10(monkeypatch):
                 conn.execute(stmt)
             before = {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
                       for t in _V10_TABLES}
-    assert db.migrate() == [11, 12, 13, 14, 15]
+    assert db.migrate() == list(range(11, db.LATEST_VERSION + 1))
     return before
 
 

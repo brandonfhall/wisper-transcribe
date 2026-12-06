@@ -242,6 +242,8 @@ _MOVE_ERROR_CODES = {
 
 def _move_error_code(outcome: "transcript_store.MoveOutcome") -> str:
     """The ``?error=`` code for a refused move or rename."""
+    if outcome.detail in ("campaign_root", "folder_unavailable"):
+        return "campaign_root_unavailable"
     if outcome.status == "folder_taken" and outcome.detail in ("folder_pending", "folder_missing"):
         return "rename_pending" if outcome.detail == "folder_pending" else "folder_missing"
     return _MOVE_ERROR_CODES.get(outcome.status, "move_failed")
@@ -608,7 +610,7 @@ async def claim_taken_folder(request: Request) -> HTMLResponse:
         ).fetchone()
     if row is None or row["folder_pending"] is not None or row["folder_claimed"]:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
-    folder = get_output_root() / row["folder"]
+    folder = campaign_folders.campaign_dir(campaign_id, output_dir=get_output_root())
     if not folder.is_dir() or campaign_folders.holds_only_wisper(folder, row["folder"]):
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     try:
@@ -634,6 +636,11 @@ async def recreate_missing_folder(request: Request) -> HTMLResponse:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     except campaign_folders.FolderTakenError:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
+    except campaign_folders.RootUnavailableError:
+        return RedirectResponse(url="/transcripts?error=campaign_root_unavailable",
+                                status_code=303)
+    except FileNotFoundError:
+        return RedirectResponse(url="/transcripts?error=output_unavailable", status_code=303)
     return RedirectResponse(url="/transcripts", status_code=303)
 
 
@@ -731,7 +738,9 @@ async def transcript_audio(transcript_id: int):
         return HTMLResponse(content="No audio", status_code=404)
     target = os.path.abspath(str(audio))
     roots = [os.path.abspath(str(get_output_root())),
-             os.path.abspath(str(get_data_dir() / "recordings"))]
+             os.path.abspath(str(get_data_dir() / "recordings")),
+             # A campaign root's sessions keep their audio in the data dir.
+             os.path.abspath(str(get_data_dir() / file_registry.TRANSCRIPT_AUDIO_DIR))]
     if not any(target.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
         return HTMLResponse(content="Not found", status_code=404)
     suffix = os.path.splitext(target)[1].lower()

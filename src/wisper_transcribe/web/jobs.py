@@ -247,7 +247,8 @@ def _write_enrollment_sidecar(job: "Job", output_path: "Path") -> bool:  # type:
 
 
 def _keep_audio(job: "Job", output_path: "Path") -> None:  # type: ignore[name-defined]
-    """Encode the job's extracted WAV to ``<stem>.flac`` beside the transcript.
+    """Encode the job's extracted WAV to ``<stem>.flac`` beside the transcript
+    (in the data dir for a campaign with its own root: ``audio_target``).
 
     Sets ``job.input_path`` to the audio the transcript should keep: the new
     FLAC, else the transcript's existing registered audio, else ``""``. A
@@ -262,11 +263,10 @@ def _keep_audio(job: "Job", output_path: "Path") -> None:  # type: ignore[name-d
     from wisper_transcribe.config import get_output_root
 
     md_path = _Path(output_path)
-    out_dir = md_path.parent
     output = get_output_root()
     stem = md_path.stem
     wav = _Path(job.input_path)
-    target = transcript_store.safe_path(stem, ".flac", out_dir) or (out_dir / f"{stem}.flac")
+    target = transcript_store.audio_target(md_path, output_dir=output)
 
     owner = file_registry.Owner.for_path(md_path)
     previous = (file_registry.file_for(owner, "audio", output_dir=output)
@@ -274,7 +274,10 @@ def _keep_audio(job: "Job", output_path: "Path") -> None:  # type: ignore[name-d
     previous_path = previous.path if previous is not None and previous.path.is_file() else None
 
     keep_new = True
-    if target.exists():
+    if target is None:
+        job.append_log("Kept no new audio: the transcript isn't registered yet")
+        keep_new = False
+    elif target.exists():
         own = previous is not None and transcript_store._same_file(previous.path, target)
         if not own and file_registry.is_registered(target, output_dir=output):
             job.append_log(f"Kept no new audio: {target.name} belongs to another transcript")
@@ -285,8 +288,9 @@ def _keep_audio(job: "Job", output_path: "Path") -> None:  # type: ignore[name-d
             )
             keep_new = False
 
-    if keep_new:
+    if keep_new and target is not None:
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             encode_flac(wav, target)
             job.input_path = str(target)
             return

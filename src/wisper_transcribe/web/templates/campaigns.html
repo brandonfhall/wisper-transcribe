@@ -75,7 +75,7 @@
 <div style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">The job could not be queued, so nothing was started. Try again.</div>
 {% endif %}
 {% set _move_error = request.query_params.get('error') %}
-{% if _move_error in ('busy', 'locked', 'reserved', 'folder_taken', 'rename_pending', 'folder_missing', 'output_unavailable', 'invalid_name', 'move_failed') %}
+{% if _move_error in ('busy', 'locked', 'reserved', 'folder_taken', 'rename_pending', 'folder_missing', 'output_unavailable', 'campaign_root_unavailable', 'invalid_name', 'move_failed') %}
 <div data-testid="move-error" style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">
   {%- if _move_error == 'busy' -%}
   A job is running for that session or this campaign; try again when it finishes.
@@ -87,6 +87,8 @@
   This campaign's folder isn't available; fix it from the Transcripts page.
   {%- elif _move_error == 'output_unavailable' -%}
   The transcripts folder isn't available.
+  {%- elif _move_error == 'campaign_root_unavailable' -%}
+  This campaign's folder is on a drive or synced folder that isn't available right now; reconnect it and try again.
   {%- else -%}
   That session didn't move; see Needs attention on the Transcripts page.
   {%- endif -%}

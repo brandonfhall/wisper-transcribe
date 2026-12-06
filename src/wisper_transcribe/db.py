@@ -51,7 +51,7 @@ MIN_SQLITE = (3, 43, 0)
 
 # False only on a branch that edits unreleased migrations in place; such a
 # build refuses the default data dir. test_db fails on main unless True.
-SCHEMA_FROZEN = True
+SCHEMA_FROZEN = False
 
 # While the schema is unfrozen, connect() also refuses to run unless
 # WISPER_OUTPUT_DIR is set or the output root lies inside the data dir, so a
@@ -1239,6 +1239,139 @@ END;
 """
 
 
+# --- v16: a campaign folder outside the output root ------------------------------
+
+# A campaign may keep its files in a folder of the user's choosing (typically
+# inside an Obsidian vault): `<root_path>/<subfolder>`, where wisper writes
+# only into the subfolder. `root_path` is absolute and platform-specific (a
+# setting, like `output_dir`, not a stored file path); NULL keeps today's
+# `<output root>/<folder>`. A root move in progress sets `root_move_pending`
+# with its target in `root_path_pending`/`subfolder_pending` (a NULL
+# `root_path_pending` then means "back to the output root"), so startup can
+# finish or roll back a move a crash interrupted, as `folder_pending` does for
+# a folder rename.
+#
+# `files` gains the `campaign` root: rel_path is `<campaign id>/<file name>`,
+# resolved through that campaign's folder, so a row keeps its location when its
+# owner changes and a root change needs no row rewrite. A transcript's audio
+# may live in the data dir as `transcript-audio/<transcript id>.flac`, so a
+# synced vault holds only text. The root no longer follows from the kind alone.
+#
+# Campaign ids aren't AUTOINCREMENT, so a deleted campaign's id can be reused:
+# a delete is refused while a `campaign` row of another owner still sits in
+# that campaign's folder (it would resolve into the next campaign's).
+_V16_DDL = """
+ALTER TABLE campaigns ADD COLUMN root_path TEXT
+  CHECK (root_path IS NULL OR (root_path <> '' AND length(root_path) <= 1024
+         AND instr(CAST(root_path AS BLOB), x'00') = 0
+         AND NOT (root_path GLOB '*[' || char(1) || '-' || char(31) || ']*')));
+ALTER TABLE campaigns ADD COLUMN subfolder TEXT NOT NULL DEFAULT 'Transcripts'
+  CHECK (subfolder <> '' AND length(subfolder) <= 80
+         AND length(CAST(subfolder AS BLOB)) <= 200
+         AND subfolder NOT GLOB '*[/\\:*?"<>|]*'
+         AND subfolder NOT GLOB '.*'
+         AND subfolder NOT GLOB '* ' AND subfolder NOT GLOB '*.'
+         AND subfolder NOT GLOB ' *'
+         AND NOT (subfolder GLOB '*[' || char(1) || '-' || char(31) || ']*')
+         AND instr(CAST(subfolder AS BLOB), x'00') = 0);
+ALTER TABLE campaigns ADD COLUMN root_path_pending TEXT
+  CHECK (root_path_pending IS NULL OR (root_path_pending <> '' AND length(root_path_pending) <= 1024
+         AND instr(CAST(root_path_pending AS BLOB), x'00') = 0
+         AND NOT (root_path_pending GLOB '*[' || char(1) || '-' || char(31) || ']*')));
+ALTER TABLE campaigns ADD COLUMN subfolder_pending TEXT
+  CHECK (subfolder_pending IS NULL OR (subfolder_pending <> '' AND length(subfolder_pending) <= 80
+         AND length(CAST(subfolder_pending AS BLOB)) <= 200
+         AND subfolder_pending NOT GLOB '*[/\\:*?"<>|]*'
+         AND subfolder_pending NOT GLOB '.*'
+         AND subfolder_pending NOT GLOB '* ' AND subfolder_pending NOT GLOB '*.'
+         AND subfolder_pending NOT GLOB ' *'
+         AND NOT (subfolder_pending GLOB '*[' || char(1) || '-' || char(31) || ']*')
+         AND instr(CAST(subfolder_pending AS BLOB), x'00') = 0));
+ALTER TABLE campaigns ADD COLUMN root_move_pending INTEGER NOT NULL DEFAULT 0
+  CHECK (root_move_pending IN (0, 1));
+CREATE UNIQUE INDEX campaigns_root ON campaigns(root_path COLLATE NOCASE, subfolder COLLATE NOCASE)
+  WHERE root_path IS NOT NULL;
+DROP TRIGGER files_profile_key_au;
+CREATE TABLE files_new (
+  id            INTEGER PRIMARY KEY,
+  kind          TEXT NOT NULL CHECK (kind IN ('transcript', 'summary', 'sidecar', 'excerpt', 'excerpt_text', 'audio',
+                                              'backup', 'combined', 'per_user', 'live_draft', 'reference_clip', 'journal',
+                                              'combined_summary', 'recap', 'listen')),
+  root          TEXT NOT NULL CHECK (root IN ('output', 'data', 'campaign')),
+  rel_path      TEXT NOT NULL CHECK (rel_path <> '' AND rel_path NOT GLOB '/*' AND rel_path NOT GLOB '*\\*'
+                                     AND rel_path NOT GLOB '[A-Za-z]:*' AND rel_path NOT GLOB '*/'
+                                     AND rel_path NOT GLOB '*//*'
+                                     AND '/' || rel_path || '/' NOT GLOB '*/../*'
+                                     AND '/' || rel_path || '/' NOT GLOB '*/./*'
+                                     AND instr(CAST(rel_path AS BLOB), x'00') = 0),
+  label         TEXT CHECK (label IS NULL OR (label <> '' AND label NOT GLOB '*[/\\:]*')),
+  transcript_id INTEGER REFERENCES transcripts(id) ON DELETE CASCADE,
+  recording_id  TEXT    REFERENCES recordings(id)  ON DELETE CASCADE,
+  profile_id    INTEGER REFERENCES profiles(id)    ON DELETE CASCADE,
+  campaign_id   INTEGER REFERENCES campaigns(id)   ON DELETE CASCADE,
+  size          INTEGER CHECK (size IS NULL OR size >= 0),
+  mtime_ns      INTEGER,
+  UNIQUE (root, rel_path),
+  CHECK ((transcript_id IS NOT NULL) + (recording_id IS NOT NULL)
+         + (profile_id IS NOT NULL) + (campaign_id IS NOT NULL) = 1),
+  CHECK ((kind IN ('transcript', 'summary', 'sidecar', 'excerpt', 'excerpt_text', 'audio', 'backup'))
+         = (transcript_id IS NOT NULL)),
+  CHECK ((kind IN ('combined', 'per_user', 'live_draft', 'listen')) = (recording_id IS NOT NULL)),
+  CHECK ((kind = 'reference_clip') = (profile_id IS NOT NULL)),
+  CHECK ((kind IN ('journal', 'combined_summary', 'recap')) = (campaign_id IS NOT NULL)),
+  CHECK (CASE WHEN kind IN ('transcript', 'summary', 'sidecar', 'excerpt', 'excerpt_text', 'backup',
+                            'journal', 'combined_summary', 'recap') THEN root IN ('output', 'campaign')
+              WHEN kind = 'audio' THEN root IN ('output', 'campaign', 'data')
+              ELSE root = 'data' END),
+  CHECK (root <> 'output' OR rel_path NOT GLOB '*/*/*'),
+  CHECK (root <> 'campaign' OR (rel_path GLOB '[1-9]*/?*' AND rel_path NOT GLOB '*/*/*'
+                                AND substr(rel_path, 1, instr(rel_path, '/') - 1) NOT GLOB '*[^0-9]*')),
+  CHECK (root <> 'campaign' OR campaign_id IS NULL
+         OR substr(rel_path, 1, instr(rel_path, '/') - 1) = CAST(campaign_id AS TEXT)),
+  CHECK (kind <> 'audio' OR root <> 'data'
+         OR rel_path = 'transcript-audio/' || transcript_id || '.flac'),
+  CHECK ((kind IN ('excerpt', 'excerpt_text', 'per_user', 'recap')) = (label IS NOT NULL)),
+  CHECK (kind <> 'per_user' OR label IN ('mic', 'system') OR label NOT GLOB '*[^0-9]*'),
+  CHECK ((size IS NULL) = (mtime_ns IS NULL)),
+  CHECK (kind <> 'per_user' OR size IS NULL),
+  CHECK (kind <> 'transcript'   OR (lower(rel_path) GLOB '*.md' AND lower(rel_path) NOT GLOB '*.summary.md')),
+  CHECK (kind <> 'summary'      OR lower(rel_path) GLOB '*.summary.md'),
+  CHECK (kind <> 'sidecar'      OR rel_path GLOB '*_diar.json'),
+  CHECK (kind <> 'excerpt'      OR rel_path GLOB '*_excerpt_*.mp3'),
+  CHECK (kind <> 'excerpt_text' OR rel_path GLOB '*_excerpt_*.txt'),
+  CHECK (kind <> 'audio'        OR lower(rel_path) NOT GLOB '*.md'),
+  CHECK (kind <> 'backup'       OR lower(rel_path) GLOB '*.md.bak'),
+  CHECK (kind <> 'combined'     OR rel_path = 'recordings/' || recording_id || '/combined.wav'
+                                OR rel_path = 'recordings/' || recording_id || '/combined.flac'),
+  CHECK (kind <> 'per_user'     OR rel_path = 'recordings/' || recording_id || '/per-user/' || label),
+  CHECK (kind <> 'live_draft'   OR rel_path = 'recordings/' || recording_id || '/live_transcript.md'),
+  CHECK (kind <> 'listen'       OR rel_path = 'recordings/' || recording_id || '/listen.flac'),
+  CHECK (kind <> 'reference_clip' OR rel_path GLOB 'profiles/embeddings/*.mp3'),
+  CHECK (kind <> 'journal'      OR (rel_path GLOB '?*/?* Journal.md' AND rel_path NOT GLOB '*/*/*')),
+  CHECK (kind <> 'combined_summary' OR (rel_path GLOB '?*/?* Combined Summary.md' AND rel_path NOT GLOB '*/*/*')),
+  CHECK (kind <> 'recap'        OR (rel_path GLOB '?*/?* Recap — ?*.md' AND rel_path NOT GLOB '*/*/*'))
+) STRICT;
+INSERT INTO files_new SELECT * FROM files;
+DROP TABLE files;
+ALTER TABLE files_new RENAME TO files;
+CREATE UNIQUE INDEX files_transcript ON files(transcript_id, kind, coalesce(label, ''));
+CREATE UNIQUE INDEX files_recording  ON files(recording_id, kind, coalesce(label, ''));
+CREATE UNIQUE INDEX files_profile    ON files(profile_id, kind);
+CREATE UNIQUE INDEX files_campaign   ON files(campaign_id, kind, coalesce(label, ''));
+CREATE TRIGGER files_profile_key_au AFTER UPDATE OF key ON profiles BEGIN
+  UPDATE files SET rel_path = 'profiles/embeddings/' || new.key || '.mp3'
+   WHERE profile_id = new.id AND kind = 'reference_clip';
+END;
+CREATE TRIGGER campaigns_files_bd BEFORE DELETE ON campaigns
+WHEN EXISTS (SELECT 1 FROM files
+              WHERE root = 'campaign'
+                AND substr(rel_path, 1, instr(rel_path, '/') - 1) = CAST(old.id AS TEXT)
+                AND campaign_id IS NOT old.id) BEGIN
+  SELECT RAISE(ABORT, 'campaign folder holds files');
+END;
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "foundation", _V1_DDL, _v1_pin_output_dir),
     Migration(2, "profiles-campaigns", _V2_DDL, _v2_import),
@@ -1255,6 +1388,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(13, "drop-recording-devices", _V13_DDL),
     Migration(14, "campaign-digests", _V14_DDL),
     Migration(15, "recording-listen-copy", _V15_DDL),
+    Migration(16, "campaign-roots", _V16_DDL),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

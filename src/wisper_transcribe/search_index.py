@@ -154,15 +154,18 @@ def _paths_for(conn: sqlite3.Connection, transcript_id: int, output: Path) -> Op
     The summary falls back to ``<stem>.summary.md`` beside the ``.md``. None
     when the transcript has no registered ``.md`` row.
     """
+    from . import file_registry
     from .transcript_store import safe_path
 
     rows = conn.execute(
-        "SELECT kind, rel_path FROM files WHERE transcript_id = ? AND kind IN ('transcript', 'summary')",
+        "SELECT kind, root, rel_path FROM files WHERE transcript_id = ? "
+        "AND kind IN ('transcript', 'summary')",
         (transcript_id,),
     ).fetchall()
+    roots = file_registry.roots(conn, output_dir=output)
     md = summary = None
-    for kind, rel in rows:
-        path = db.from_rel(rel, output)
+    for kind, root, rel in rows:
+        path = roots.path(root, rel)
         if kind == "transcript" and md is None:
             md = path
         elif kind == "summary" and summary is None:
@@ -256,17 +259,12 @@ def _transcript_id_for_path(path: Path, data_dir: Optional[Path]) -> Optional[in
     """The transcript a registered ``.md`` or ``.summary.md`` belongs to."""
     from . import file_registry
     from .config import get_output_root
-    from .transcript_store import nfc
 
-    output = get_output_root()
-    try:
-        rel = nfc(db.to_rel(path, output))
-    except ValueError:
-        return None
     with db.connection(data_dir) as conn:
-        hit = file_registry._find_by_path(conn, "output", rel, file_registry._fold(output))
-    if hit is not None and hit["kind"] in (KIND_TRANSCRIPT, KIND_SUMMARY):
-        return hit["transcript_id"]
+        roots = file_registry.roots(conn, data_dir=data_dir, output_dir=get_output_root())
+        for hit in file_registry.rows_at(conn, path, roots):
+            if hit["kind"] in (KIND_TRANSCRIPT, KIND_SUMMARY):
+                return hit["transcript_id"]
     return None
 
 
