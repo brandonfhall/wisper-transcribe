@@ -168,6 +168,19 @@ If wisper can't be sure (you also edited the file, or two files look alike), the
 
 ---
 
+## Keep a campaign in my Obsidian vault
+
+To keep a campaign's transcripts next to your own notes, give the campaign a folder in your vault. wisper writes only into one subfolder there (`Transcripts` unless you choose another name) and never reads or changes your notes.
+
+1. On the Campaign page, click **Change folder**, then **Browse…** and pick the campaign's folder in the vault. Browse opens your system's folder window, so it works only in a browser on the computer running wisper.
+2. From another device, or in Docker, allow the vault once (`wisper config set campaign_roots "D:\Obsidian\Vault"`); **Change folder** then shows it as a folder tree: expand to the campaign's folder (or type a new folder's name), select it, and click **Use selected folder**. The New campaign dialog has a box to go straight there. From the CLI: `wisper campaigns set-folder <slug> "D:\Obsidian\Vault\TTRPG\My Game"`.
+
+The campaign's sessions, summaries, journal, combined summary, and recaps move into the subfolder; files are copied and checked before the originals are deleted, so a vault on another drive works. Only Markdown goes in the vault: each session's audio, speaker data, speaker clips, and `.md.bak` backup go to wisper's data folder instead (`transcript-files/<id>/`), so the vault doesn't sync them. Back up wisper's data folder as well as the vault.
+
+If the vault isn't available (a drive unplugged, a sync app offline), the campaign shows **Unavailable**: its sessions aren't flagged missing and nothing is moved or recreated until it's back. **Move back to the transcripts folder** on the same page (or `set-folder <slug> --clear`) undoes it.
+
+---
+
 ## I moved a session to another campaign's folder in Obsidian
 
 Drag the session's `.md` (and its summary, speaker data, clips, and audio) from one campaign's folder to another's in Obsidian, or out to the transcripts root. On the next start or page load, wisper recognises the files by size and modified time, moves the session into that campaign (or out of all of them), keeps its place in the folder it stayed in, and brings its companion files along. Its journal entry is dropped and the old campaign's journal is marked for a rebuild.

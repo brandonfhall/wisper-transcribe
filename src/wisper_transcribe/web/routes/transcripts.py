@@ -203,11 +203,17 @@ def _located_or_redirect(transcript_id: int) -> "transcript_store.Located | Redi
     """The :class:`Located` for ``transcript_id``, or a 303 to the list page.
 
     A row that doesn't exist redirects; a row flagged missing is returned so
-    the caller renders its missing state (the ``.md`` is gone).
+    the caller renders its missing state (the ``.md`` is gone). A session
+    whose campaign folder is offline (an unplugged drive) redirects with
+    ``campaign_root_unavailable``: it isn't missing, just out of reach.
     """
     loc = transcript_store.locate(transcript_id)
     if loc is None:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
+    if (loc.campaign_id is not None and not loc.md.exists()
+            and loc.campaign_id in file_registry.roots().unavailable):
+        return RedirectResponse(url="/transcripts?error=campaign_root_unavailable",
+                                status_code=303)
     return loc
 
 
@@ -242,6 +248,8 @@ _MOVE_ERROR_CODES = {
 
 def _move_error_code(outcome: "transcript_store.MoveOutcome") -> str:
     """The ``?error=`` code for a refused move or rename."""
+    if outcome.detail in ("campaign_root", "folder_unavailable"):
+        return "campaign_root_unavailable"
     if outcome.status == "folder_taken" and outcome.detail in ("folder_pending", "folder_missing"):
         return "rename_pending" if outcome.detail == "folder_pending" else "folder_missing"
     return _MOVE_ERROR_CODES.get(outcome.status, "move_failed")
@@ -320,13 +328,26 @@ def _misplaced_note(loc: "transcript_store.Located") -> Optional[dict]:
     return {"where": where, "target": loc.expected_dir.name}
 
 
+def _list_meta(loc) -> tuple[dict, bool]:
+    """A listed transcript's frontmatter, and whether its file could be read.
+
+    A session in a campaign whose own folder is offline (an unplugged drive)
+    is listed but not missing: its ``.md`` can't be read until it is back.
+    """
+    try:
+        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return {}, False
+    return meta, True
+
+
 @router.get("/partials/recent", response_class=HTMLResponse)
 async def recent_transcripts_partial(request: Request) -> HTMLResponse:
     """HTMX partial: 6 most recent transcripts for the dashboard archive section."""
     found = transcript_store.list_transcripts()[:6]
     items = []
     for loc in found:
-        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+        meta, _readable = _list_meta(loc)
         items.append({
             "id": loc.id,
             "stem": loc.stem,
@@ -372,8 +393,9 @@ async def transcripts_list(request: Request) -> HTMLResponse:
 
     items = []
     for loc in transcript_store.list_transcripts(output_dir=out_dir):
-        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+        meta, readable = _list_meta(loc)
         items.append({
+            "unavailable": not readable,
             "id": loc.id,
             "stem": loc.stem,
             "name": loc.md.name,
@@ -608,7 +630,7 @@ async def claim_taken_folder(request: Request) -> HTMLResponse:
         ).fetchone()
     if row is None or row["folder_pending"] is not None or row["folder_claimed"]:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
-    folder = get_output_root() / row["folder"]
+    folder = campaign_folders.campaign_dir(campaign_id, output_dir=get_output_root())
     if not folder.is_dir() or campaign_folders.holds_only_wisper(folder, row["folder"]):
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     try:
@@ -634,6 +656,11 @@ async def recreate_missing_folder(request: Request) -> HTMLResponse:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     except campaign_folders.FolderTakenError:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
+    except campaign_folders.RootUnavailableError:
+        return RedirectResponse(url="/transcripts?error=campaign_root_unavailable",
+                                status_code=303)
+    except FileNotFoundError:
+        return RedirectResponse(url="/transcripts?error=output_unavailable", status_code=303)
     return RedirectResponse(url="/transcripts", status_code=303)
 
 
@@ -731,7 +758,9 @@ async def transcript_audio(transcript_id: int):
         return HTMLResponse(content="No audio", status_code=404)
     target = os.path.abspath(str(audio))
     roots = [os.path.abspath(str(get_output_root())),
-             os.path.abspath(str(get_data_dir() / "recordings"))]
+             os.path.abspath(str(get_data_dir() / "recordings")),
+             # A campaign root's sessions keep their audio in the data dir.
+             os.path.abspath(str(get_data_dir() / file_registry.TRANSCRIPT_FILES_DIR))]
     if not any(target.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
         return HTMLResponse(content="Not found", status_code=404)
     suffix = os.path.splitext(target)[1].lower()
@@ -1127,7 +1156,7 @@ async def transcript_enroll_form(request: Request, transcript_id: int) -> Respon
 
     # Clips are keyed by raw label; older transcripts keyed them by display
     # name, so map those back via first-appearance timestamps.
-    out_dir = loc.dir
+    out_dir = loc.companion_dir
     stem = loc.stem
 
     legacy_label_map = _build_legacy_label_map(md_path, diar.get("diarization_segments", []))
@@ -1286,7 +1315,7 @@ async def transcript_excerpt(request: Request, transcript_id: int, speaker_name:
     # Shared lookup + CodeQL guard (also used by the job-based wizard).
     from wisper_transcribe.web.enroll_shared import find_excerpt_clip
 
-    clip = find_excerpt_clip(loc.dir, loc.stem, candidates)
+    clip = find_excerpt_clip(loc.companion_dir, loc.stem, candidates)
     if clip is not None:
         return FileResponse(path=str(clip), media_type="audio/mpeg")
     return HTMLResponse(content="Excerpt not available", status_code=404)

@@ -1053,6 +1053,8 @@ def _submit_recording_transcription(recording, request: Request, data_dir: Path)
                 output_dir = campaign_folders.ensure_folder(campaign_id, data_dir=data_dir)
             except campaign_folders.FolderTakenError:
                 return None, "folder_taken"
+            except campaign_folders.RootUnavailableError:
+                return None, "campaign_root_unavailable"
             except FileNotFoundError:
                 return None, "output_unavailable"
         else:

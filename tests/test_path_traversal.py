@@ -1065,3 +1065,124 @@ def test_recording_session_name_never_leaves_the_output_folder(tmp_path, name):
     assert path is not None
     base = os.path.abspath(str(tmp_path))
     assert os.path.abspath(str(path)).startswith(base + os.sep)
+
+
+# ---------------------------------------------------------------------------
+# Campaign folder picker: only folders under an allowed root, by index + names
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def picker(tmp_path):
+    from tests import _seed
+    from wisper_transcribe.config import load_config, save_config
+
+    allowed = tmp_path / "Vault"
+    (allowed / "TTRPG" / "Game").mkdir(parents=True)
+    (tmp_path / "Outside").mkdir()
+    cfg = load_config()
+    cfg["campaign_roots"] = [str(allowed)]
+    save_config(cfg)
+    _seed.seed_campaign("The Game", claimed=True)
+    return allowed
+
+
+@pytest.mark.parametrize("path", _MALICIOUS_PAYLOADS + [
+    "..", "../Outside", "TTRPG/../..", "TTRPG/..", "TTRPG\\..\\..", "/etc", "C:\\Windows",
+    ".hidden", "TTRPG//Game", "TTRPG/Game/../../../Outside", "evil\r\nLocation: x",
+])
+def test_campaign_folder_pick_never_leaves_the_allowed_root(client, picker, tmp_path, path):
+    from wisper_transcribe.campaign_roots import resolve_pick
+
+    assert resolve_pick(0, path) is None
+    resp = client.get("/campaigns/the-game/folder/children", params={"root": "0", "path": path})
+    assert resp.status_code == 404
+    assert str(tmp_path / "Outside") not in resp.text
+    resp = client.post("/campaigns/the-game/folder", data={"root": "0", "path": path},
+                       follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=bad_pick"
+    assert not (tmp_path / "Outside" / "Transcripts").exists()
+
+
+@pytest.mark.parametrize("root", ["1", "-1", "99999", "x", "0x0", "\x00", "1e3", ""])
+def test_campaign_folder_pick_index_out_of_range(client, picker, root):
+    resp = client.post("/campaigns/the-game/folder", data={"root": root, "path": ""},
+                       follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=bad_pick"
+
+
+def test_campaign_folder_pick_root_removed_from_the_allowlist(client, picker):
+    from wisper_transcribe.config import load_config, save_config
+
+    cfg = load_config()
+    cfg["campaign_roots"] = []
+    save_config(cfg)
+    resp = client.post("/campaigns/the-game/folder", data={"root": "0", "path": "TTRPG"},
+                       follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=bad_pick"
+
+
+@pytest.mark.parametrize("name", _MALICIOUS_PAYLOADS + [
+    "invalid*name", "..", "../x", "a/b", "a\\b", ".hidden", "CON", "evil\r\nx",
+])
+def test_campaign_folder_new_folder_and_subfolder_names_are_plain(client, picker, name):
+    for field in ("new_folder", "subfolder"):
+        resp = client.post("/campaigns/the-game/folder",
+                           data={"root": "0", "path": "TTRPG", field: name},
+                           follow_redirects=False)
+        assert resp.headers["location"] == "/campaigns/the-game/folder?error=invalid_subfolder"
+    assert sorted(p.name for p in (picker / "TTRPG").iterdir()) == ["Game"]
+
+
+def test_campaign_folder_pick_does_not_follow_a_link_out(client, picker, tmp_path):
+    import os
+
+    link = picker / "TTRPG" / "Escape"
+    try:
+        os.symlink(tmp_path / "Outside", link, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks need privileges here")
+    _assert_link_refused(picker, link)
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="junctions are Windows-only")
+def test_campaign_folder_pick_does_not_follow_a_junction_out(client, picker, tmp_path):
+    import _winapi
+
+    link = picker / "TTRPG" / "Escape"
+    _winapi.CreateJunction(str(tmp_path / "Outside"), str(link))
+    _assert_link_refused(picker, link)
+
+
+def _assert_link_refused(picker, link):
+    from wisper_transcribe.campaign_roots import list_subfolders, resolve_pick
+
+    assert link.name not in list_subfolders(picker / "TTRPG")
+    assert resolve_pick(0, "TTRPG/Escape") is None
+
+
+@pytest.mark.parametrize("slug", _MALICIOUS_PAYLOADS + _REGEX_PAYLOADS)
+def test_campaign_folder_routes_reject_bad_slugs(client, slug):
+    safe = quote(slug, safe="")
+    assert client.get(f"/campaigns/{safe}/folder").status_code in (400, 404)
+    assert client.post(f"/campaigns/{safe}/folder", follow_redirects=False).status_code in (400, 404)
+
+
+@pytest.mark.parametrize("root", ["1", "-1", "x", "\x00", ""])
+def test_campaign_folder_children_index_out_of_range(client, picker, root):
+    resp = client.get("/campaigns/the-game/folder/children", params={"root": root})
+    assert resp.status_code == 404
+
+
+def test_campaign_folder_browse_takes_no_path(client, picker, monkeypatch, tmp_path):
+    """Browse never reads a path from the request: a posted one is ignored."""
+    from wisper_transcribe import folder_dialog
+
+    monkeypatch.setattr(folder_dialog, "available", lambda: True)
+    monkeypatch.setattr(folder_dialog, "choose_folder", lambda title: None)
+    local = TestClient(create_app(), client=("127.0.0.1", 50000))
+    resp = local.post("/campaigns/the-game/folder/browse",
+                      data={"path": str(tmp_path / "Outside"), "root": "0"},
+                      follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder"
+    assert not (tmp_path / "Outside" / "Transcripts").exists()

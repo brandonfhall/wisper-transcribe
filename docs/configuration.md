@@ -9,6 +9,7 @@
 | `WISPER_DATA_DIR` | Override the data directory (config, database, profiles) — set automatically in Docker |
 | `WISPER_OUTPUT_DIR` | Override the transcripts folder (takes precedence over the `output_dir` setting) — set to `/app/output` in Docker |
 | `WISPER_DEBUG` | Set to `1` to disable warning suppression and see raw dependency output |
+| `WISPER_NO_FOLDER_DIALOG` | Set to `1` to hide the Campaign folder page's **Browse…** button, which opens your system's folder window on the computer running wisper |
 | `DISCORD_BOT_TOKEN` | Discord bot token for the recording bot (see [docker.md](docker.md)) |
 | `WISPER_SIDECAR_JAR` | Absolute path to the JDA sidecar fat JAR (`discord-bot-all.jar`). Overrides the default search path. Useful when the JAR is not in the standard repo or Docker location. |
 | `ANTHROPIC_API_KEY` | Anthropic API key for `refine` / `summarize` — takes precedence over stored config |
@@ -50,6 +51,7 @@ Stored in `config.toml`. View with `wisper config show`, change with `wisper con
 | `discord_default_guild` / `discord_default_channel` | — | Used when `record start` gets no `--guild`/`--voice-channel`/`--preset` |
 | `discord_presets` | `[]` | Saved guild/channel pairs; manage with `wisper config discord-presets` |
 | `output_dir` | — | Transcripts folder. Blank = `output/` in the data directory. `wisper config set` stores it as an absolute path; env `WISPER_OUTPUT_DIR` takes precedence |
+| `campaign_roots` | — | Folders the web UI may place a campaign's folder under, such as your Obsidian vault. Set it with `wisper config set campaign_roots "<folder>"`; separate several with `;` on Windows or `:` on macOS/Linux. Stored as absolute paths. The web UI can't change it. `wisper campaigns set-folder` accepts any folder, listed here or not. See [Keep a campaign in my Obsidian vault](scenarios.md#keep-a-campaign-in-my-obsidian-vault) |
 
 ---
 
@@ -74,6 +76,7 @@ wisper-transcribe/
 ├── campaigns/
 │   └── <slug>/
 │       └── journal.md.v11-adopted   a journal moved into its campaign folder, kept for rolling back
+├── transcript-files/    audio, speaker data, speaker clips, and backups of sessions in a campaign kept in a folder of your own (one folder per transcript id)
 ├── recordings/          each recording's combined.flac (or a legacy combined.wav), plus per-user tracks of Discord speakers not yet enrolled (recording details are in wisper.db)
 └── output/              transcripts (unless `output_dir` / `WISPER_OUTPUT_DIR` points elsewhere)
 ```

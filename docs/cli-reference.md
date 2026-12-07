@@ -227,8 +227,11 @@ Campaigns let you track multiple games with separate player rosters. Speaker voi
 ```bash
 wisper campaigns list                                    # show all campaigns
 wisper campaigns create "D&D Mondays"                   # create a campaign and its folder (prints the slug and folder)
-wisper campaigns show d-d-mondays                       # roster table with the folder name
+wisper campaigns show d-d-mondays                       # roster table with the folder and its state
 wisper campaigns rename d-d-mondays "D&D Tuesdays"     # rename the display name, slug, folder, and journal file
+wisper campaigns set-folder d-d-mondays "C:\Vault\TTRPG\D&D Mondays"  # keep its files in <that folder>\Transcripts
+wisper campaigns set-folder d-d-mondays "C:\Vault\TTRPG\D&D Mondays" --subfolder "Session logs"
+wisper campaigns set-folder d-d-mondays --clear         # move it back into the transcripts folder
 wisper campaigns add-member d-d-mondays alice --role DM # add a player (must be enrolled)
 wisper campaigns add-member d-d-mondays bob --role Player --character "Theron"
 wisper campaigns remove-member d-d-mondays charlie      # remove from roster only (keeps voice profile)
@@ -242,6 +245,8 @@ wisper campaigns reorder d-d-mondays --set "s01,s02,s03" # replace the whole ord
 `delete` exits 1 and prints the sessions when any of them can't be deleted or moved (a file open in another program): the campaign is kept with what's left. Without `--delete-transcripts` the campaign's journal, combined summary, and recaps and its folder stay on disk; creating a campaign of that name again re-claims them.
 
 `rename` changes the display name, the slug, the campaign's folder on disk, and its journal file together. A rename that can't finish (a file open in another program) prints a notice and stays pending; `wisper campaigns show` reports `Rename pending → <folder>`, and the Transcripts page's Needs attention panel offers Retry.
+
+`set-folder` keeps a campaign somewhere other than your transcripts folder, such as next to your own notes in an Obsidian vault. wisper writes only into one subfolder of the folder you give (`Transcripts` unless you pass `--subfolder`) and never reads or changes anything else there. The folder must already exist and can't be inside your transcripts folder or wisper's data folder, or overlap another campaign's folder. The subfolder must be absent, empty, or hold only this campaign's own files. The campaign's sessions, summaries, journal, and recaps move into the subfolder, so it holds only Markdown; each session's audio, speaker data (`_diar.json`), speaker clips, and `.md.bak` backup move to wisper's data folder (`transcript-files/<id>/`). Files are copied and checked before the originals are deleted, so a folder on another drive works, and nothing changes if a copy fails. `--clear` moves everything back. A job running for the campaign refuses the move. The web UI's **Change folder** page (Campaign page) does the same: **Browse…** opens your system's folder window when the browser is on the computer running wisper, and its folder tree is limited to folders under `campaign_roots`. When the folder is unavailable (an unplugged drive, a sync app offline), `wisper campaigns show` says so and the campaign's sessions are left alone until it is back: nothing is flagged missing.
 
 `reorder` sets the order sessions are folded into the journal and numbered on the campaign page. The order is when each transcript was added to the campaign, not its date, so a late-added session can land out of place. `--set` takes every transcript stem in the campaign, comma-separated, and errors unless it is an exact permutation of the current list.
 
@@ -465,10 +470,11 @@ wisper config set min_speakers 2          # min speaker count when diarizing (in
 wisper config set max_speakers 8          # max speaker count when diarizing (int)
 wisper config path                        # show where config.toml lives
 wisper config set output_dir ~/Transcripts  # transcripts folder (stored as an absolute path)
+wisper config set campaign_roots "D:\Obsidian\Vault"  # folders the web UI may put campaigns under (; or : between several)
 wisper config llm                         # interactive wizard: provider + model + key/endpoint
 ```
 
-`wisper config set` rejects unknown keys and converts the value to the key's type (bool, int, float, or a comma-separated list such as `hotwords`). Choice keys (`model`, `device`, `compute_type`, `forced_alignment`) reject values outside their list. See [configuration.md](configuration.md#config-keys) for every key.
+`wisper config set` rejects unknown keys and converts the value to the key's type (bool, int, float, or a comma-separated list such as `hotwords`; `campaign_roots` is split like `PATH` instead, because a folder name may hold a comma). Choice keys (`model`, `device`, `compute_type`, `forced_alignment`) reject values outside their list. See [configuration.md](configuration.md#config-keys) for every key.
 
 **`wisper config llm`** is the recommended way to configure `refine` / `summarize`. It walks you through the provider (Ollama / Ollama Cloud / LM Studio / Anthropic / OpenAI / Google), endpoint (local providers), model name, and API key (cloud providers) in one flow. For Ollama and LM Studio the wizard lists installed/loaded models so you can pick by number.
 

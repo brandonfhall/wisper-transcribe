@@ -30,7 +30,7 @@ The web UI is a **single-user tool with no authentication and no CSRF protection
 | Transcripts | `/transcripts` | Recordings awaiting transcription; browse, read, play back (see [Playing a transcript](#playing-a-transcript)), download, edit, and delete transcripts; tick rows to delete them or move them to a campaign in bulk |
 | Speakers | `/speakers` | Enroll, rename, and remove speaker profiles; play reference clips. Each card shows how many transcripts name the speaker, when they were last heard, and when the profile was enrolled. Profiles from an older speaker model show **NEEDS RE-ENROLL** |
 | Search | `/search` | Full-text search over every transcript and session summary (see below). The box at the top of the sidebar searches from any page |
-| Campaigns | `/campaigns` | Campaigns, rosters, episode order, and the rolling journal |
+| Campaigns | `/campaigns` | Campaigns, rosters, episode order, and the rolling journal. **Change folder** (`/campaigns/{slug}/folder`) shows where the campaign's files are and whether that folder is available, and moves them: **Browse…** opens your system's folder window (only in a browser on the computer running wisper, with a screen), and the folder tree browses the `campaign_roots` you allowed (see [Keep a campaign in my Obsidian vault](scenarios.md#keep-a-campaign-in-my-obsidian-vault)). The tree lists folder names only, never files or hidden folders, and can't leave the allowed folders |
 | Record | `/record` | Start and stop Discord or local recording sessions |
 | Recordings | `/recordings` | Browse recordings by campaign; detail, transcribe, and delete |
 | Config | `/config` | All settings, including LLM provider and Discord bot |

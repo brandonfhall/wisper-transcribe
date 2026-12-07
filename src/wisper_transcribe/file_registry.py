@@ -8,9 +8,15 @@ on matching names on disk. This module is the only code that writes ``files``
 
 Rules that hold throughout:
 
-- Paths are stored relative to a root: ``output`` for a transcript's files,
-  ``data`` for everything else. The default output root sits inside the data
-  dir, so the path alone can't say which root a row belongs to.
+- Paths are stored relative to a root. ``output`` and ``campaign`` hold a
+  transcript's files and a campaign's documents: ``output`` for the output
+  root and its campaign folders, ``campaign`` (``<campaign id>/<name>``) for a
+  campaign whose folder is outside it (``campaigns.root_path``). ``data``
+  holds everything else, including a transcript's non-Markdown companions
+  (audio, ``_diar.json``, excerpt clips, ``.md.bak``) when its campaign is
+  outside the output root (``transcript-files/<transcript id>/<name>``). The
+  default output root sits inside the data dir, so the path alone can't say
+  which root a row belongs to: :meth:`Roots.place` decides from the kind too.
 - ``rel_path`` keeps the on-disk spelling. Lookups compare NFC, and casefolded
   where the filesystem ignores case (the schema has no ``COLLATE NOCASE``: it
   folds ASCII only and is wrong on case-sensitive mounts).
@@ -24,6 +30,7 @@ Rules that hold throughout:
 """
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -50,11 +57,20 @@ _OUTPUT_KINDS = frozenset(
     {"transcript", "summary", "sidecar", "excerpt", "excerpt_text", "audio", "backup"}
 )
 # A journal, a combined summary, and a recap live in their campaign's folder,
-# so they are under the output root though a campaign (not a transcript) owns them.
+# so they sit with the transcripts though a campaign (not a transcript) owns them.
 _OUTPUT_ROOT_KINDS = _OUTPUT_KINDS | {"journal", "combined_summary", "recap"}
+# The root a kind lives under in the default layout (the output root). Kinds
+# in _OUTPUT_ROOT_KINDS can also be under `campaign`, and DETACHED_KINDS under
+# `data`: Roots.place decides from the path.
 ROOT_OF_KIND: dict[str, str] = {
     k: ("output" if k in _OUTPUT_ROOT_KINDS else "data") for k in KINDS
 }
+# Where a transcript of an outside-root campaign keeps its non-Markdown
+# companions: `<data>/transcript-files/<transcript id>/<name>`, so a vault holds
+# only the Markdown.
+TRANSCRIPT_FILES_DIR = "transcript-files"
+# A transcript's companions that live there for an outside-root campaign.
+DETACHED_KINDS = frozenset({"audio", "sidecar", "excerpt", "excerpt_text", "backup"})
 # Kinds with one file per owner; the rest are unique per (owner, label).
 SINGLE_KINDS = frozenset(set(KINDS) - {"excerpt", "excerpt_text", "per_user", "recap"})
 
@@ -126,12 +142,145 @@ def _dirs(data_dir: Optional[Path], output_dir: Optional[Path]) -> tuple[Path, P
     return data, output
 
 
-def _root_dir(root: str, data: Path, output: Path) -> Path:
-    return output if root == "output" else data
+def _resolve_parent(path: Path) -> Path:
+    """``realpath`` of the folder, keeping the name as given: on Windows
+    ``realpath`` of an existing file returns its on-disk spelling, which would
+    undo a case-only rename."""
+    path = Path(path)
+    return Path(os.path.realpath(path.parent)) / path.name
 
 
-def _abs(root: str, rel: str, data: Path, output: Path) -> Path:
-    return db.from_rel(rel, _root_dir(root, data, output))
+@dataclass(frozen=True)
+class Roots:
+    """The directories stored paths are relative to.
+
+    ``campaigns`` maps a campaign id to its folder outside the output root
+    (``<root_path>/<subfolder>``), for every campaign that has one; the rest
+    keep ``<output root>/<folder>``. A ``campaign`` row resolves through this
+    map. ``unavailable`` lists campaigns whose ``root_path`` isn't a directory
+    right now (drive unplugged, sync client offline, a host path in a
+    container): their files aren't missing, just out of reach.
+    """
+
+    data: Path
+    output: Path
+    campaigns: dict = field(default_factory=dict)
+    unavailable: frozenset = frozenset()
+    _folds: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def campaign_dir(self, campaign_id: Optional[int], folder: Optional[str]) -> Path:
+        """A campaign's folder: outside the output root when it has a root,
+        else ``<output root>/<folder>``; the output root for no campaign."""
+        if campaign_id is not None and campaign_id in self.campaigns:
+            return self.campaigns[campaign_id]
+        if campaign_id is None or folder is None:
+            return self.output
+        return self.output / folder
+
+    def path(self, root: str, rel: str) -> Path:
+        """The absolute path of a stored ``(root, rel_path)``."""
+        if root == "campaign":
+            cid, _, rest = rel.partition("/")
+            base = self.campaigns.get(int(cid)) if cid.isdigit() else None
+            if base is None:
+                # No such campaign root (an interrupted move): a path that
+                # never exists, so the row reads as unreachable, not as
+                # someone else's file.
+                return db.from_rel(rel, self.data / ".wisper-no-campaign-root")
+            return db.from_rel(rest, base)
+        return db.from_rel(rel, self.output if root == "output" else self.data)
+
+    def campaign_of(self, root: str, rel: str) -> Optional[int]:
+        """The campaign whose outside folder holds a ``campaign`` row, else None."""
+        if root != "campaign":
+            return None
+        cid = rel.partition("/")[0]
+        return int(cid) if cid.isdigit() else None
+
+    def reachable(self, root: str, rel: str) -> bool:
+        """False for a ``campaign`` row whose campaign root is unavailable."""
+        cid = self.campaign_of(root, rel)
+        return cid is None or (cid in self.campaigns and cid not in self.unavailable)
+
+    def _base(self, root: str, rel: str) -> Path:
+        if root == "campaign":
+            cid = self.campaign_of(root, rel)
+            return self.campaigns.get(cid, self.data) if cid is not None else self.data
+        return self.output if root == "output" else self.data
+
+    def fold(self, root: str, rel: str = "") -> bool:
+        """Whether names in that root ignore case. The data root is compared
+        exactly, as it always has been."""
+        if root == "data":
+            return False
+        base = self._base(root, rel)
+        key = str(base)
+        if key not in self._folds:
+            self._folds[key] = _fold(base)
+        return self._folds[key]
+
+    def _rel_under(self, path: Path, base: Path) -> str:
+        return db.to_rel_pure(_resolve_parent(path), Path(os.path.realpath(base)))
+
+    def place(self, path: Path, kind: str) -> tuple[str, str]:
+        """The ``(root, rel_path)`` a file of ``kind`` at ``path`` is stored as.
+
+        Raises ``ValueError`` when the path is outside every root the kind can
+        live under, or deeper than a campaign folder's own files.
+        """
+        path = Path(path)
+        if kind in DETACHED_KINDS:
+            files_dir = self.data / TRANSCRIPT_FILES_DIR
+            try:
+                self._rel_under(path, files_dir)
+            except ValueError:
+                pass
+            else:
+                return "data", self._rel_under(path, self.data)
+        if kind in _OUTPUT_ROOT_KINDS:
+            for cid, base in self.campaigns.items():
+                try:
+                    rel = self._rel_under(path, base)
+                except ValueError:
+                    continue
+                if "/" in rel:
+                    raise ValueError(f"{path} is inside a campaign folder's subfolder")
+                return "campaign", f"{cid}/{rel}"
+            return "output", self._rel_under(path, self.output)
+        return "data", self._rel_under(path, self.data)
+
+    def readings(self, path: Path) -> list[tuple[str, str]]:
+        """Every ``(root, rel_path)`` ``path`` could be stored as, whatever its kind."""
+        bases: list[tuple[str, Optional[int], Path]] = [
+            ("campaign", cid, base) for cid, base in self.campaigns.items()]
+        bases += [("output", None, self.output), ("data", None, self.data)]
+        found = []
+        for root, cid, base in bases:
+            try:
+                rel = self._rel_under(Path(path), base)
+            except ValueError:
+                continue
+            found.append((root, f"{cid}/{rel}" if cid is not None else rel))
+        return found
+
+
+def roots(conn: Optional[sqlite3.Connection] = None, *, data_dir: Optional[Path] = None,
+          output_dir: Optional[Path] = None) -> Roots:
+    """The :class:`Roots` for these directories, with every campaign that has
+    a folder outside the output root."""
+    data, output = _dirs(data_dir, output_dir)
+    with _use(conn, data_dir, write=False) as c:
+        rows = c.execute(
+            "SELECT id, root_path, subfolder FROM campaigns WHERE root_path IS NOT NULL"
+        ).fetchall()
+    campaigns: dict[int, Path] = {}
+    unavailable = set()
+    for row in rows:
+        root = Path(row[1])
+        campaigns[row[0]] = root / row[2]
+        if not root.is_dir():
+            unavailable.add(row[0])
+    return Roots(data, output, campaigns, frozenset(unavailable))
 
 
 def _stat(path: Path, kind: str) -> tuple[Optional[int], Optional[int]]:
@@ -211,11 +360,11 @@ def _owner_of(row: sqlite3.Row) -> Owner:
     raise ValueError("files row has no owner")  # the schema's CHECK forbids it
 
 
-def _file_row(row: sqlite3.Row, data: Path, output: Path) -> FileRow:
+def _file_row(row: sqlite3.Row, r: Roots) -> FileRow:
     return FileRow(
         id=row["id"], kind=row["kind"], root=row["root"], rel_path=row["rel_path"],
         label=row["label"], owner=_owner_of(row), size=row["size"],
-        mtime_ns=row["mtime_ns"], path=_abs(row["root"], row["rel_path"], data, output),
+        mtime_ns=row["mtime_ns"], path=r.path(row["root"], row["rel_path"]),
     )
 
 
@@ -258,25 +407,22 @@ def add(path: Path, *, kind: str, owner: Owner, label: Optional[str] = None,
     slot, else None. For a ``transcript`` the "replaced" path can be the same
     file spelled differently, so only ``set_audio`` ever unlinks it.
 
-    Raises ``ValueError`` for a path outside the kind's root (or an audio file
+    Raises ``ValueError`` for a path outside the kind's roots (or an audio file
     under ``<data>/recordings/``, which belongs to the recording), and
     ``OwnershipConflict`` when the path or slot belongs to something else.
     A file that doesn't exist yet is registered without stats.
     """
     _check_kind(kind, owner)
-    data, output = _dirs(data_dir, output_dir)
-    root = ROOT_OF_KIND[kind]
-    root_dir = _root_dir(root, data, output)
     path = Path(path)
-    if kind == "audio":
-        recordings = Path(os.path.realpath(data / "recordings"))
-        if Path(os.path.realpath(path)).is_relative_to(recordings):
-            raise ValueError("a recording's audio belongs to the recording, not a transcript")
-    rel = db.to_rel(path, root_dir)
-    size, mtime = _stat(path, kind)
-    fold = _fold(root_dir)
-
     with _use(conn, data_dir, write=True) as c:
+        r = roots(c, data_dir=data_dir, output_dir=output_dir)
+        if kind == "audio":
+            recordings = Path(os.path.realpath(r.data / "recordings"))
+            if Path(os.path.realpath(path)).is_relative_to(recordings):
+                raise ValueError("a recording's audio belongs to the recording, not a transcript")
+        root, rel = r.place(path, kind)
+        size, mtime = _stat(path, kind)
+        fold = r.fold(root, rel)
         same = _find_by_path(c, root, rel, fold)
         if same is not None:
             if (_owner_of(same) != owner or same["kind"] != kind
@@ -292,10 +438,10 @@ def add(path: Path, *, kind: str, owner: Owner, label: Optional[str] = None,
         clause, params = _slot_clause(owner, kind, label)
         slot = c.execute(f"SELECT * FROM files WHERE {clause}", params).fetchone()
         if slot is not None:
-            old = _abs(slot["root"], slot["rel_path"], data, output)
+            old = r.path(slot["root"], slot["rel_path"])
             try:
-                c.execute("UPDATE files SET rel_path = ?, size = ?, mtime_ns = ? WHERE id = ?",
-                          (rel, size, mtime, slot["id"]))
+                c.execute("UPDATE files SET root = ?, rel_path = ?, size = ?, mtime_ns = ? "
+                          "WHERE id = ?", (root, rel, size, mtime, slot["id"]))
             except sqlite3.IntegrityError as exc:
                 if "UNIQUE" in str(exc):
                     raise OwnershipConflict(f"{rel} is already registered") from exc
@@ -339,31 +485,31 @@ def add_if_owned(path: Path, *, kind: str, owner: Optional[Owner],
     return None
 
 
-def _delete_rows(c: sqlite3.Connection, rows: list[sqlite3.Row],
-                 data: Path, output: Path) -> list[Path]:
+def _delete_rows(c: sqlite3.Connection, rows: list[sqlite3.Row], r: Roots) -> list[Path]:
     removed = []
     for row in rows:
         c.execute("DELETE FROM files WHERE id = ?", (row["id"],))
-        removed.append(_abs(row["root"], row["rel_path"], data, output))
+        removed.append(r.path(row["root"], row["rel_path"]))
     return removed
+
+
+def rows_at(c: sqlite3.Connection, path: Path, r: Roots) -> list[sqlite3.Row]:
+    """The rows naming ``path`` under any root (NFC, casefolded where that
+    root's filesystem ignores case)."""
+    found: list[sqlite3.Row] = []
+    for root, rel in r.readings(Path(path)):
+        row = _find_by_path(c, root, rel, r.fold(root, rel))
+        if row is not None and row["id"] not in {f["id"] for f in found}:
+            found.append(row)
+    return found
 
 
 def forget(path: Path, conn: Optional[sqlite3.Connection] = None, *,
            data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> list[Path]:
     """Remove the row for ``path``. Returns the absolute paths of the rows removed."""
-    data, output = _dirs(data_dir, output_dir)
     with _use(conn, data_dir, write=True) as c:
-        found: list[sqlite3.Row] = []
-        for root in ("output", "data"):
-            root_dir = _root_dir(root, data, output)
-            try:
-                rel = db.to_rel(Path(path), root_dir)
-            except ValueError:
-                continue
-            row = _find_by_path(c, root, rel, _fold(root_dir))
-            if row is not None and row["id"] not in {r["id"] for r in found}:
-                found.append(row)
-        return _delete_rows(c, found, data, output)
+        r = roots(c, data_dir=data_dir, output_dir=output_dir)
+        return _delete_rows(c, rows_at(c, path, r), r)
 
 
 def forget_kind(owner: Owner, kind: str, label: Optional[str] = None,
@@ -372,54 +518,45 @@ def forget_kind(owner: Owner, kind: str, label: Optional[str] = None,
                 output_dir: Optional[Path] = None) -> list[Path]:
     """Remove ``owner``'s rows of ``kind``: the one with ``label``, or all when
     ``label`` is None. Returns the absolute paths removed."""
-    data, output = _dirs(data_dir, output_dir)
     column = _OWNER_COLUMN[owner.kind]
     with _use(conn, data_dir, write=True) as c:
+        r = roots(c, data_dir=data_dir, output_dir=output_dir)
         sql = f"SELECT * FROM files WHERE {column} = ? AND kind = ?"
         params: list = [owner.id, kind]
         if label is not None:
             sql += " AND label = ?"
             params.append(label)
-        return _delete_rows(c, c.execute(sql, params).fetchall(), data, output)
+        return _delete_rows(c, c.execute(sql, params).fetchall(), r)
 
 
 def is_registered(path: Path, conn: Optional[sqlite3.Connection] = None, *,
                   data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> bool:
     """Whether any row names ``path``."""
-    data, output = _dirs(data_dir, output_dir)
     with _use(conn, data_dir, write=False) as c:
-        for root in ("output", "data"):
-            root_dir = _root_dir(root, data, output)
-            try:
-                rel = db.to_rel(Path(path), root_dir)
-            except ValueError:
-                continue
-            if _find_by_path(c, root, rel, _fold(root_dir)) is not None:
-                return True
-    return False
+        return bool(rows_at(c, path, roots(c, data_dir=data_dir, output_dir=output_dir)))
 
 
 def files_for(owner: Owner, conn: Optional[sqlite3.Connection] = None, *,
               data_dir: Optional[Path] = None,
               output_dir: Optional[Path] = None) -> list[FileRow]:
-    data, output = _dirs(data_dir, output_dir)
     with _use(conn, data_dir, write=False) as c:
+        r = roots(c, data_dir=data_dir, output_dir=output_dir)
         rows = c.execute(
             f"SELECT * FROM files WHERE {_OWNER_COLUMN[owner.kind]} = ? ORDER BY id",
             (owner.id,),
         ).fetchall()
-    return [_file_row(r, data, output) for r in rows]
+    return [_file_row(row, r) for row in rows]
 
 
 def file_for(owner: Owner, kind: str, label: Optional[str] = None,
              conn: Optional[sqlite3.Connection] = None, *,
              data_dir: Optional[Path] = None,
              output_dir: Optional[Path] = None) -> Optional[FileRow]:
-    data, output = _dirs(data_dir, output_dir)
     clause, params = _slot_clause(owner, kind, label)
     with _use(conn, data_dir, write=False) as c:
+        r = roots(c, data_dir=data_dir, output_dir=output_dir)
         row = c.execute(f"SELECT * FROM files WHERE {clause}", params).fetchone()
-    return _file_row(row, data, output) if row else None
+    return _file_row(row, r) if row else None
 
 
 def paths_for_delete(owner: Owner, conn: sqlite3.Connection, *,
@@ -488,12 +625,10 @@ def move(row: FileRow, new_path: Path, *, data_dir: Optional[Path] = None,
     Windows sharing violation), leaving the row unchanged. Raises when the
     row can't be updated after the file moved; the file is moved back first.
     """
-    data, output = _dirs(data_dir, output_dir)
     src, dst = row.path, Path(new_path)
-    # Resolve only the folder: on Windows realpath(dst) returns the source's
-    # spelling during a case-only rename, which would keep the old name.
-    new_rel = db.to_rel_pure(Path(os.path.realpath(dst.parent)) / dst.name,
-                             Path(os.path.realpath(_root_dir(row.root, data, output))))
+    # Roots.place resolves only the folder: on Windows realpath(dst) returns
+    # the source's spelling during a case-only rename.
+    new_root, new_rel = roots(data_dir=data_dir, output_dir=output_dir).place(dst, row.kind)
     if not os.path.lexists(src):
         forget_id(row.id, data_dir=data_dir)
         # Needs attention lists missing rows from the last sync's report.
@@ -502,8 +637,7 @@ def move(row: FileRow, new_path: Path, *, data_dir: Optional[Path] = None,
     if os.path.lexists(dst) and not _same_file(src, dst):
         return "conflict"
     try:
-        from .transcript_store import _replace
-        if not _replace(src, dst):
+        if not move_file(src, dst):
             return "error"
     except OSError as exc:
         log.warning("Could not move %s to %s: %s", src, dst, exc)
@@ -511,16 +645,85 @@ def move(row: FileRow, new_path: Path, *, data_dir: Optional[Path] = None,
     size, mtime = _stat(dst, row.kind)
     try:
         with db.transaction(data_dir) as c:
-            c.execute("UPDATE files SET rel_path = ?, size = coalesce(?, size), "
+            c.execute("UPDATE files SET root = ?, rel_path = ?, size = coalesce(?, size), "
                       "mtime_ns = coalesce(?, mtime_ns) WHERE id = ?",
-                      (new_rel, size, mtime, row.id))
+                      (new_root, new_rel, size, mtime, row.id))
     except BaseException:
         try:
-            os.replace(dst, src)
+            move_file(dst, src)
         except OSError:
             log.error("Could not move %s back to %s", dst, src)
         raise
     return "moved"
+
+
+_CROSS_DEVICE_ERRNOS = {errno.EXDEV}
+_CROSS_DEVICE_WINERRORS = {17}  # ERROR_NOT_SAME_DEVICE
+
+
+def _is_cross_device(exc: OSError) -> bool:
+    return (exc.errno in _CROSS_DEVICE_ERRNOS
+            or getattr(exc, "winerror", None) in _CROSS_DEVICE_WINERRORS)
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def copy_verified(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` through a temp file beside ``dst``, fsynced and
+    checked (size and SHA-256) before it takes the name. ``src`` is left in
+    place. Raises ``OSError`` on any failure, leaving ``dst`` untouched."""
+    from .transcript_store import TEMP_PREFIX, _replace
+
+    src, dst = Path(src), Path(dst)
+    tmp = dst.with_name(f"{TEMP_PREFIX}{dst.name}.copy-{os.getpid()}")
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1 << 20)
+            fout.flush()
+            os.fsync(fout.fileno())
+        shutil.copystat(src, tmp)
+        if os.path.getsize(tmp) != os.path.getsize(src) or _sha256(tmp) != _sha256(src):
+            raise OSError(f"copy of {src.name} did not verify")
+        if not _replace(tmp, dst):
+            raise OSError(f"{dst.name} is locked by another program")
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Could not remove the temp copy %s", tmp.name)
+
+
+def move_file(src: Path, dst: Path) -> bool:
+    """Move a file: a rename when ``src`` and ``dst`` are on one volume, else
+    copy, verify, delete (a campaign root on another drive, a container
+    mount). Returns False when Windows held the file through every retry.
+
+    After a verified copy the original is deleted; if that fails the new copy
+    still stands and the original is left for Needs attention.
+    """
+    from .transcript_store import _replace
+
+    try:
+        return _replace(src, dst)
+    except OSError as exc:
+        if not _is_cross_device(exc) or os.path.isdir(src):
+            raise
+    copy_verified(src, dst)
+    try:
+        os.unlink(src)
+    except OSError as exc:
+        log.warning("Moved %s by copying, but could not delete the original: %s", src.name, exc)
+    return True
 
 
 def forget_id(file_id: int, conn: Optional[sqlite3.Connection] = None, *,
@@ -533,19 +736,25 @@ def forget_id(file_id: int, conn: Optional[sqlite3.Connection] = None, *,
 def repoint(row: FileRow, new_path: Path, conn: Optional[sqlite3.Connection] = None, *,
             data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> None:
     """Point ``row`` at a file that has already moved (renamed outside wisper)."""
-    data, output = _dirs(data_dir, output_dir)
     new_path = Path(new_path)
-    rel = db.to_rel(new_path, _root_dir(row.root, data, output))
     size, mtime = _stat(new_path, row.kind)
     with _use(conn, data_dir, write=True) as c:
-        c.execute("UPDATE files SET rel_path = ?, size = coalesce(?, size), "
+        root, rel = roots(c, data_dir=data_dir, output_dir=output_dir).place(new_path, row.kind)
+        c.execute("UPDATE files SET root = ?, rel_path = ?, size = coalesce(?, size), "
                   "mtime_ns = coalesce(?, mtime_ns) WHERE id = ?",
-                  (rel, size, mtime, row.id))
+                  (root, rel, size, mtime, row.id))
 
 
 def repoint_rel(conn: sqlite3.Connection, file_id: int, rel_path: str) -> None:
     """Point a row at a new stored path, unchanged on disk (a folder rename)."""
     conn.execute("UPDATE files SET rel_path = ? WHERE id = ?", (rel_path, file_id))
+
+
+def repoint_stored(conn: sqlite3.Connection, file_id: int, root: str, rel_path: str) -> None:
+    """Point a row at a new ``(root, rel_path)`` its file was already copied to
+    (a campaign root move commits every row this way in one transaction)."""
+    conn.execute("UPDATE files SET root = ?, rel_path = ? WHERE id = ?",
+                 (root, rel_path, file_id))
 
 
 def refresh(row: FileRow, conn: Optional[sqlite3.Connection] = None, *,
@@ -680,11 +889,14 @@ def _digest_candidate(name: str, folder: str) -> Optional[tuple[str, Optional[st
 
 def _scan_output(directory: Path, owner_by_stem: dict[str, Owner],
                  fold: bool, journal: Optional[str] = None,
-                 digest_owner: Optional[Owner] = None) -> list[_Found]:
+                 digest_owner: Optional[Owner] = None,
+                 folder: Optional[str] = None) -> list[_Found]:
     """Files in one transcript directory (the root or a campaign folder).
 
     ``journal`` is the campaign folder's journal file name and
-    ``digest_owner`` its campaign: both are never sessions.
+    ``digest_owner`` its campaign: both are never sessions. ``folder`` is the
+    campaign's folder name, which its documents are named after (a folder
+    outside the output root is named ``<subfolder>``, not ``<folder>``).
     """
     from .transcript_store import TEMP_PREFIX
     found = []
@@ -704,7 +916,7 @@ def _scan_output(directory: Path, owner_by_stem: dict[str, Owner],
         except OSError:
             continue
         if digest_owner is not None:
-            digest = _digest_candidate(name, directory.name)
+            digest = _digest_candidate(name, folder if folder is not None else directory.name)
             if digest is not None:
                 kind, label = digest
                 found.append(_Found(kind, Path(entry.path), "output", digest_owner, label))
@@ -726,8 +938,9 @@ def _scan_output(directory: Path, owner_by_stem: dict[str, Owner],
 
 
 def _scan_data(data: Path, in_output, recordings: dict[str, str],
-               profiles: dict[str, Owner]) -> list[_Found]:
+               profiles: dict[str, Owner], transcript_ids: Iterable[int] = ()) -> list[_Found]:
     found = []
+    ids = set(transcript_ids)
 
     def listing(directory: Path) -> list[Path]:
         try:
@@ -758,17 +971,34 @@ def _scan_data(data: Path, in_output, recordings: dict[str, str],
         for clip in listing(clips):
             if clip.suffix == ".mp3" and clip.is_file():
                 found.append(_Found("reference_clip", clip, "data", profiles.get(_nfc(clip.stem))))
+    from .transcript_store import TEMP_PREFIX
+
+    files = data / TRANSCRIPT_FILES_DIR
+    if not in_output(files):
+        for tdir in listing(files):
+            # wisper's own folder: `<transcript id>/<name>`, owned by that transcript.
+            if not tdir.name.isdigit() or not tdir.is_dir():
+                continue
+            tid = int(tdir.name)
+            owner = Owner("transcript", tid) if tid in ids else None
+            for path in listing(tdir):
+                if path.name.startswith(TEMP_PREFIX) or not path.is_file():
+                    continue
+                for kind, _stem, label in _output_candidates(path.name)[:1]:
+                    if kind in DETACHED_KINDS:
+                        found.append(_Found(kind, path, "data", owner, label))
     return found
 
 
-def _scan_journals(output: Path, folders: list[tuple[int, str]]) -> list[_Found]:
-    """A claimed campaign's journal, if the file is there. Unclaimed folders and
-    folders mid-rename are not wisper's to read."""
+def _scan_journals(folders: list[tuple[int, Path, str]]) -> list[_Found]:
+    """A claimed campaign's journal, if the file is there: ``(campaign id, its
+    folder, the folder name the journal is named after)``. Unclaimed folders
+    and folders mid-rename are not wisper's to read."""
     from .campaign_folders import journal_name
 
     found = []
-    for cid, folder in folders:
-        path = output / folder / journal_name(folder)
+    for cid, directory, folder in folders:
+        path = directory / journal_name(folder)
         if path.is_file():
             found.append(_Found("journal", path, "output", Owner("campaign", cid)))
     return found
@@ -823,13 +1053,16 @@ def _sync(report: SyncReport, data: Path, output: Path, data_dir_arg: Optional[P
         return skip_output and Path(os.path.realpath(p)).is_relative_to(out_real)
 
     with _use(None, data_dir_arg, write=False, busy_timeout_ms=busy_timeout_ms) as c:
+        r_ = roots(c, data_dir=data_dir_arg, output_dir=output)
         stems = {r["id"]: r["stem"] for r in c.execute("SELECT id, stem FROM transcripts")}
         recordings = {r["id"]: r["capture_status"]
                       for r in c.execute("SELECT id, capture_status FROM recordings")}
         profiles = {_nfc(r["key"]): Owner("profile", r["id"])
                     for r in c.execute("SELECT id, key FROM profiles")}
-        journal_folders = [(r["id"], r["folder"]) for r in c.execute(
-            "SELECT id, folder FROM campaigns WHERE folder_claimed = 1 AND folder_pending IS NULL")]
+        journal_folders = [
+            (r["id"], r_.campaign_dir(r["id"], r["folder"]), r["folder"]) for r in c.execute(
+                "SELECT id, folder FROM campaigns WHERE folder_claimed = 1 "
+                "AND folder_pending IS NULL AND root_move_pending = 0")]
         db_rows = c.execute("SELECT * FROM files ORDER BY id").fetchall()
         # The directory a transcript's `.md` is in, from its `transcript` row,
         # else the directory its campaign assignment expects.
@@ -837,25 +1070,27 @@ def _sync(report: SyncReport, data: Path, output: Path, data_dir_arg: Optional[P
             "SELECT id, folder FROM campaigns")}
         md_dirs: dict[int, Path] = {}
         for r in c.execute("SELECT id, campaign_id FROM transcripts"):
-            folder = folder_of.get(r["campaign_id"])
-            md_dirs[r["id"]] = output / folder if folder is not None else output
+            md_dirs[r["id"]] = r_.campaign_dir(r["campaign_id"], folder_of.get(r["campaign_id"]))
         for r in c.execute(
-                "SELECT transcript_id, rel_path FROM files WHERE kind = 'transcript'"):
-            md_dirs[r["transcript_id"]] = db.from_rel(r["rel_path"], output).parent
+                "SELECT transcript_id, root, rel_path FROM files WHERE kind = 'transcript'"):
+            md_dirs[r["transcript_id"]] = r_.path(r["root"], r["rel_path"]).parent
         from .transcript_store import transcript_dirs
         dirs = transcript_dirs(conn=c, output_dir=output)
 
     from .campaign_folders import journal_name
-    rows = [_file_row(r, data, output) for r in db_rows]
-    by_path = {(r.root, _key(r.rel_path, fold if r.root == "output" else False)): r for r in rows}
+    rows = [_file_row(r, r_) for r in db_rows]
+    by_path = {(r.root, _key(r.rel_path, r_.fold(r.root, r.rel_path))): r for r in rows}
     taken = {(r.owner, r.kind, r.label or "") for r in rows}
 
     # Rows: refresh changed stats, list the missing.
     refresh_rows: list[tuple[FileRow, int, int]] = []
     for r in rows:
+        if not r_.reachable(r.root, r.rel_path):
+            continue  # its campaign root is unavailable: not missing, not checked
+        row_fold = r_.fold(r.root, r.rel_path)
         if r.kind == "transcript":
-            want = _key(stems.get(r.owner.id, "") + ".md", fold)
-            if _key(r.path.name, fold) != want:
+            want = _key(stems.get(r.owner.id, "") + ".md", row_fold)
+            if _key(r.path.name, row_fold) != want:
                 report.errors.append(
                     f"transcript row {r.rel_path!r} does not match its stem {stems.get(r.owner.id)!r}")
         if not os.path.lexists(r.path):
@@ -867,26 +1102,28 @@ def _sync(report: SyncReport, data: Path, output: Path, data_dir_arg: Optional[P
             refresh_rows.append((r, size, mtime))
 
     # Files: register what has an owner and an empty slot, list the rest.
-    scanned = (_scan_data(data, in_output, recordings, profiles)
-               + _scan_journals(output, journal_folders))
+    scanned = (_scan_data(data, in_output, recordings, profiles, stems)
+               + _scan_journals(journal_folders))
     for directory, cid in dirs:
+        dir_fold = fold if cid is None or cid not in r_.campaigns else _fold(directory)
         # The owner of `<S><suffix>` is the transcript whose `.md` is beside it.
         owner_by_stem = {
-            _key(stem, fold): Owner("transcript", tid)
+            _key(stem, dir_fold): Owner("transcript", tid)
             for tid, stem in stems.items()
-            if _same_dir(md_dirs.get(tid, output), directory, fold)
+            if _same_dir(md_dirs.get(tid, output), directory, dir_fold)
         }
-        journal = journal_name(directory.name) if cid is not None else None
+        folder = folder_of.get(cid) if cid is not None else None
+        journal = journal_name(folder) if folder is not None else None
         digest_owner = Owner("campaign", cid) if cid is not None else None
-        scanned += _scan_output(directory, owner_by_stem, fold, journal, digest_owner)
+        scanned += _scan_output(directory, owner_by_stem, dir_fold, journal, digest_owner,
+                                folder)
     new_files: list[_Found] = []
     for f in scanned:
-        rel_root = _root_dir(f.root, data, output)
         try:
-            rel = db.to_rel(f.path, rel_root)
+            f_root, rel = r_.place(f.path, f.kind)
         except ValueError:
             continue
-        if (f.root, _key(rel, fold if f.root == "output" else False)) in by_path:
+        if (f_root, _key(rel, r_.fold(f_root, rel))) in by_path:
             continue
         slot = (f.owner, f.kind, f.label or "")
         if f.owner is None or not f.registrable or slot in taken:
@@ -921,23 +1158,22 @@ def _sync(report: SyncReport, data: Path, output: Path, data_dir_arg: Optional[P
         try:
             with _use(None, data_dir_arg, write=True, busy_timeout_ms=busy_timeout_ms) as c:
                 for f in batch_files:
-                    _insert_found(c, f, data, output, report)
+                    _insert_found(c, f, r_, report)
         except sqlite3.Error as exc:
             report.errors.append(f"could not register files: {exc}")
 
 
-def _insert_found(c: sqlite3.Connection, f: _Found, data: Path, output: Path,
-                  report: SyncReport) -> None:
+def _insert_found(c: sqlite3.Connection, f: _Found, r: Roots, report: SyncReport) -> None:
     assert f.owner is not None
     if not os.path.lexists(f.path):  # deleted since the scan
         return
     try:
-        rel = db.to_rel(f.path, _root_dir(f.root, data, output))
+        root, rel = r.place(f.path, f.kind)
         size, mtime = _stat(f.path, f.kind)
         c.execute(
             f"INSERT INTO files (kind, root, rel_path, label, {_OWNER_COLUMN[f.owner.kind]}, "
             "size, mtime_ns) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (f.kind, f.root, rel, f.label, f.owner.id, size, mtime))
+            (f.kind, root, rel, f.label, f.owner.id, size, mtime))
         report.registered.append(f.path)
     except sqlite3.IntegrityError as exc:
         text = str(exc)

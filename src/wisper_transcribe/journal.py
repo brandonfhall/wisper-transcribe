@@ -144,7 +144,8 @@ def journal_path(slug: str, data_dir: Optional[Path] = None, *,
 
     def lookup(c: sqlite3.Connection) -> Optional[Path]:
         row = c.execute(
-            "SELECT id, folder, folder_claimed FROM campaigns WHERE slug = ?", (safe,)
+            "SELECT id, folder, folder_claimed, root_path, subfolder FROM campaigns WHERE slug = ?",
+            (safe,)
         ).fetchone()
         if row is None:
             return None
@@ -154,7 +155,9 @@ def journal_path(slug: str, data_dir: Optional[Path] = None, *,
         if registered is not None:
             return registered.path
         if row["folder_claimed"]:
-            return output / row["folder"] / campaign_folders.journal_name(row["folder"])
+            return (campaign_folders.folder_path(output, row["folder"], row["root_path"],
+                                                 row["subfolder"])
+                    / campaign_folders.journal_name(row["folder"]))
         return None
 
     if conn is not None:
@@ -274,7 +277,7 @@ def adopt_legacy_journal(slug: str, data_dir: Optional[Path] = None,
         return "none"
     with db.connection(data_dir) as conn:
         row = conn.execute(
-            "SELECT id, journal_sha256 FROM campaigns WHERE slug = ?", (safe,)
+            "SELECT id, folder, journal_sha256 FROM campaigns WHERE slug = ?", (safe,)
         ).fetchone()
     if row is None:
         return "none"
@@ -294,7 +297,7 @@ def adopt_legacy_journal(slug: str, data_dir: Optional[Path] = None,
         return "folder_taken"
     except FileNotFoundError:
         return "unavailable"
-    target = folder / campaign_folders.journal_name(folder.name)
+    target = folder / campaign_folders.journal_name(row["folder"])
     if target.exists():
         existing = _sha256(target)
         if existing != _sha256(source) and existing != row["journal_sha256"]:
@@ -358,7 +361,7 @@ def sync_journal(slug: str, data_dir: Optional[Path] = None) -> None:
     pending = _pending_path(jpath)
     with db.transaction(data_dir) as conn:
         row = conn.execute(
-            "SELECT id, journal_sha256 FROM campaigns WHERE slug = ?", (safe,)
+            "SELECT id, folder, journal_sha256 FROM campaigns WHERE slug = ?", (safe,)
         ).fetchone()
         if row is None:
             return
@@ -622,7 +625,7 @@ def update_journal(slug: str, client: LLMClient,
     try:
         with db.transaction(data_dir) as conn:
             campaign = conn.execute(
-                "SELECT id, journal_sha256 FROM campaigns WHERE slug = ?", (safe,)
+                "SELECT id, folder, journal_sha256 FROM campaigns WHERE slug = ?", (safe,)
             ).fetchone()
             if campaign is None:
                 raise KeyError(f"Campaign {safe!r} not found")

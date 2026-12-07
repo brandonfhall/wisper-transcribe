@@ -110,6 +110,8 @@ async def start_transcribe(
             return error_redirect("/transcribe", "folder_missing")
         except campaign_folders.FolderTakenError:
             return error_redirect("/transcribe", "folder_taken")
+        except campaign_folders.RootUnavailableError:
+            return error_redirect("/transcribe", "campaign_root_unavailable")
         except FileNotFoundError:
             return error_redirect("/transcribe", "output_unavailable")
     else:
@@ -288,12 +290,15 @@ def _name_clashes(filename: Optional[str], campaign_slug: Optional[str] = None) 
                 "SELECT folder, folder_claimed FROM campaigns WHERE id = ?", (campaign_id,)
             ).fetchone()
         claimed = bool(row["folder_claimed"]) if row is not None else False
+        # Documents are named after campaigns.folder, which for a campaign
+        # root is not the directory's name.
+        folder = row["folder"] if row is not None else expected.name
         if (not claimed and expected.is_dir()
-                and not holds_only_wisper(expected, expected.name)):
+                and not holds_only_wisper(expected, folder)):
             result["clashes"].append("folder_taken")
             result["overwrite_allowed"] = False
             return result
-        if _fold(Path(journal_name(expected.name)).stem) == _fold(stem):
+        if _fold(Path(journal_name(folder)).stem) == _fold(stem):
             result["clashes"].append("reserved")
             result["overwrite_allowed"] = False
             return result
@@ -581,7 +586,8 @@ async def enroll_form(request: Request, job_id: str) -> Response:
     import re as _re
     speaker_excerpt_texts: dict[str, str] = {}
     if job.output_path:
-        out_dir = Path(job.output_path).parent
+        from wisper_transcribe.web.enroll_shared import clip_dir
+        out_dir = clip_dir(Path(job.output_path))
         stem = Path(job.output_path).stem
         for speaker_name in speakers_in_transcript:
             safe_label = _re.sub(r"[^\w\-]", "_", speaker_name)
@@ -635,10 +641,10 @@ async def speaker_excerpt(request: Request, job_id: str, speaker_name: str) -> R
     # transcript-centric excerpt route serves clips after a restart.
     if job is not None and job.output_path and (not clip_path or not Path(clip_path).exists()):
         # Shared lookup + CodeQL guard (also used by the transcript wizard).
-        from wisper_transcribe.web.enroll_shared import find_excerpt_clip
+        from wisper_transcribe.web.enroll_shared import clip_dir, find_excerpt_clip
 
         found = find_excerpt_clip(
-            Path(job.output_path).parent, Path(job.output_path).stem, [speaker_name]
+            clip_dir(Path(job.output_path)), Path(job.output_path).stem, [speaker_name]
         )
         if found is not None:
             clip_path = str(found)

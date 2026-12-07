@@ -69,8 +69,11 @@ def sidecar_data(sidecar_path: Path) -> dict:
 
 
 def seed_job(job_id: str, *, job_type: str = "transcription", status: str = "pending",
-             recording_id: Optional[str] = None, data_dir: Optional[Path] = None) -> None:
-    """A row in job history (e.g. an active transcription for a recording)."""
+             recording_id: Optional[str] = None, kwargs: Optional[dict] = None,
+             data_dir: Optional[Path] = None) -> None:
+    """A row in job history (e.g. an active transcription for a recording).
+    ``kwargs`` are the job's submit arguments (``{"campaign": slug}`` ties it
+    to a campaign, as a real submit does)."""
     import types
     from datetime import datetime
 
@@ -81,7 +84,8 @@ def seed_job(job_id: str, *, job_type: str = "transcription", status: str = "pen
         id=job_id, job_type=job_type, status=status, created_at=now,
         started_at=now if status != "pending" else None,
         finished_at=now if status in ("completed", "failed") else None,
-        error="Cancelled" if status == "failed" else None, kwargs={}, log_lines=[],
+        error="Cancelled" if status == "failed" else None, kwargs=dict(kwargs or {}),
+        log_lines=[],
         recording_id=recording_id, output_path=None,
     ), data_dir)
 
@@ -214,9 +218,12 @@ def save_campaigns(campaigns: dict[str, Campaign], data_dir: Optional[Path] = No
 
 
 def seed_campaign(display_name: str, slug: Optional[str] = None, *, claimed: bool = False,
+                  root_path: Optional[Path] = None, subfolder: Optional[str] = None,
                   data_dir: Optional[Path] = None) -> int:
     """A campaign row; returns its id. Without ``slug`` the slug derives from the
-    name. ``claimed`` also creates and claims its folder.
+    name. ``claimed`` also creates and claims its folder. ``root_path`` gives it
+    a folder outside the output root (``<root_path>/<subfolder>``, default
+    ``Transcripts``); the root itself must exist for ``claimed``.
 
     A direct insert (test seeding): it makes no folder, so a test that needs one
     on disk makes it, or claims it with ``claimed=True``.
@@ -225,10 +232,11 @@ def seed_campaign(display_name: str, slug: Optional[str] = None, *, claimed: boo
 
     with db.transaction(data_dir) as conn:
         cid = conn.execute(
-            "INSERT INTO campaigns (slug, display_name, folder, created_at) "
-            "VALUES (?, ?, ?, ?) RETURNING id",
+            "INSERT INTO campaigns (slug, display_name, folder, created_at, root_path, "
+            "subfolder) VALUES (?, ?, ?, ?, ?, coalesce(?, 'Transcripts')) RETURNING id",
             (slug or cm._make_slug(display_name), display_name,
-             campaign_folders.unique_folder(display_name, conn), db.now_utc()),
+             campaign_folders.unique_folder(display_name, conn), db.now_utc(),
+             str(root_path) if root_path is not None else None, subfolder),
         ).fetchone()[0]
     if claimed:
         campaign_folders.ensure_folder(cid, data_dir=data_dir)

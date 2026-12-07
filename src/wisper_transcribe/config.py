@@ -74,6 +74,10 @@ DEFAULTS = {
     # Where transcripts live (the web UI's scope). Blank → <data dir>/output.
     # env WISPER_OUTPUT_DIR takes precedence.
     "output_dir": "",
+    # Folders the web UI may place a campaign's folder under (e.g. an Obsidian
+    # vault). Set only from the CLI/config file, never a web form; the CLI's
+    # `campaigns set-folder` accepts any folder.
+    "campaign_roots": [],
 }
 
 LLM_PROVIDERS = ("ollama", "ollama-cloud", "lmstudio", "anthropic", "openai", "google")
@@ -182,6 +186,23 @@ def get_output_root(config: Optional[dict] = None) -> Path:
     return resolve_output_root(
         config if config is not None else load_config(), get_data_dir(), None
     )
+
+
+def get_campaign_roots(config: Optional[dict] = None) -> list[Path]:
+    """The ``campaign_roots`` setting as absolute paths, in order, blanks and
+    relative entries dropped. An entry needn't exist (an unplugged drive)."""
+    import os
+
+    cfg = config if config is not None else load_config()
+    raw = cfg.get("campaign_roots") or []
+    if isinstance(raw, str):
+        raw = raw.split(os.pathsep)
+    roots: list[Path] = []
+    for entry in raw:
+        text = os.path.expanduser(str(entry).strip())
+        if text and os.path.isabs(text):
+            roots.append(Path(os.path.normpath(text)))
+    return roots
 
 
 def get_config_path() -> Path:

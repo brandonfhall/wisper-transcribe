@@ -302,7 +302,8 @@ def delete_campaign(slug: str, *, delete_transcripts: bool = False,
             "SELECT id, stem FROM transcripts WHERE campaign_id = ?", (cid,))}
         claimed = bool(conn.execute(
             "SELECT folder_claimed FROM campaigns WHERE id = ?", (cid,)).fetchone()[0])
-        folder = conn.execute("SELECT folder FROM campaigns WHERE id = ?", (cid,)).fetchone()[0]
+        folder, root_path, subfolder = conn.execute(
+            "SELECT folder, root_path, subfolder FROM campaigns WHERE id = ?", (cid,)).fetchone()
         if active_jobs(conn, campaign_ids={cid}, campaign_slugs={slug}):
             return DeleteOutcome("busy")
 
@@ -346,7 +347,8 @@ def delete_campaign(slug: str, *, delete_transcripts: bool = False,
     if claimed:
         # Either way an empty folder goes, so re-creating the campaign isn't
         # refused by a folder wisper left; one holding the journal stays.
-        campaign_folders.rmdir_if_empty(folder, output_dir=output)
+        campaign_folders.rmdir_if_empty(folder, output_dir=output,
+                                        root_path=root_path, subfolder=subfolder)
     # A later campaign with this slug must not adopt this one's journal.
     from .journal import ADOPTED_SUFFIX, _pending_path, legacy_journal_path
 

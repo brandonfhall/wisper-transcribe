@@ -37,6 +37,10 @@
   <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">Couldn't forget that file: it is back on disk or no longer listed.</div>
   {% elif err == 'delete_failed' %}
   <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">Couldn't delete that file: it may be open in another program, or it now belongs to a transcript.</div>
+  {% elif err == 'campaign_root_unavailable' %}
+  <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">That campaign's folder is on a drive or synced folder that isn't available right now; reconnect it and try again.</div>
+  {% elif err == 'output_unavailable' %}
+  <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">The transcripts folder isn't available.</div>
   {% endif %}
   {% if request.query_params.get('moved') %}
   <div data-testid="bulk-move-result" style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">Moved {{ request.query_params.get('moved') }}, skipped {{ request.query_params.get('skipped', '0') }} (name already in the target folder), {{ request.query_params.get('busy', '0') }} busy.</div>
@@ -318,7 +322,9 @@
       <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--color-paper-dim);text-align:right">—</div>
       <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--color-paper-faint);text-align:right">{{ t.speakers | length if t.speakers else '—' }}</div>
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-        {% if t.has_summary %}
+        {% if t.unavailable %}
+          <span class="pill pill-dim" data-testid="transcript-unavailable" title="This campaign's folder isn't available right now (an unplugged drive or a sync app offline).">UNAVAILABLE</span>
+        {% elif t.has_summary %}
           <span class="pill pill-cyan">SUMMARY</span>
         {% else %}
           <span class="pill pill-dim">RAW</span>

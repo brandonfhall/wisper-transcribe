@@ -33,6 +33,10 @@
         <input type="text" name="display_name" placeholder="e.g. Curse of Strahd" autofocus required
                style="width:100%;background:var(--color-ink-900);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:10px 12px;border-radius:5px;font-size:14px;font-family:var(--font-sans);outline:none"/>
       </div>
+      <label style="display:flex;gap:8px;align-items:center;margin-bottom:16px;font-size:12.5px;color:var(--color-paper-dim)">
+        <input type="checkbox" name="choose_folder" value="1" data-testid="choose-folder"/>
+        Keep its files in a folder of my own (e.g. an Obsidian vault)
+      </label>
       <div style="display:flex;gap:8px;justify-content:flex-end">
         <button type="button" onclick="document.getElementById('new-campaign-dialog').style.display='none'" class="btn btn-secondary">Cancel</button>
         <button type="submit" class="btn btn-primary">Create</button>
@@ -75,7 +79,7 @@
 <div style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">The job could not be queued, so nothing was started. Try again.</div>
 {% endif %}
 {% set _move_error = request.query_params.get('error') %}
-{% if _move_error in ('busy', 'locked', 'reserved', 'folder_taken', 'rename_pending', 'folder_missing', 'output_unavailable', 'invalid_name', 'move_failed') %}
+{% if _move_error in ('busy', 'locked', 'reserved', 'folder_taken', 'rename_pending', 'folder_missing', 'output_unavailable', 'campaign_root_unavailable', 'invalid_name', 'move_failed') %}
 <div data-testid="move-error" style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">
   {%- if _move_error == 'busy' -%}
   A job is running for that session or this campaign; try again when it finishes.
@@ -87,6 +91,8 @@
   This campaign's folder isn't available; fix it from the Transcripts page.
   {%- elif _move_error == 'output_unavailable' -%}
   The transcripts folder isn't available.
+  {%- elif _move_error == 'campaign_root_unavailable' -%}
+  This campaign's folder is on a drive or synced folder that isn't available right now; reconnect it and try again.
   {%- else -%}
   That session didn't move; see Needs attention on the Transcripts page.
   {%- endif -%}
@@ -366,6 +372,23 @@
             </select>
             <button type="submit" class="btn btn-secondary btn-sm">Add</button>
           </form>
+        </div>
+
+        <!-- Campaign folder -->
+        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--color-rule)">
+          <div class="mono-kicker" style="margin-bottom:8px">Folder</div>
+          <div data-testid="campaign-folder" style="font-family:var(--font-mono);font-size:11.5px;color:var(--color-paper-dim);word-break:break-all">{{ folder_where.folder }}</div>
+          {% if folder_where.state == 'unavailable' %}
+          <div style="margin-top:4px;font-size:12px;color:var(--color-signal-amber)">Unavailable: reconnect the drive or synced folder.</div>
+          {% elif folder_where.state == 'missing' %}
+          <div style="margin-top:4px;font-size:12px;color:var(--color-signal-amber)">Missing: see Needs attention on the Transcripts page.</div>
+          {% elif folder_where.state == 'pending' %}
+          <div style="margin-top:4px;font-size:12px;color:var(--color-signal-amber)">A move hasn't finished; it finishes when wisper next starts.</div>
+          {% endif %}
+          {% if request.query_params.get('folder') == 'moved' %}
+          <div style="margin-top:4px;font-size:12px;color:var(--color-paper-dim)">Moved the campaign's files.</div>
+          {% endif %}
+          <a href="/campaigns/{{ slug }}/folder" data-testid="change-folder" class="btn btn-secondary btn-sm" style="margin-top:8px;display:inline-block">Change folder</a>
         </div>
 
         <!-- Rename campaign -->

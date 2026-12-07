@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}{{ campaign.display_name }} — Folder{% endblock %}
+
+{% block toolbar %}
+<div style="display:flex;align-items:center;justify-content:space-between;padding:14px 24px;border-bottom:1px solid var(--color-rule);min-height:60px;flex-shrink:0;background:var(--color-ink-800)">
+  <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:var(--color-paper-dim);font-family:var(--font-mono);letter-spacing:0.04em">
+    <a href="/campaigns" style="color:var(--color-paper-dim)">Campaigns</a>
+    <span style="color:var(--color-paper-faint)">/</span>
+    <a href="/campaigns/{{ slug }}" style="color:var(--color-paper-dim)">{{ campaign.display_name }}</a>
+    <span style="color:var(--color-paper-faint)">/</span>
+    <span style="color:var(--color-paper)">Folder</span>
+  </div>
+</div>
+{% endblock %}
+
+{% block page %}
+{% set _error = request.query_params.get('error') %}
+<div class="studio-page" style="max-width:820px">
+
+  <div class="mono-kicker" style="margin-bottom:8px">Where this campaign's files are</div>
+  <div data-testid="campaign-folder-path" style="font-family:var(--font-mono);font-size:13px;color:var(--color-paper);word-break:break-all">{{ where.folder }}</div>
+  <div style="margin-top:6px;font-size:12.5px;color:var(--color-paper-dim)">
+    {%- if where.state == 'unavailable' -%}
+    <span style="color:var(--color-signal-amber)">Unavailable:</span> the drive or synced folder isn't connected. The campaign's sessions are left alone until it's back.
+    {%- elif where.state == 'missing' -%}
+    <span style="color:var(--color-signal-amber)">Missing:</span> the folder was moved or deleted; see Needs attention on the Transcripts page.
+    {%- elif where.state == 'pending' -%}
+    <span style="color:var(--color-signal-amber)">A move of this folder hasn't finished;</span> it finishes when wisper next starts.
+    {%- elif where.state == 'unclaimed' -%}
+    Made when the campaign's first file is saved.
+    {%- elif where.root -%}
+    In your own folder; wisper writes only Markdown, into <span style="font-family:var(--font-mono)">{{ where.subfolder }}</span>.
+    {%- else -%}
+    In your transcripts folder.
+    {%- endif -%}
+  </div>
+
+  {% if _error %}
+  <div data-testid="folder-error" style="margin-top:14px;color:var(--color-signal-amber);font-size:12.5px">
+    {%- if _error == 'bad_pick' -%}
+    That folder isn't available to choose; pick it again.
+    {%- elif _error == 'browse_unavailable' -%}
+    Browse works only in a browser on the computer running wisper. Pick a folder from the list instead.
+    {%- elif _error == 'browse_busy' -%}
+    A folder window is already open on the computer running wisper; finish with it first.
+    {%- elif _error in messages -%}
+    {{ messages[_error] }}
+    {%- else -%}
+    The campaign's folder didn't change.
+    {%- endif -%}
+  </div>
+  {% endif %}
+
+  {% if where.root %}
+  <form method="post" action="/campaigns/{{ slug }}/folder" style="margin-top:16px">
+    <input type="hidden" name="clear" value="1"/>
+    <button type="submit" data-testid="folder-clear" class="btn btn-secondary btn-sm"
+            onclick="return confirm('Move this campaign\'s files back into your transcripts folder?')">Move back to the transcripts folder</button>
+  </form>
+  {% endif %}
+
+  <form id="folder-form" method="post" action="/campaigns/{{ slug }}/folder"
+        style="margin-top:28px;padding-top:20px;border-top:1px solid var(--color-rule)">
+    <div class="mono-kicker" style="margin-bottom:10px">Choose a folder</div>
+    <input type="hidden" name="root" id="pick-root-input" value=""/>
+    <input type="hidden" name="path" id="pick-path-input" value=""/>
+
+    {% if can_browse %}
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
+      <button type="submit" data-testid="folder-browse" class="btn btn-primary btn-sm"
+              formaction="/campaigns/{{ slug }}/folder/browse">Browse…</button>
+      <span style="font-size:12px;color:var(--color-paper-faint)">Opens your system's folder window; the campaign moves to the folder you pick.</span>
+    </div>
+    {% endif %}
+
+    {% if not allowed %}
+      {% if not can_browse %}
+      <div data-testid="no-campaign-roots" style="font-size:13px;color:var(--color-paper-dim);line-height:1.6">
+        No folders are set up for campaigns yet. To keep campaigns in, say, your Obsidian vault, run
+        <code style="font-family:var(--font-mono);font-size:12px">wisper config set campaign_roots "&lt;vault folder&gt;"</code>
+        and reload this page. Or set this campaign's folder directly:
+        <code style="font-family:var(--font-mono);font-size:12px">wisper campaigns set-folder {{ slug }} "&lt;folder&gt;"</code>.
+      </div>
+      {% endif %}
+    {% else %}
+    {% if can_browse %}<div style="font-size:12px;color:var(--color-paper-faint);margin-bottom:6px">Or pick one of your campaign folders:</div>{% endif %}
+    <ul data-testid="folder-tree" style="list-style:none;margin:0;padding:8px;background:var(--color-ink-800);border:1px solid var(--color-rule);border-radius:6px;max-height:360px;overflow:auto">
+      {% for r in allowed %}
+      <li class="ftree-item">
+        <div style="display:flex;align-items:center;gap:2px">
+          {% if r.available %}
+          <button type="button" class="ftree-toggle" aria-label="Expand {{ r.path }}" aria-expanded="false"
+                  hx-get="/campaigns/{{ slug }}/folder/children?root={{ r.index }}"
+                  hx-target="next .ftree-children" hx-swap="innerHTML" hx-trigger="click once"
+                  onclick="ftreeToggle(this)"
+                  style="width:22px;background:none;border:none;color:var(--color-paper-faint);cursor:pointer;font-size:11px;padding:2px">&#9656;</button>
+          <button type="button" class="ftree-name" data-testid="pick-root"
+                  data-root="{{ r.index }}" data-path="" data-display="{{ r.path }}" onclick="ftreeSelect(this)"
+                  style="background:none;border:none;color:var(--color-paper);cursor:pointer;font-family:var(--font-mono);font-size:12.5px;padding:3px 6px;border-radius:4px;text-align:left">{{ r.path }}</button>
+          {% else %}
+          <span style="width:22px"></span>
+          <span style="font-family:var(--font-mono);font-size:12.5px;color:var(--color-paper-faint);padding:3px 6px" title="Not connected">{{ r.path }} (unavailable)</span>
+          {% endif %}
+        </div>
+        <ul class="ftree-children" hidden style="list-style:none;margin:0;padding-left:18px"></ul>
+      </li>
+      {% endfor %}
+    </ul>
+
+    <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input type="text" name="new_folder" id="new-folder-input" placeholder="New folder inside the selected one (optional)"
+             style="flex:1;min-width:220px;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:7px 10px;border-radius:5px;font-size:12px;font-family:var(--font-sans)"/>
+    </div>
+    {% endif %}
+
+    <details style="margin-top:12px">
+      <summary style="font-size:12px;color:var(--color-paper-dim);cursor:pointer">Advanced: the subfolder wisper writes to</summary>
+      <input type="text" name="subfolder" id="subfolder-input" value="{{ default_subfolder }}"
+             style="display:block;margin-top:6px;width:100%;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:7px 10px;border-radius:5px;font-size:12px;font-family:var(--font-sans)"/>
+      <div style="margin-top:4px;font-size:11.5px;color:var(--color-paper-faint);font-style:italic">wisper writes only into this subfolder and leaves everything else in the chosen folder alone.</div>
+    </details>
+
+    {% if allowed %}
+    <div style="margin-top:14px;font-size:12.5px;color:var(--color-paper-dim)">Files go to:
+      <span id="files-go-to" data-testid="files-go-to" style="font-family:var(--font-mono);color:var(--color-paper);word-break:break-all">select a folder above</span>
+    </div>
+    <div style="margin-top:6px;font-size:11.5px;color:var(--color-paper-faint);font-style:italic">The campaign's sessions, summaries, journal, and recaps move there; their audio, speaker data, and clips move to wisper's data folder.</div>
+    <div style="margin-top:14px"><button type="submit" id="folder-use" data-testid="folder-use" class="btn btn-primary btn-sm" disabled>Use selected folder</button></div>
+    {% endif %}
+  </form>
+</div>
+
+<script>
+(function () {
+  var sep = {{ sep | tojson }};
+  var selected = null;
+  function update() {
+    var out = document.getElementById('files-go-to');
+    if (!out) return;
+    var sub = (document.getElementById('subfolder-input').value || '').trim();
+    if (!selected) { out.textContent = 'select a folder above'; return; }
+    var parts = [selected.dataset.display.replace(/[\\/]+$/, '')];
+    var extra = (document.getElementById('new-folder-input').value || '').trim();
+    if (extra) parts.push(extra);
+    if (sub) parts.push(sub);
+    out.textContent = parts.join(sep);
+  }
+  window.ftreeToggle = function (btn) {
+    var list = btn.closest('.ftree-item').querySelector(':scope > .ftree-children');
+    var open = list.hasAttribute('hidden');
+    if (open) list.removeAttribute('hidden'); else list.setAttribute('hidden', '');
+    btn.innerHTML = open ? '&#9662;' : '&#9656;';
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  window.ftreeSelect = function (btn) {
+    if (selected) selected.style.background = 'none';
+    selected = btn;
+    btn.style.background = 'var(--color-ink-600)';
+    document.getElementById('pick-root-input').value = btn.dataset.root;
+    document.getElementById('pick-path-input').value = btn.dataset.path;
+    var use = document.getElementById('folder-use');
+    if (use) use.disabled = false;
+    update();
+  };
+  ['new-folder-input', 'subfolder-input'].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.addEventListener('input', update);
+  });
+})();
+</script>
+{% endblock %}

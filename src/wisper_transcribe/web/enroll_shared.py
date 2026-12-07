@@ -36,6 +36,18 @@ RAW_LABEL_RE = re.compile(r"^SPEAKER_\d+$")
 AUTO_NAME_RE = re.compile(r"^(SPEAKER_\d+|Unknown Speaker \d+|Recurring Speaker \d+)$")
 
 
+def clip_dir(md_path: Path) -> Path:
+    """The folder a transcript's excerpt clips are in: beside it, or in the
+    data dir for a campaign root (``transcript_store.companion_dir_for``)."""
+    from wisper_transcribe.transcript_store import companion_dir_for
+
+    try:
+        found = companion_dir_for(Path(md_path))
+    except Exception:
+        found = None
+    return found if found is not None else Path(md_path).parent
+
+
 def find_excerpt_clip(out_dir: Path, stem: str, candidates: list[str]) -> Optional[Path]:
     """Return the first existing ``<stem>_excerpt_<label>.mp3``, or None.
 
@@ -483,7 +495,7 @@ def enroll_profiles(
             except Exception:
                 legacy_map = {}
         return find_excerpt_clip(
-            md_path.parent, md_path.stem, excerpt_candidates(first_label, legacy_map)
+            clip_dir(md_path), md_path.stem, excerpt_candidates(first_label, legacy_map)
         )
 
     try:

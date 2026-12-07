@@ -90,6 +90,8 @@ Run it without `--apply` first to see what it would do.
 
 All directories are created automatically on first run and persist across container restarts. The compose file sets `WISPER_DATA_DIR=/data` and `WISPER_OUTPUT_DIR=/app/output`.
 
+A campaign kept in a folder of your own (`wisper campaigns set-folder`, e.g. an Obsidian vault) needs that folder mounted into the container, at the path the campaign was set to. Set the folder from inside the container (for example mount the vault at `/vault` and choose `/vault/...`), or mount it at the same path the host uses. If the folder isn't mounted, the campaign reads as unavailable and nothing in it is touched. The Campaign folder page's **Browse…** isn't offered in Docker (there is no screen to open a folder window on): allow the mounted folder with `campaign_roots` and use the folder tree.
+
 Back up the database with `docker compose run wisper-cpu db backup` (written to `./data/backups/`).
 
 ### One way of running at a time

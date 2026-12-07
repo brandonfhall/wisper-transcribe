@@ -1,6 +1,7 @@
 """Campaigns route — manage per-campaign speaker rosters."""
 from __future__ import annotations
 
+import os
 import re
 from typing import Annotated, Optional
 
@@ -39,6 +40,7 @@ _RENAME_ERROR_CODES = {
     "folder_missing": "folder_missing",
     "reserved": "reserved",
     "legacy_journal": "journal_legacy_pending",
+    "unavailable": "campaign_root_unavailable",
 }
 
 
@@ -65,6 +67,7 @@ async def campaigns_index(request: Request) -> HTMLResponse:
 async def campaigns_create_post(
     request: Request,
     display_name: Annotated[str, Form()],
+    choose_folder: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
     display_name = display_name.strip()
     if not display_name:
@@ -86,6 +89,8 @@ async def campaigns_create_post(
     safe = _validate_campaign_slug(campaign.slug)
     if safe is None:
         return error_redirect("/campaigns", "create_failed")
+    if choose_folder:
+        return RedirectResponse(url=f"/campaigns/{safe}/folder", status_code=303)
     return RedirectResponse(url=f"/campaigns/{safe}", status_code=303)
 
 
@@ -135,6 +140,9 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
             "summarized": bool(loc is not None and loc.companion(".summary.md").exists()),
         })
     missing = {s["stem"] for s in sessions if s["missing"]}
+    from wisper_transcribe.campaign_roots import describe
+    folder_where = describe(safe)
+
     # For the rebuild confirmation's LLM-call count: sessions with a summary.
     summarized = sum(1 for s in sessions if s["summarized"])
 
@@ -158,6 +166,7 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
             "sessions_needing_summary": len(campaign.transcripts) - summarized,
             "missing_transcripts": missing,
             "relink_candidates": transcript_store.relink_candidates() if missing else [],
+            "folder_where": folder_where,
         },
     )
 
@@ -186,6 +195,189 @@ async def campaign_rename(
         return error_redirect(f"/campaigns/{campaign.slug}",
                               _RENAME_ERROR_CODES.get(outcome.status, "rename_failed"))
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
+
+
+def _pick_index(value: object) -> Optional[int]:
+    """An allowed-root number from the query or a form; None if it isn't one."""
+    text = str(value) if value is not None else ""
+    return int(text) if text.isdigit() and len(text) <= 3 else None
+
+
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _same_machine(request: Request) -> bool:
+    """Whether the browser runs on the server's machine (a loopback client):
+    only then may it open a folder dialog on the server's screen."""
+    host = request.client.host if request.client is not None else ""
+    return host in _LOOPBACK or host.startswith("127.")
+
+
+def _can_browse(request: Request) -> bool:
+    from wisper_transcribe import folder_dialog
+
+    return _same_machine(request) and folder_dialog.available()
+
+
+def _campaign_or_error(slug: str):
+    """``(campaign, None)``, or ``(None, response)`` for a bad or unknown slug."""
+    safe = _validate_campaign_slug(slug)
+    if safe is None:
+        return None, invalid_input_response("Invalid campaign slug")
+    campaign = load_campaigns().get(safe)
+    if campaign is None:
+        return None, error_redirect("/campaigns", "not_found")
+    return campaign, None
+
+
+@router.get("/{slug}/folder", response_class=HTMLResponse)
+async def campaign_folder_picker(request: Request, slug: str) -> HTMLResponse:
+    """Choose where a campaign's files live: **Browse…** (the OS folder
+    dialog, same machine only) or a tree of the allowed folders
+    (``campaign_roots``), expanded one level at a time."""
+    from wisper_transcribe.campaign_roots import DEFAULT_SUBFOLDER, ROOT_ERROR_MESSAGES, describe
+    from wisper_transcribe.config import get_campaign_roots
+
+    campaign, error = _campaign_or_error(slug)
+    if error is not None:
+        return error
+    where = await run_in_threadpool(describe, campaign.slug)
+    return templates.TemplateResponse(
+        request,
+        "campaign_folder.html",
+        {
+            "request": request,
+            "campaign": campaign,
+            "slug": campaign.slug,
+            "where": where,
+            "allowed": [{"index": i, "path": str(r), "available": r.is_dir()}
+                        for i, r in enumerate(get_campaign_roots())],
+            "can_browse": _can_browse(request),
+            "sep": os.sep,
+            "default_subfolder": where["subfolder"] or DEFAULT_SUBFOLDER,
+            "messages": ROOT_ERROR_MESSAGES,
+        },
+    )
+
+
+@router.get("/{slug}/folder/children", response_class=HTMLResponse)
+async def campaign_folder_children(request: Request, slug: str, root: str = "",
+                                   path: str = "") -> HTMLResponse:
+    """HTMX partial: the folders directly in one tree node (an allowed root
+    by index, then ``/``-joined names). Folder names only, never files."""
+    from wisper_transcribe.campaign_roots import PICK_LIMIT, list_subfolders, resolve_pick
+
+    campaign, error = _campaign_or_error(slug)
+    if error is not None:
+        return error
+    index = _pick_index(root)
+    here = resolve_pick(index, path) if index is not None else None
+    if here is None:
+        return HTMLResponse(content="", status_code=404)
+    names = await run_in_threadpool(list_subfolders, here)
+    parent = "/".join(x for x in path.split("/") if x)
+    return templates.TemplateResponse(
+        request,
+        "partials/folder_tree.html",
+        {
+            "request": request,
+            "slug": campaign.slug,
+            "index": index,
+            "nodes": [{"name": n, "path": f"{parent}/{n}" if parent else n,
+                       "display": str(here / n)} for n in names],
+            "truncated": len(names) >= PICK_LIMIT,
+        },
+    )
+
+
+@router.post("/{slug}/folder/browse", response_class=HTMLResponse)
+async def campaign_folder_browse(
+    request: Request,
+    slug: str,
+    subfolder: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    """Open the OS folder dialog on the server's screen and move the campaign
+    to the folder chosen there. Same machine only: the path comes from the
+    person at the machine, never from the request."""
+    from wisper_transcribe import folder_dialog
+    from wisper_transcribe.campaign_roots import set_root, valid_subfolder
+
+    campaign, error = _campaign_or_error(slug)
+    if error is not None:
+        return error
+    back = f"/campaigns/{campaign.slug}/folder"
+    if not _can_browse(request):
+        return error_redirect(back, "browse_unavailable")
+    sub = subfolder.strip() or None
+    if sub is not None and not valid_subfolder(sub):
+        return error_redirect(back, "invalid_subfolder")
+    try:
+        chosen = await run_in_threadpool(
+            folder_dialog.choose_folder, f"Choose a folder for {campaign.display_name}")
+    except folder_dialog.DialogBusy:
+        return error_redirect(back, "browse_busy")
+    if chosen is None:
+        return RedirectResponse(url=back, status_code=303)
+    try:
+        outcome = await run_in_threadpool(set_root, campaign.slug, chosen, sub)
+    except KeyError:
+        return error_redirect("/campaigns", "not_found")
+    if outcome.status == "moved":
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}?folder=moved", status_code=303)
+    if outcome.status == "unchanged":
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
+    return error_redirect(back, outcome.status)
+
+
+@router.post("/{slug}/folder", response_class=HTMLResponse)
+async def campaign_folder_set(
+    request: Request,
+    slug: str,
+    root: Annotated[str, Form()] = "",
+    path: Annotated[str, Form()] = "",
+    new_folder: Annotated[str, Form()] = "",
+    subfolder: Annotated[str, Form()] = "",
+    clear: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    """Move the campaign's files to the picked folder, or back (``clear``).
+
+    The folder comes from an allowed-root number and folder names, never a
+    posted path; ``new_folder`` makes one more folder at the picked level.
+    """
+    from wisper_transcribe.campaign_roots import resolve_pick, set_root, valid_subfolder
+
+    safe = _validate_campaign_slug(slug)
+    if safe is None:
+        return invalid_input_response("Invalid campaign slug")
+    campaign = load_campaigns().get(safe)
+    if campaign is None:
+        return error_redirect("/campaigns", "not_found")
+    back = f"/campaigns/{campaign.slug}/folder"
+
+    if clear:
+        target, sub, create = None, None, False
+    else:
+        index = _pick_index(root)
+        new_folder = new_folder.strip()
+        if new_folder and not valid_subfolder(new_folder):
+            return error_redirect(back, "invalid_subfolder")
+        here = resolve_pick(index, path, new_folder) if index is not None else None
+        if here is None:
+            return error_redirect(back, "bad_pick")
+        create = bool(new_folder)
+        sub = subfolder.strip() or None
+        if sub is not None and not valid_subfolder(sub):
+            return error_redirect(back, "invalid_subfolder")
+        target = str(here)
+    try:
+        outcome = await run_in_threadpool(set_root, campaign.slug, target, sub, create=create)
+    except KeyError:
+        return error_redirect("/campaigns", "not_found")
+    if outcome.status == "moved":
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}?folder=moved", status_code=303)
+    if outcome.status == "unchanged":
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
+    return error_redirect(back, outcome.status)
 
 
 @router.post("/{slug}/finish-rename", response_class=HTMLResponse)

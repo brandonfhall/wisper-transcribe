@@ -51,6 +51,16 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 ---
 
+## Campaign folder per campaign (external roots)
+
+Shipped (schema v16): see architecture.md "Campaign roots" and docs/scenarios.md "Keep a campaign in my Obsidian vault". Left to check by hand on a real OneDrive vault:
+
+- OneDrive Files On-Demand placeholders: `stat()` works without downloading, reads hydrate the file. Reconcile compares size+mtime only, so check that sync doesn't rewrite mtimes and make every transcript "changed". The root move copies with `copystat`, so mtimes survive the move.
+- Sync clients hold files open briefly: an old copy that can't be deleted after a move is reported (`RootMove.kept`) and left for Needs attention.
+- Case-insensitive/NFC comparisons across two roots on different filesystems (`_fold` is per root).
+
+---
+
 ## Forced word alignment — follow-ups
 
 Design in `architecture.md` ("Forced word alignment"). The `forced_alignment = auto` default rests on spot-check evidence, not a full labelled set: on a 2 h episode, aligned and unaligned runs disagreed on 155 of 20,675 words; one-word "islands" inside another speaker's run were 10 (unaligned) vs 3 (aligned); 4 of 4 hand-checked disputed words were right with alignment.
