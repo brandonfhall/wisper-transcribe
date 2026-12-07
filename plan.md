@@ -56,18 +56,6 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 Built on `feat/campaign-folder-roots` (schema v16, `wisper campaigns set-folder`, the `campaign_roots` setting and the web picker); see architecture.md "Campaign roots" and docs/scenarios.md "Keep a campaign in my Obsidian vault". Waiting on the user's manual test before the PR; v16 stays unfrozen (`SCHEMA_FROZEN = False`) until then, so test against copies with `WISPER_DATA_DIR` and `WISPER_OUTPUT_DIR`.
 
 
-### Next: replace the folder picker (decided, not built)
-
-The current picker (`/campaigns/{slug}/folder`, a full page per folder level with plain links and two text boxes) is hard to use. Replace it with:
-
-- **Browse… opens the OS folder dialog** when the server runs on a desktop. The browser can't return a full path (`webkitdirectory` gives names, never `C:\...`), so the server opens the dialog: `tkinter.filedialog.askdirectory()` (stdlib), raised to the front (`-topmost`). A path chosen in that dialog comes from the person at the machine, not from form data, so it may be outside `campaign_roots`; the request only says "open the dialog" and the server passes the chosen path to `campaign_roots.set_root`. One dialog at a time (a lock); the request waits until pick or cancel.
-  - **Windows:** tkinter, or `IFileOpenDialog` with `FOS_PICKFOLDERS` via ctypes if tkinter misbehaves off the main thread.
-  - **macOS:** Tk dialogs off the main thread are unreliable; use `osascript -e 'POSIX path of (choose folder)'` in a subprocess.
-  - **Linux:** `zenity --file-selection --directory` or `kdialog --getexistingdirectory`, else tkinter; needs `DISPLAY`/`WAYLAND_DISPLAY`.
-  - Offer it only when the server can show a window and the request comes from the same machine (`request.client.host` is loopback); otherwise hide the button.
-- **Fallback: an expandable tree** limited to `campaign_roots`, for Docker, headless servers, and remote browsers. Inline on the Campaign page: ▸ expands a folder (children fetched as needed from a listing endpoint that keeps today's guards: allowed-root index plus `/`-joined names through `resolve_pick`), clicking a name selects it, "Files go to: …\<subfolder>" shows the destination, "+ New folder here" and "Use selected folder". The subfolder name moves under an Advanced toggle.
-- Keep the guards and tests in `tests/test_path_traversal.py`; add tests for the loopback check, the dialog lock, a cancelled dialog, and each platform's command (mocked).
-
 ### Risks to test (manual, on a real OneDrive vault)
 
 - OneDrive Files On-Demand placeholders: `stat()` works without downloading, reads hydrate the file. Reconcile compares size+mtime only, so check that sync doesn't rewrite mtimes and make every transcript "changed". The root move copies with `copystat`, so mtimes survive the move.

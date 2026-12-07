@@ -1094,8 +1094,8 @@ def test_campaign_folder_pick_never_leaves_the_allowed_root(client, picker, tmp_
     from wisper_transcribe.campaign_roots import resolve_pick
 
     assert resolve_pick(0, path) is None
-    resp = client.get("/campaigns/the-game/folder", params={"root": "0", "path": path})
-    assert resp.status_code == 200
+    resp = client.get("/campaigns/the-game/folder/children", params={"root": "0", "path": path})
+    assert resp.status_code == 404
     assert str(tmp_path / "Outside") not in resp.text
     resp = client.post("/campaigns/the-game/folder", data={"root": "0", "path": path},
                        follow_redirects=False)
@@ -1166,3 +1166,23 @@ def test_campaign_folder_routes_reject_bad_slugs(client, slug):
     safe = quote(slug, safe="")
     assert client.get(f"/campaigns/{safe}/folder").status_code in (400, 404)
     assert client.post(f"/campaigns/{safe}/folder", follow_redirects=False).status_code in (400, 404)
+
+
+@pytest.mark.parametrize("root", ["1", "-1", "x", "\x00", ""])
+def test_campaign_folder_children_index_out_of_range(client, picker, root):
+    resp = client.get("/campaigns/the-game/folder/children", params={"root": root})
+    assert resp.status_code == 404
+
+
+def test_campaign_folder_browse_takes_no_path(client, picker, monkeypatch, tmp_path):
+    """Browse never reads a path from the request: a posted one is ignored."""
+    from wisper_transcribe import folder_dialog
+
+    monkeypatch.setattr(folder_dialog, "available", lambda: True)
+    monkeypatch.setattr(folder_dialog, "choose_folder", lambda title: None)
+    local = TestClient(create_app(), client=("127.0.0.1", 50000))
+    resp = local.post("/campaigns/the-game/folder/browse",
+                      data={"path": str(tmp_path / "Outside"), "root": "0"},
+                      follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder"
+    assert not (tmp_path / "Outside" / "Transcripts").exists()

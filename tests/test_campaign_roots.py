@@ -779,8 +779,13 @@ def test_picker_browses_and_moves_the_campaign(tmp_path, out):
 
     page = client.get("/campaigns/the-game/folder")
     assert page.status_code == 200 and str(allowed) in page.text
-    page = client.get("/campaigns/the-game/folder", params={"root": "0", "path": "TTRPG"})
-    assert "Draw Steel/" in page.text and ".obsidian" not in page.text
+    assert 'data-testid="folder-browse"' not in page.text  # TestClient isn't loopback
+    level = client.get("/campaigns/the-game/folder/children", params={"root": "0"})
+    assert 'data-path="TTRPG"' in level.text
+    level = client.get("/campaigns/the-game/folder/children",
+                       params={"root": "0", "path": "TTRPG"})
+    assert 'data-path="TTRPG/Draw Steel"' in level.text and ".obsidian" not in level.text
+    assert str(allowed / "TTRPG" / "Draw Steel") in level.text
 
     resp = client.post("/campaigns/the-game/folder",
                        data={"root": "0", "path": "TTRPG/Draw Steel", "new_folder": "The Game",
@@ -1043,3 +1048,76 @@ def test_web_pages_with_a_campaign_folder_offline(vault):
     assert resp.headers["location"] == "/transcripts?error=campaign_root_unavailable"
     offline.rename(vault)
     assert client.get(f"/transcripts/{tid}").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Browse…: the OS folder dialog, same machine only
+# ---------------------------------------------------------------------------
+
+def _local_client():
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    return TestClient(create_app(), client=("127.0.0.1", 50000))
+
+
+def test_browse_moves_the_campaign_to_the_folder_picked_in_the_dialog(tmp_path, out, monkeypatch):
+    from wisper_transcribe import folder_dialog
+
+    picked = tmp_path / "Anywhere"
+    picked.mkdir()
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    _session(out / "The Game", "Session 1")
+    monkeypatch.setattr(folder_dialog, "available", lambda: True)
+    monkeypatch.setattr(folder_dialog, "choose_folder", lambda title: str(picked))
+    client = _local_client()
+    assert 'data-testid="folder-browse"' in client.get("/campaigns/the-game/folder").text
+    resp = client.post("/campaigns/the-game/folder/browse", data={"subfolder": "Logs"},
+                       follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game?folder=moved"
+    assert cf.campaign_dir(cid) == picked / "Logs"
+
+
+def test_browse_cancelled_changes_nothing(out, monkeypatch):
+    from wisper_transcribe import folder_dialog
+
+    cid = _seed.seed_campaign("The Game", claimed=True)
+    monkeypatch.setattr(folder_dialog, "available", lambda: True)
+    monkeypatch.setattr(folder_dialog, "choose_folder", lambda title: None)
+    resp = _local_client().post("/campaigns/the-game/folder/browse", follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder"
+    assert cf.campaign_dir(cid) == out / "The Game"
+
+
+def test_browse_is_refused_from_another_machine_or_without_a_display(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe import folder_dialog
+    from wisper_transcribe.web.app import create_app
+
+    _seed.seed_campaign("The Game", claimed=True)
+    opened = []
+    monkeypatch.setattr(folder_dialog, "choose_folder", lambda title: opened.append(1))
+    monkeypatch.setattr(folder_dialog, "available", lambda: True)
+    remote = TestClient(create_app(), client=("192.168.1.20", 50000))
+    resp = remote.post("/campaigns/the-game/folder/browse", follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=browse_unavailable"
+    monkeypatch.setattr(folder_dialog, "available", lambda: False)
+    resp = _local_client().post("/campaigns/the-game/folder/browse", follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=browse_unavailable"
+    assert not opened
+
+
+def test_browse_while_a_dialog_is_open(monkeypatch):
+    from wisper_transcribe import folder_dialog
+
+    _seed.seed_campaign("The Game", claimed=True)
+
+    def busy(title):
+        raise folder_dialog.DialogBusy()
+
+    monkeypatch.setattr(folder_dialog, "available", lambda: True)
+    monkeypatch.setattr(folder_dialog, "choose_folder", busy)
+    resp = _local_client().post("/campaigns/the-game/folder/browse", follow_redirects=False)
+    assert resp.headers["location"] == "/campaigns/the-game/folder?error=browse_busy"

@@ -1,0 +1,20 @@
+{#- One level of the folder tree: the folders in a node, each expandable. -#}
+{% for n in nodes %}
+<li class="ftree-item">
+  <div style="display:flex;align-items:center;gap:2px">
+    <button type="button" class="ftree-toggle" aria-label="Expand {{ n.name }}" aria-expanded="false"
+            hx-get="/campaigns/{{ slug }}/folder/children?root={{ index }}&amp;path={{ n.path | urlencode }}"
+            hx-target="next .ftree-children" hx-swap="innerHTML" hx-trigger="click once"
+            onclick="ftreeToggle(this)"
+            style="width:22px;background:none;border:none;color:var(--color-paper-faint);cursor:pointer;font-size:11px;padding:2px">&#9656;</button>
+    <button type="button" class="ftree-name" data-testid="pick-folder"
+            data-root="{{ index }}" data-path="{{ n.path }}" data-display="{{ n.display }}"
+            onclick="ftreeSelect(this)"
+            style="background:none;border:none;color:var(--color-paper);cursor:pointer;font-size:13px;padding:3px 6px;border-radius:4px;text-align:left">&#128193; {{ n.name }}</button>
+  </div>
+  <ul class="ftree-children" hidden style="list-style:none;margin:0;padding-left:18px"></ul>
+</li>
+{% else %}
+<li style="font-size:12px;color:var(--color-paper-faint);font-style:italic;padding:2px 0 2px 26px">No folders here.</li>
+{% endfor %}
+{% if truncated %}<li style="font-size:12px;color:var(--color-paper-faint);padding-left:26px">Only the first {{ nodes | length }} folders are shown.</li>{% endif %}

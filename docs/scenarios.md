@@ -172,8 +172,8 @@ If wisper can't be sure (you also edited the file, or two files look alike), the
 
 To keep a campaign's transcripts next to your own notes, give the campaign a folder in your vault. wisper writes only into one subfolder there (`Transcripts` unless you choose another name) and never reads or changes your notes.
 
-1. Allow the vault once: `wisper config set campaign_roots "D:\Obsidian\Vault"`.
-2. On the Campaign page, click **Change folder**, browse to the campaign's folder in the vault (or name a new one), and click **Keep this campaign here**. The New campaign dialog has a box to go straight there. From the CLI: `wisper campaigns set-folder <slug> "D:\Obsidian\Vault\TTRPG\My Game"`.
+1. On the Campaign page, click **Change folder**, then **Browse…** and pick the campaign's folder in the vault. Browse opens your system's folder window, so it works only in a browser on the computer running wisper.
+2. From another device, or in Docker, allow the vault once (`wisper config set campaign_roots "D:\Obsidian\Vault"`); **Change folder** then shows it as a folder tree: expand to the campaign's folder (or type a new folder's name), select it, and click **Use selected folder**. The New campaign dialog has a box to go straight there. From the CLI: `wisper campaigns set-folder <slug> "D:\Obsidian\Vault\TTRPG\My Game"`.
 
 The campaign's sessions, summaries, journal, combined summary, and recaps move into the subfolder; files are copied and checked before the originals are deleted, so a vault on another drive works. Only Markdown goes in the vault: each session's audio, speaker data, speaker clips, and `.md.bak` backup go to wisper's data folder instead (`transcript-files/<id>/`), so the vault doesn't sync them. Back up wisper's data folder as well as the vault.
 

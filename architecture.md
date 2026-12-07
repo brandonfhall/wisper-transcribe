@@ -51,6 +51,7 @@ src/wisper_transcribe/
 ├── models.py            Dataclasses shared across modules (segments, profiles, campaigns, recordings, LLM results)
 ├── campaign_manager.py  Campaign CRUD, rosters, Discord ID binding, transcript association and order (tables campaigns, campaign_members; a transcript's `campaign_id`/`position`)
 ├── campaign_folders.py  Campaign folder names, `check_available`, claiming a folder (`ensure_folder`), `rename_campaign`/`finish_folder_rename`, reserved-name and clutter checks; where a campaign's folder is (`folder_path`, `campaign_dir`: `<output root>/<folder>`, or `<root_path>/<subfolder>` for a campaign root)
+├── folder_dialog.py     The OS "choose a folder" dialog for the web UI's Browse… (`available`, `choose_folder`): osascript on macOS, zenity/kdialog/Tk on Linux, Tk on Windows, each in a child process, one at a time
 ├── campaign_roots.py    Setting a campaign's root (`set_root`, `validate_root`): the copy-verify-delete move of its files, `finish_pending_root_moves` at startup, `describe()` for the folder's state, and the web picker's `resolve_pick`/`list_subfolders`
 ├── storage_trim.py      `wisper storage trim`: plan() reads, apply() moves sessions into campaign folders, converts audio and legacy recording WAVs to FLAC, and deletes redundant copies (see "Storage trim")
 ├── recording_manager.py Recording CRUD, segment manifest, markers, crash recovery, denoised listening copy (ensure_listen_copy/start_listen_copy)
@@ -629,9 +630,20 @@ else under `root_path` is the user's and is never read, scanned, or written.
   `finish_pending_renames` at startup and in the scanning CLI commands),
   which re-runs the move (a copy already in place with the same contents is
   kept) or rolls it back when the new root is gone.
-- **The web picker never takes a path.** `GET/POST /campaigns/{slug}/folder`
-  take an index into `campaign_roots` (`config.get_campaign_roots`, set only
-  from the CLI or `config.toml`) and folder names joined by `/`.
+- **The web picker never takes a path.** Two ways to pick, neither reading a
+  path from the request:
+  - **Browse…** (`POST /campaigns/{slug}/folder/browse`) opens the OS folder
+    dialog on the server's screen (`folder_dialog.choose_folder`), offered
+    only when the client is loopback and `folder_dialog.available()` (a
+    display, the tool for the platform; `WISPER_NO_FOLDER_DIALOG` turns it
+    off). The path comes from the person at the machine, so it may be outside
+    `campaign_roots`; it goes straight to `set_root`. The dialog runs in a
+    child process (Tk and AppKit want the main thread), under a lock: a
+    second request gets `browse_busy`.
+  - **The tree** (`GET /campaigns/{slug}/folder/children`, an HTMX partial
+    per level; `POST /campaigns/{slug}/folder` to move) takes an index into
+    `campaign_roots` (`config.get_campaign_roots`, set only from the CLI or
+    `config.toml`) and folder names joined by `/`.
   `campaign_roots.resolve_pick` puts each name through `os.path.basename` and
   `valid_subfolder` (no separators, `..`, null bytes, leading dots, or device
   names), checks the joined path with `abspath`/`startswith`, and checks the

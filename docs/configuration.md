@@ -9,6 +9,7 @@
 | `WISPER_DATA_DIR` | Override the data directory (config, database, profiles) — set automatically in Docker |
 | `WISPER_OUTPUT_DIR` | Override the transcripts folder (takes precedence over the `output_dir` setting) — set to `/app/output` in Docker |
 | `WISPER_DEBUG` | Set to `1` to disable warning suppression and see raw dependency output |
+| `WISPER_NO_FOLDER_DIALOG` | Set to `1` to hide the Campaign folder page's **Browse…** button, which opens your system's folder window on the computer running wisper |
 | `DISCORD_BOT_TOKEN` | Discord bot token for the recording bot (see [docker.md](docker.md)) |
 | `WISPER_SIDECAR_JAR` | Absolute path to the JDA sidecar fat JAR (`discord-bot-all.jar`). Overrides the default search path. Useful when the JAR is not in the standard repo or Docker location. |
 | `ANTHROPIC_API_KEY` | Anthropic API key for `refine` / `summarize` — takes precedence over stored config |
