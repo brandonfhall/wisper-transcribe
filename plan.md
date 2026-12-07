@@ -53,10 +53,7 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 ## Campaign folder per campaign (external roots)
 
-Built on `feat/campaign-folder-roots` (schema v16, `wisper campaigns set-folder`, the `campaign_roots` setting and the web picker); see architecture.md "Campaign roots" and docs/scenarios.md "Keep a campaign in my Obsidian vault". Waiting on the user's manual test before the PR; v16 stays unfrozen (`SCHEMA_FROZEN = False`) until then, so test against copies with `WISPER_DATA_DIR` and `WISPER_OUTPUT_DIR`.
-
-
-### Risks to test (manual, on a real OneDrive vault)
+Shipped (schema v16): see architecture.md "Campaign roots" and docs/scenarios.md "Keep a campaign in my Obsidian vault". Left to check by hand on a real OneDrive vault:
 
 - OneDrive Files On-Demand placeholders: `stat()` works without downloading, reads hydrate the file. Reconcile compares size+mtime only, so check that sync doesn't rewrite mtimes and make every transcript "changed". The root move copies with `copystat`, so mtimes survive the move.
 - Sync clients hold files open briefly: an old copy that can't be deleted after a move is reported (`RootMove.kept`) and left for Needs attention.
