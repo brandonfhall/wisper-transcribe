@@ -1052,7 +1052,7 @@ Submit flow: rename synchronously; if nothing is eligible, redirect back; comput
 
 ### Route security
 CodeQL scans every PR. The patterns (see also CLAUDE.md):
-- **Path traversal (CWE-22):** `os.path.basename()` then `os.path.abspath(join(base, name)).startswith(base + os.sep)`. Not `Path.resolve()` — CodeQL doesn't treat it as a sanitizer. Filenames use this guard rather than an allowlist so Unicode titles work.
+- **Path traversal (CWE-22):** `os.path.basename()` then `os.path.abspath(join(base, name)).startswith(base + os.sep)`. `validate_path_component()` checks the name with `re.fullmatch`, because `$` also matches before a trailing newline. Not `Path.resolve()` — CodeQL doesn't treat it as a sanitizer. Filenames use this guard rather than an allowlist so Unicode titles work.
   The `startswith` check must guard the very value that reaches the filesystem call (`if not target.startswith(base): return False`, then the calls). A check whose result only sets a flag, as in a search loop, is not seen as a guard; `delete_unowned_file()` finds its directory in a loop, then re-checks `target` directly.
 - **Open redirect (CWE-601):** `_validate_job_id()` (regex + `os.path` round-trip), then redirect using the server-generated `job.id`, never the user value.
   The same holds for slugs: `validate_path_component()` output still counts as user input for CodeQL's redirect query, so a redirect uses the loaded object's field (`campaign.slug`, `recording.id`), never the validated request value. `error_redirect()` accepts only a same-site path (one leading `/`, then word characters, `-` and `/`) and a `[a-z0-9_]+` code; anything else falls back to `/` or drops the code.
@@ -1127,7 +1127,9 @@ The job page shows step pills and one bar split into equal per-step slices:
 - Python 3.13 and 3.14, both blocking — the versions shipped (Docker `python:3.14-slim`; `requires-python >= 3.13`).
 - A `windows-latest` job (3.13) runs the storage tests (`test_db.py`, `test_path_utils.py`, `test_legacy_import.py`, `test_speaker_manager.py`, `test_campaign_manager.py`, `test_transcript_store.py` with a real locked-file `os.replace`, `test_journal.py`, `test_recording_manager.py`, `test_job_history.py`, `test_search_index.py`, `test_schema.py`, `test_file_registry.py`, `test_audio_utils.py`, `test_web_jobs.py`, `test_storage_trim.py`, `test_e2e.py`) on a real Windows filesystem.
 - Weekly cron adds a `latest-deps` job (`pip install --upgrade`, 3.14) to catch upstream breakage early.
-- Tailwind staleness check; CodeQL. The Docker CPU image smoke build (`docker.yml`) is currently disabled on GitHub, so image builds are verified manually.
+- Tailwind staleness check; CodeQL (GitHub default setup; the `Default_rule` ruleset blocks a merge on error-level or high-severity alerts).
+- `docker.yml` smoke-builds the CPU image on push and PR to `main` when the Dockerfile, compose file, `pyproject.toml` or `src/` change. It builds without pushing and holds no secrets.
+- Third-party actions (`docker/*`) are pinned to a full commit SHA with the release in a comment (`@<sha> # v4.4.1`); Dependabot's `github-actions` updates rewrite both. GitHub's own `actions/*` stay on major tags.
 - Dependabot watches `pip`, `docker`, and `github-actions` weekly.
 
 ---
