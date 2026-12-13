@@ -758,6 +758,40 @@ def test_delete_unowned_file_deletes_only_what_nothing_owns(out, case_sensitive,
     assert outside.exists()
 
 
+def test_delete_unowned_file_never_leaves_a_scanned_directory(out, case_sensitive, tmp_path):
+    """Traversal, an absolute path elsewhere, and the root itself delete nothing."""
+    victim = tmp_path / "victim.summary.md"
+    victim.write_text("keep", encoding="utf-8")
+    rel_escape = out / ".." / victim.name             # resolves beside the root
+    (out.parent / victim.name).write_text("keep", encoding="utf-8")
+
+    assert ts.delete_unowned_file(victim) is False                   # absolute, outside
+    assert ts.delete_unowned_file(rel_escape) is False               # ".." out of the root
+    assert ts.delete_unowned_file(out / ".." / ".." / victim.name) is False
+    assert ts.delete_unowned_file(out) is False                      # the root, no name
+    assert ts.delete_unowned_file(Path(str(out) + os.sep)) is False
+    assert victim.exists() and (out.parent / victim.name).exists()
+
+
+def test_delete_unowned_file_refuses_a_symlink(out, case_sensitive, tmp_path):
+    """A link in a scanned directory is refused, not followed: the file it
+    points at, inside or outside the root, stays."""
+    outside = tmp_path / "target.summary.md"
+    outside.write_text("keep", encoding="utf-8")
+    inside = out / "real.summary.md"
+    inside.write_text("keep", encoding="utf-8")
+    try:
+        os.symlink(outside, out / "out-link.summary.md")
+        os.symlink(inside, out / "in-link.summary.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks need privileges here")
+
+    assert ts.delete_unowned_file(out / "out-link.summary.md") is False
+    assert ts.delete_unowned_file(out / "in-link.summary.md") is False
+    assert outside.exists() and inside.exists()
+    assert os.path.islink(out / "out-link.summary.md")
+
+
 def test_companion_stem_recognises_backups_and_audio():
     assert ts._companion_stem("a b.md.bak") == "a b"
     assert ts._companion_stem("a b.flac") == "a b"

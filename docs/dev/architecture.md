@@ -1053,7 +1053,9 @@ Submit flow: rename synchronously; if nothing is eligible, redirect back; comput
 ### Route security
 CodeQL scans every PR. The patterns (see also CLAUDE.md):
 - **Path traversal (CWE-22):** `os.path.basename()` then `os.path.abspath(join(base, name)).startswith(base + os.sep)`. Not `Path.resolve()` — CodeQL doesn't treat it as a sanitizer. Filenames use this guard rather than an allowlist so Unicode titles work.
+  The `startswith` check must guard the very value that reaches the filesystem call (`if not target.startswith(base): return False`, then the calls). A check whose result only sets a flag, as in a search loop, is not seen as a guard; `delete_unowned_file()` finds its directory in a loop, then re-checks `target` directly.
 - **Open redirect (CWE-601):** `_validate_job_id()` (regex + `os.path` round-trip), then redirect using the server-generated `job.id`, never the user value.
+  The same holds for slugs: `validate_path_component()` output still counts as user input for CodeQL's redirect query, so a redirect uses the loaded object's field (`campaign.slug`, `recording.id`), never the validated request value. `error_redirect()` accepts only a same-site path (one leading `/`, then word characters, `-` and `/`) and a `[a-z0-9_]+` code; anything else falls back to `/` or drops the code.
 - **Errors:** generic codes (`?error=enroll_failed`), never `str(exc)`.
 - **No client-supplied paths:** the output dir is resolved internally — the campaign slug selects `campaign_folders.ensure_folder(campaign_id)`, never a path from form data.
 - **XSS:** rendered transcript markdown passes through `_sanitize_html()` before `| safe`. It strips `<script>`/`<iframe>`/`<object>` with content, `<embed>`, `on*` attributes, and `javascript:`/`data:`/`vbscript:` URLs (after removing whitespace/control characters and lowercasing).
