@@ -22,7 +22,9 @@ def validate_path_component(value: str, guard_name: str = "_guard") -> Optional[
     safe = os.path.basename(value)
     if safe != value or safe in {".", ".."}:
         return None
-    if not re.match(r"^[\w\-]+$", safe):
+    # fullmatch, not match with ``$``: ``$`` also matches before a trailing
+    # newline, so "name\n" would pass.
+    if not re.fullmatch(r"[\w\-]+", safe):
         return None
     _guard_base = os.path.abspath(guard_name)
     if not _guard_base.endswith(os.sep):
