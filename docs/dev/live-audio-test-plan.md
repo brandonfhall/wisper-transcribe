@@ -54,6 +54,24 @@ BlackHole for system audio.
 - [ ] Reloading `/record` mid-session puts earlier markers back into the
       ticker, between the lines spoken before and after each one.
 - [ ] Starting a Discord recording while a local session is active is rejected.
+- [ ] Levels read on the 0–100 scale: silence near 0, normal speech roughly
+      40–70. Moving the slider moves the rose marker on both gauges, and a
+      reload mid-session keeps the slider where you left it.
+
+### 1c. Live speaker names on system audio
+
+Needs at least one enrolled profile other than yours, ideally in the
+recording's campaign.
+
+- [ ] Play a call or video where an enrolled speaker talks. Within a few lines
+      their system-audio lines show their name instead of "Other".
+- [ ] A voice nobody enrolled stays "Other".
+- [ ] Start a session with a campaign whose roster leaves that speaker out:
+      their lines stay "Other".
+- [ ] With no enrolled profiles at all, the session behaves as before and the
+      server log shows no speaker-model load.
+- [ ] With `hotwords` set, the live preview spells those names as Transcribe
+      does, and the session starts normally.
 
 ---
 

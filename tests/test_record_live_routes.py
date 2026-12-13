@@ -56,10 +56,35 @@ class _FakeLocalCaptureManager:
         self.live_sink = sink
 
 
-def _fake_recording(id_="rec-123"):
+def _fake_recording(id_="rec-123", campaign_slug=None):
     rec = MagicMock()
     rec.id = id_
+    rec.campaign_slug = campaign_slug
     return rec
+
+
+def test_start_live_transcription_passes_campaign_and_mic_profile(tmp_path):
+    """Live speaker names use the recording's campaign roster, minus "This is me"."""
+    queue = JobQueue()
+    request = _FakeRequest(queue)
+    recording = _fake_recording(campaign_slug="test-table")
+
+    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}):
+        _start_live_transcription(request, _FakeLocalCaptureManager(), recording, tmp_path,
+                                  mic_profile_key="alice")
+
+    job = queue.find_live_job_for_recording("rec-123")
+    assert job.kwargs["campaign_slug"] == "test-table"
+    assert job.kwargs["mic_profile_key"] == "alice"
+
+
+def test_start_live_transcription_uses_configured_hotwords(tmp_path):
+    queue = JobQueue()
+    with patch("wisper_transcribe.web.routes.record.load_config",
+               return_value={"hotwords": ["Kyra", "Golarion"]}):
+        _start_live_transcription(_FakeRequest(queue), _FakeLocalCaptureManager(),
+                                  _fake_recording(), tmp_path)
+    assert queue.find_live_job_for_recording("rec-123").kwargs["hotwords"] == ["Kyra", "Golarion"]
 
 
 def test_start_live_transcription_submits_job_and_wires_sink(tmp_path):
@@ -77,6 +102,7 @@ def test_start_live_transcription_submits_job_and_wires_sink(tmp_path):
     assert job.kwargs == {
         "model_size": "tiny", "device": "cpu", "compute_type": "int8", "language": "en",
         "mic_label": "You", "noise_floor": NOISE_FLOOR_RMS,
+        "campaign_slug": None, "mic_profile_key": "", "hotwords": [],
     }
     assert job.live_output_path == str(tmp_path / "recordings" / "rec-123" / "live_transcript.md")
     assert lcm.live_sink == job.live_ring_buffer.push
@@ -428,7 +454,7 @@ def test_live_noise_floor_no_active_session_returns_400(client):
     c, _ = client
     c.app.state.local_capture_manager = _FakeLCMWithActiveRecording(None)
 
-    resp = c.post("/api/record/live-noise-floor", json={"noise_floor": 200})
+    resp = c.post("/api/record/live-noise-floor", json={"level": 30})
     assert resp.status_code == 400
 
 
@@ -439,14 +465,9 @@ def test_live_noise_floor_invalid_value_returns_400(client):
     rec = create_recording("", "", data_dir=data_dir, source="local")
     c.app.state.local_capture_manager = _FakeLCMWithActiveRecording(rec)
 
-    resp = c.post("/api/record/live-noise-floor", json={"noise_floor": "not-a-number"})
-    assert resp.status_code == 400
-
-    resp = c.post("/api/record/live-noise-floor", json={"noise_floor": -5})
-    assert resp.status_code == 400
-
-    resp = c.post("/api/record/live-noise-floor", json={"noise_floor": 999999})
-    assert resp.status_code == 400
+    for bad in ("not-a-number", -5, 100.5, "nan", None):
+        resp = c.post("/api/record/live-noise-floor", json={"level": bad})
+        assert resp.status_code == 400, bad
 
 
 def test_live_noise_floor_no_active_job_returns_404(client):
@@ -456,7 +477,7 @@ def test_live_noise_floor_no_active_job_returns_404(client):
     rec = create_recording("", "", data_dir=data_dir, source="local")
     c.app.state.local_capture_manager = _FakeLCMWithActiveRecording(rec)
 
-    resp = c.post("/api/record/live-noise-floor", json={"noise_floor": 200})
+    resp = c.post("/api/record/live-noise-floor", json={"level": 30})
     assert resp.status_code == 404
 
 
@@ -470,10 +491,43 @@ def test_live_noise_floor_updates_running_job(client):
     job = _make_live_job(rec.id, [])
     c.app.state.job_queue._jobs[job.id] = job
 
-    resp = c.post("/api/record/live-noise-floor", json={"noise_floor": 275})
+    from wisper_transcribe.web.live_transcribe import rms_from_level
+
+    resp = c.post("/api/record/live-noise-floor", json={"level": 40})
     assert resp.status_code == 200
-    assert resp.json()["noise_floor"] == 275
-    assert job.kwargs["noise_floor"] == 275
+    assert resp.json()["level"] == 40
+    assert job.kwargs["noise_floor"] == pytest.approx(rms_from_level(40))  # the job keeps RMS
+
+
+_NO_DEVICES = {"mics": [], "loopbacks": [], "available": True}
+
+
+def test_record_page_slider_starts_at_the_running_jobs_floor(client):
+    """A reload mid-session shows the floor the live job is using, not the default."""
+    c, data_dir = client
+    from wisper_transcribe.recording_manager import create_recording
+    from wisper_transcribe.web.live_transcribe import rms_from_level
+
+    rec = create_recording("", "", data_dir=data_dir, source="local")
+    job = _make_live_job(rec.id, [])
+    job.kwargs["noise_floor"] = rms_from_level(55)
+    c.app.state.job_queue._jobs[job.id] = job
+    with patch("wisper_transcribe.web.routes.record._current_active_recording", return_value=rec), \
+         patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=_NO_DEVICES):
+        html = c.get("/record").text
+    assert 'id="noise-floor-slider" min="0" max="100" step="1" value="55"' in html
+
+
+def test_record_page_slider_defaults_before_the_live_job_exists(client):
+    from wisper_transcribe.recording_manager import create_recording
+    from wisper_transcribe.web.live_transcribe import NOISE_FLOOR_LEVEL
+
+    c, data_dir = client
+    rec = create_recording("", "", data_dir=data_dir, source="local")
+    with patch("wisper_transcribe.web.routes.record._current_active_recording", return_value=rec), \
+         patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=_NO_DEVICES):
+        html = c.get("/record").text
+    assert f'max="100" step="1" value="{round(NOISE_FLOOR_LEVEL)}"' in html
 
 
 # ---------------------------------------------------------------------------
@@ -511,12 +565,13 @@ def test_record_sse_includes_level_gauge_for_local_session(client):
 
     rec = create_recording("", "", data_dir=data_dir, source="local")
     lcm = _FakeLCMWithActiveRecording(rec)
-    lcm.get_and_reset_levels = lambda: {"mic": 42.0, "system": 7.0}
+    lcm.get_and_reset_levels = lambda: {"mic": 32768 / 10, "system": 0.0}  # -20 dBFS; silence
     c.app.state.local_capture_manager = lcm
 
     payload = _first_sse_payload(c.app)
-    assert payload["mic_rms"] == 42.0
-    assert payload["system_rms"] == 7.0
+    assert payload["mic_level"] == pytest.approx(66.7, abs=0.05)
+    assert payload["system_level"] == 0.0
+    assert "mic_rms" not in payload
 
 
 def test_record_sse_idle_status_omits_level_gauge_fields(client):
@@ -525,4 +580,4 @@ def test_record_sse_idle_status_omits_level_gauge_fields(client):
 
     payload = _first_sse_payload(c.app)
     assert payload["status"] == "idle"
-    assert "mic_rms" not in payload
+    assert "mic_level" not in payload

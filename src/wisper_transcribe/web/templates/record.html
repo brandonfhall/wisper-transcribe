@@ -195,9 +195,10 @@
     <div>
       <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px">
         <div class="mono-kicker">Noise floor</div>
-        <div id="noise-floor-value" style="font-family:var(--font-mono);font-size:11px;color:var(--color-accent)">300</div>
+        <div id="noise-floor-value" style="font-family:var(--font-mono);font-size:11px;color:var(--color-accent)">{{ noise_floor_level }}</div>
       </div>
-      <input type="range" id="noise-floor-slider" min="0" max="1000" step="10" value="300"
+      <input type="range" id="noise-floor-slider" min="0" max="100" step="1" value="{{ noise_floor_level }}"
+             aria-label="Noise floor, 0 to 100"
              style="width:100%;accent-color:var(--color-accent)"/>
       <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint);margin-top:6px;margin-bottom:14px;line-height:1.5">
         Higher filters out more background noise before it reaches the live transcript — but can also cut quiet speech. Adjusts live.
@@ -212,13 +213,14 @@
           </div>
           <div id="level-meter-{{ track }}" style="position:relative;height:8px;background:var(--color-ink-700);border:1px solid var(--color-rule);border-radius:3px;overflow:hidden">
             <div id="level-fill-{{ track }}" style="position:absolute;left:0;top:0;bottom:0;width:0%;background:var(--color-rule-strong)"></div>
-            <div id="level-threshold-{{ track }}" style="position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--color-signal-rose);left:7.5%"></div>
+            <div id="level-threshold-{{ track }}" style="position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--color-signal-rose);left:{{ noise_floor_level }}%"></div>
           </div>
         </div>
         {% endfor %}
       </div>
       <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint);margin-top:8px;line-height:1.5">
         Bar shows the live signal on each track; the rose line marks the noise floor. Green means it's clearing the floor and reaching the transcript.
+        Scale: 100 is the loudest a recording can be (0 dBFS, clipping); 0 is −60 dBFS or quieter. Speech usually reads 40–70, room noise under 25.
       </div>
 
       <!-- Switch a track's input device mid-session. -->
@@ -618,23 +620,24 @@
 
   // Level gauge. `currentNoiseFloor` is shared with the slider script below,
   // so it lives in window scope.
-  var LEVEL_METER_MAX = 2000; // headroom above the slider's 0-1000 range so speech peaks don't constantly pin the bar
-  function levelPct(v) { return Math.max(0, Math.min(100, (v / LEVEL_METER_MAX) * 100)); }
+  // Levels arrive already on the 0-100 scale (live_transcribe.level_from_rms),
+  // so a level is its own bar width in percent.
+  function levelPct(v) { return Math.max(0, Math.min(100, v)); }
   function updateThresholdMarkers(v) {
     ['mic', 'system'].forEach(function(track) {
       var m = document.getElementById('level-threshold-' + track);
       if (m) m.style.left = levelPct(v) + '%';
     });
   }
-  function updateLevelGauge(track, rms) {
+  function updateLevelGauge(track, level) {
     var fill = document.getElementById('level-fill-' + track);
     var val = document.getElementById('level-value-' + track);
     if (fill) {
-      fill.style.width = levelPct(rms) + '%';
-      fill.style.background = rms >= (window.currentNoiseFloor || 0)
+      fill.style.width = levelPct(level) + '%';
+      fill.style.background = level >= (window.currentNoiseFloor || 0)
         ? 'var(--color-signal-green)' : 'var(--color-rule-strong)';
     }
-    if (val) val.textContent = Math.round(rms);
+    if (val) val.textContent = Math.round(level);
   }
   window.updateThresholdMarkers = updateThresholdMarkers;
 
@@ -649,9 +652,9 @@
     src.onmessage = function(e) {
       try {
         var payload = JSON.parse(e.data);
-        if (payload.type === 'status' && 'mic_rms' in payload) {
-          updateLevelGauge('mic', payload.mic_rms);
-          updateLevelGauge('system', payload.system_rms);
+        if (payload.type === 'status' && 'mic_level' in payload) {
+          updateLevelGauge('mic', payload.mic_level);
+          updateLevelGauge('system', payload.system_level);
         }
       } catch (ex) {}
     };
@@ -710,8 +713,9 @@
   });
 })();
 
-// Noise-floor slider: debounced POST to /api/record/live-noise-floor, applied
-// to the running live job. Not persisted; resets on reload.
+// Noise-floor slider (0-100 level): debounced POST to
+// /api/record/live-noise-floor, applied to the running live job. A reload
+// starts the slider at the job's current floor; a new session uses the default.
 (function(){
   var slider = document.getElementById('noise-floor-slider');
   var valueEl = document.getElementById('noise-floor-value');
@@ -725,7 +729,7 @@
     fetch('/api/record/live-noise-floor', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({noise_floor: v}),
+      body: JSON.stringify({level: v}),
     }).catch(function() {});
   }
 

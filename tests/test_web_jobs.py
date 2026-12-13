@@ -1821,6 +1821,7 @@ def test_submit_live_creates_pending_job_with_ring_buffer(tmp_path):
     assert job.kwargs == {
         "model_size": "tiny", "device": "cpu", "compute_type": "int8", "language": "en",
         "mic_label": "You", "noise_floor": NOISE_FLOOR_RMS,
+        "campaign_slug": None, "mic_profile_key": "", "hotwords": [],
     }
     assert job.live_lines == []
 
@@ -1948,6 +1949,31 @@ def test_set_live_noise_floor_updates_running_job_kwargs(tmp_path):
     assert q.set_live_noise_floor(job.id, 300.0) is True
     assert job.kwargs["noise_floor"] == 300.0
     assert q.set_live_noise_floor("no-such-job", 999.0) is False
+
+
+def test_run_live_job_builds_a_speaker_labeler_from_the_session(tmp_path):
+    """The labeler gets the recording's campaign and "This is me" key, and the
+    live loop receives whatever build_labeler returned."""
+    q = _make_queue()
+    job = q.submit_live("rec-123", str(tmp_path / "live.md"), device="cpu",
+                        campaign_slug="test-table", mic_profile_key="alice")
+    sentinel = object()
+    with patch("wisper_transcribe.web.live_speakers.build_labeler",
+               return_value=sentinel) as build, \
+         patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
+        q._run_live_job(job)
+    assert build.call_args.args == ("test-table", "alice", "cpu")
+    assert loop.call_args.kwargs["labeler"] is sentinel
+
+
+def test_run_live_job_passes_configured_hotwords_to_the_loop(tmp_path):
+    q = _make_queue()
+    job = q.submit_live("rec-123", str(tmp_path / "live.md"), device="cpu",
+                        hotwords=["Kyra", "Golarion"])
+    with patch("wisper_transcribe.web.live_speakers.build_labeler", return_value=None), \
+         patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
+        q._run_live_job(job)
+    assert loop.call_args.kwargs["hotwords"] == ["Kyra", "Golarion"]
 
 
 def test_run_live_job_wires_get_noise_floor_reading_job_kwargs_live(tmp_path):

@@ -4,7 +4,8 @@ Accumulates the tick thread's PCM in a ``LiveRingBuffer`` until a VAD silence
 gap (>= SILENCE_GAP_S) or FORCE_CUT_S, transcribes the chunk with the shared
 faster-whisper model cache (safe: JOB_LIVE holds the only worker slot), labels
 each line "You" (mic) or "Other" (system) by per-track RMS, and passes the
-``LiveLine``s to a callback.
+``LiveLine``s to a callback. With a ``LiveSpeakerLabeler`` (``live_speakers``),
+an "Other" line whose voice matches an enrolled profile shows that name.
 
 No diarization here; it is too heavy per chunk. The post-session Transcribe
 pass is the authoritative transcript.
@@ -12,12 +13,16 @@ pass is the authoritative transcript.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from wisper_transcribe.web.live_speakers import LiveSpeakerLabeler
 
 log = logging.getLogger(__name__)
 
@@ -31,15 +36,54 @@ POLL_INTERVAL_S = 0.25       # how often the live loop checks the ring buffer
 # live job waits behind another job; older audio is dropped, not queued.
 MAX_BUFFER_S = 60.0
 
-# int16 RMS below which a track counts as silent. Silero VAD can flag room tone
-# as speech and Whisper hallucinates text over it. Real speech measures well
-# above this on a USB condenser mic; tune per mic via the Record page slider.
-NOISE_FLOOR_RMS = 300.0
+# ---------------------------------------------------------------------------
+# Level scale -- what the Record page's gauges and noise-floor slider show
+# ---------------------------------------------------------------------------
+# A 0-100 scale pinned to digital full scale: 100 is 0 dBFS (an int16 RMS of
+# 32768, the loudest a 16-bit signal can be; louder clips) and 0 is
+# LEVEL_FLOOR_DBFS or quieter. It is logarithmic (each point is 0.6 dB)
+# because loudness is: on a linear percentage of full scale, speech would sit
+# in the bottom few percent. Sample rate plays no part; it is time
+# resolution, while the ceiling comes from the bit depth.
+FULL_SCALE = 32768.0
+LEVEL_FLOOR_DBFS = -60.0
+
+
+def rms_to_dbfs(rms: float) -> float:
+    """int16 RMS as dBFS (0 at full scale); silence is -inf."""
+    if rms <= 0:
+        return float("-inf")
+    return 20.0 * math.log10(rms / FULL_SCALE)
+
+
+def level_from_rms(rms: float) -> float:
+    """int16 RMS on the 0-100 level scale, clamped."""
+    dbfs = rms_to_dbfs(rms)
+    if dbfs <= LEVEL_FLOOR_DBFS:
+        return 0.0
+    return min(100.0, (dbfs - LEVEL_FLOOR_DBFS) / -LEVEL_FLOOR_DBFS * 100.0)
+
+
+def rms_from_level(level: float) -> float:
+    """Inverse of ``level_from_rms``. Level 0 maps to 0 RMS (no floor), so
+    the slider's bottom really lets everything through."""
+    level = max(0.0, min(100.0, float(level)))
+    if level == 0:
+        return 0.0
+    dbfs = LEVEL_FLOOR_DBFS + level / 100.0 * -LEVEL_FLOOR_DBFS
+    return FULL_SCALE * 10.0 ** (dbfs / 20.0)
+
+
+# Level below which a track counts as silent. Silero VAD can flag room tone as
+# speech and Whisper hallucinates text over it. Speech on a USB condenser mic
+# measures roughly 40-70; tune per mic via the Record page slider.
+NOISE_FLOOR_LEVEL = 32.0     # about -41 dBFS
+NOISE_FLOOR_RMS = rms_from_level(NOISE_FLOOR_LEVEL)
 
 
 @dataclass
 class LiveLine:
-    speaker: str          # "You" | "Other"
+    speaker: str          # mic label ("You"), a profile name, or "Other"
     text: str
     start_s: float         # seconds since session start
     end_s: float
@@ -198,12 +242,15 @@ def transcribe_array(
     compute_type: str = "auto",
     language: Optional[str] = "en",
     initial_prompt: Optional[str] = None,
+    hotwords: Optional[list[str]] = None,
 ) -> list:
     """Transcribe an in-memory float32 mono 16 kHz array.
 
     Uses ``transcriber._model`` directly (no temp file, no progress bar);
     safe because JOB_LIVE holds the only worker slot. ``vad_filter`` is off
-    since the chunk was already VAD-gated.
+    since the chunk was already VAD-gated. ``hotwords`` (the configured
+    vocabulary, as the Transcribe job uses it) bias spellings; unlike a
+    chained ``initial_prompt`` they are the same every chunk.
     """
     from wisper_transcribe import transcriber as _transcriber
     from wisper_transcribe.config import get_device
@@ -220,6 +267,7 @@ def transcribe_array(
         beam_size=5,
         vad_filter=False,
         initial_prompt=initial_prompt,
+        hotwords=_transcriber.hotwords_text(hotwords),
         word_timestamps=False,
     )
 
@@ -245,11 +293,16 @@ def commit_and_transcribe(
     mic_label: str = "You",
     other_label: str = "Other",
     noise_floor: float = NOISE_FLOOR_RMS,
+    labeler: Optional["LiveSpeakerLabeler"] = None,
+    hotwords: Optional[list[str]] = None,
 ) -> list[LiveLine]:
     """Transcribe one committed chunk, attributing each resulting whisper
     segment to a LiveLine. A chunk can yield zero, one, or several lines
     (whisper may split a chunk that spans an internal pause into more than
     one segment).
+
+    With a ``labeler``, a line attributed to ``other_label`` is renamed to the
+    enrolled profile its system-track voice matches, if any.
     """
     mixed_i16 = np.frombuffer(mixed_bytes, dtype="<i2")
     if len(mixed_i16) == 0:
@@ -258,7 +311,7 @@ def commit_and_transcribe(
 
     segments = transcribe_array(
         mixed_f32, model_size=model_size, device=device, compute_type=compute_type,
-        language=language, initial_prompt=initial_prompt,
+        language=language, initial_prompt=initial_prompt, hotwords=hotwords,
     )
     if not segments:
         return []
@@ -281,6 +334,8 @@ def commit_and_transcribe(
             # text over what was actually just room tone / mic self-noise.
             # Drop it rather than mislabeling it under mic_label.
             continue
+        if speaker == other_label and labeler is not None:
+            speaker = labeler.label(system_span) or other_label
         lines.append(LiveLine(
             speaker=speaker,
             text=seg.text,
@@ -308,6 +363,8 @@ def run_live_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
     get_noise_floor: Callable[[], float] = lambda: NOISE_FLOOR_RMS,
     on_warning: Optional[Callable[[str], None]] = None,
+    labeler: Optional["LiveSpeakerLabeler"] = None,
+    hotwords: Optional[list[str]] = None,
 ) -> None:
     """Commit and transcribe chunks from the ring buffer until ``stop_event`` is set.
 
@@ -324,6 +381,8 @@ def run_live_loop(
 
     ``get_noise_floor`` is read every iteration so the Record page slider
     applies to the next chunk.
+
+    ``labeler`` (optional) names "Other" lines; see ``commit_and_transcribe``.
     """
     while not stop_event.is_set():
         mic, system, mixed, elapsed_s = ring_buffer.snapshot()
@@ -342,7 +401,7 @@ def run_live_loop(
                 chunk_start_s=chunk_start_s,
                 model_size=model_size, device=device, compute_type=compute_type,
                 language=language, initial_prompt=initial_prompt, mic_label=mic_label,
-                noise_floor=get_noise_floor(),
+                noise_floor=get_noise_floor(), labeler=labeler, hotwords=hotwords,
             )
         except Exception:
             log.warning("Live transcription chunk failed; skipping", exc_info=True)

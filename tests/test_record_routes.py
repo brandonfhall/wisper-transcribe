@@ -360,7 +360,7 @@ def test_start_local_json_api_accepts_and_trims_name(client):
         mgr.stop_session()
 
 
-def test_start_local_json_api_blank_name_stored_as_none(client):
+def test_start_local_json_api_blank_name_gets_the_dated_default(client):
     c, data_dir = client
     fake_result = {
         "microphones": [{"id": "mic1", "name": "Mic"}],
@@ -375,7 +375,7 @@ def test_start_local_json_api_blank_name_stored_as_none(client):
                 "/api/record/start-local",
                 json={"mic_id": "mic1", "system_id": "loop1", "name": "   "},
             )
-        assert resp.json()["name"] is None
+        assert resp.json()["name"].startswith("Recording 20")
     finally:
         mgr.stop_session()
 
@@ -801,10 +801,11 @@ def test_record_page_shows_local_active_session(client):
     c.app.state.local_capture_manager = mgr
     try:
         with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_result):
-            c.post("/api/record/start-local", json={"mic_id": "mic1", "system_id": "loop1"})
+            started = c.post("/api/record/start-local",
+                             json={"mic_id": "mic1", "system_id": "loop1"}).json()
             resp = c.get("/record")
         assert resp.status_code == 200
-        assert "Local capture" in resp.text
+        assert started["name"] in resp.text  # the dated default, not "Local capture" or the id
     finally:
         mgr.stop_session()
 
@@ -1196,7 +1197,7 @@ def test_recordings_list_handles_null_started_at(client):
 
     resp = c.get("/recordings")
     assert resp.status_code == 200
-    assert rec_with_time.id[:8] in resp.text
+    assert rec_with_time.name in resp.text
 
 
 def test_recording_detail_returns_200(client):
@@ -1753,10 +1754,10 @@ def test_transcribe_recording_handoff(client):
     assert not list((tmp_path / "output").glob("*.wav"))
     mock_submit.assert_called_once()
     assert mock_submit.call_args.args[0] == str(combined)
-    # Unnamed: a dated name from the local start time, never the id.
+    # Unnamed at Start: named after its campaign and the date, never the id.
     local = rec.started_at.astimezone()
-    assert mock_submit.call_args.kwargs["original_stem"] == f"Recording {local:%Y-%m-%d %H%M}"
-    assert mock_submit.call_args.kwargs["source_name"] == rec.id
+    assert mock_submit.call_args.kwargs["original_stem"] == f"My Game {local:%Y-%m-%d}"
+    assert mock_submit.call_args.kwargs["source_name"] == rec.name
     assert combined.exists()
 
 
@@ -1940,10 +1941,9 @@ def test_transcribe_recording_passes_name_as_title(client):
     assert kwargs["overwrite"] is True
 
 
-def test_transcribe_recording_no_name_passes_none_title(client):
-    """An unnamed recording passes title=None -- process_file() falls back
-    to its usual filename-derived title, no behavior change from before
-    the name feature existed."""
+def test_transcribe_recording_unnamed_passes_its_default_name_as_title(client):
+    """A recording started without a name was given the dated default, which
+    becomes the transcript's title, as a typed name does."""
     from wisper_transcribe.recording_manager import create_recording, save_recording
 
     c, tmp_path = client
@@ -1965,7 +1965,7 @@ def test_transcribe_recording_no_name_passes_none_title(client):
         c.post(f"/recordings/{rec.id}/transcribe", follow_redirects=False)
 
     _, kwargs = mock_submit.call_args
-    assert kwargs["title"] is None
+    assert kwargs["title"] == rec.name == f"Recording {rec.started_at.astimezone():%Y-%m-%d}"
 
 
 def test_failed_transcription_leaves_recording_transcribable(client):

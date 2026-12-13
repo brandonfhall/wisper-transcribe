@@ -1005,3 +1005,49 @@ def test_start_listen_copy_runs_in_the_background_only_when_wanted(tmp_path, mon
     path.write_bytes(b"fLaC")
     rm.start_listen_copy(rec.id, tmp_path)                 # already there
     assert started == [rec.id]
+
+
+# ---------------------------------------------------------------------------
+# Default names for unnamed recordings
+# ---------------------------------------------------------------------------
+
+def test_unnamed_recording_in_a_campaign_is_named_after_it_and_the_date(tmp_path):
+    from wisper_transcribe import campaign_manager as cm
+
+    campaign = cm.create_campaign("Test Table")
+    rec = create_recording("", "", campaign_slug=campaign.slug, source="local")
+    assert rec.name == f"Test Table {rec.started_at.astimezone():%Y-%m-%d}"
+    assert rm.load_recording(rec.id).name == rec.name  # stored, not just displayed
+
+
+def test_unnamed_recording_without_a_campaign_gets_a_generic_dated_name(tmp_path):
+    rec = create_recording("", "", source="local", name="   ")
+    assert rec.name == f"Recording {rec.started_at.astimezone():%Y-%m-%d}"
+
+
+def test_typed_recording_name_is_kept(tmp_path):
+    rec = create_recording("", "", source="local", name="Session 14")
+    assert rec.name == "Session 14"
+
+
+def test_default_recording_name_uses_the_local_date():
+    started = datetime(2026, 3, 1, 23, 30, tzinfo=timezone.utc)
+    assert rm.default_recording_name(None, started) == f"Recording {started.astimezone():%Y-%m-%d}"
+
+
+def test_old_unnamed_recording_transcribes_under_the_campaign_and_date(tmp_path):
+    """A recording stored before defaults existed (name NULL) still never gets its id as a stem."""
+    from types import SimpleNamespace
+
+    from wisper_transcribe import campaign_manager as cm
+    from wisper_transcribe.web.routes.record import _first_transcript_stem
+
+    campaign = cm.create_campaign("Test Table")
+    rec = create_recording("", "", campaign_slug=campaign.slug, source="local")
+    rec.name = None
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        job_queue=SimpleNamespace(queued_stems=lambda output_dir: set()))))
+    out = tmp_path / "out"
+    out.mkdir()
+    stem = _first_transcript_stem(rec, out, None, request)
+    assert stem == f"Test Table {rec.started_at.astimezone():%Y-%m-%d}"

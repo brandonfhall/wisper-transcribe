@@ -12,7 +12,7 @@ The transcript's final pyannote diarization is the ground truth:
 
 Example:
 
-  python scripts/live_diarization_eval.py run session-30m --threshold 0.55
+  python scripts/live_diarization_eval.py run session-30m --threshold 0.35
   python scripts/live_diarization_eval.py run 812 --threshold 0.60 --out live-diarization-eval/s812-60
   python scripts/live_diarization_eval.py score live-diarization-eval/*/
 
@@ -31,9 +31,9 @@ from pathlib import Path
 import numpy as np
 
 from wisper_transcribe import speaker_manager
-from wisper_transcribe.config import DEFAULT_SIMILARITY_THRESHOLD
 from wisper_transcribe.models import DiarizationSegment
-from wisper_transcribe.speaker_manager import _cosine_similarity
+# The shipped pool, so a run replays the live labeler exactly.
+from wisper_transcribe.web.live_speakers import POOL_THRESHOLD, VoicePool
 from wisper_transcribe.web.live_transcribe import FORCE_CUT_S, MIN_COMMIT_S, SILENCE_GAP_S
 
 # The live loop force-cuts a chunk once it reaches FORCE_CUT_S seconds of
@@ -143,41 +143,6 @@ def _overlap_fraction(windows: list[tuple[float, float]],
         if len(cover) > 1 and cover[1] > OVERLAP_FRACTION * duration:
             overlapping += 1
     return overlapping / len(windows)
-
-
-# ---------------------------------------------------------------------------
-# Online voice pool
-# ---------------------------------------------------------------------------
-
-
-class VoicePool:
-    """Per-session voices grown online from unit embeddings.
-
-    An utterance whose cosine against the closest running-mean centroid is at
-    least ``threshold`` joins that voice (its centroid is updated); otherwise it
-    opens a new voice. This is exactly the live candidate design, replayed.
-    """
-
-    def __init__(self, threshold: float) -> None:
-        self.threshold = threshold
-        self.centroids: list[np.ndarray] = []
-        self.counts: list[int] = []
-
-    def assign(self, embedding: np.ndarray) -> int:
-        best_id, best_sim = -1, -1.0
-        for i, centroid in enumerate(self.centroids):
-            sim = _cosine_similarity(embedding, centroid)
-            if sim > best_sim:
-                best_id, best_sim = i, sim
-        if best_id >= 0 and best_sim >= self.threshold:
-            total = self.centroids[best_id] * self.counts[best_id] + embedding
-            norm = np.linalg.norm(total)
-            self.centroids[best_id] = total / norm if norm > 0 else total
-            self.counts[best_id] += 1
-            return best_id
-        self.centroids.append(np.asarray(embedding, dtype=np.float32))
-        self.counts.append(1)
-        return len(self.centroids) - 1
 
 
 def _best_mapping(pair_seconds: dict[int, dict[str, float]]) -> dict[int, str]:
@@ -443,8 +408,9 @@ def main() -> None:
 
     run = sub.add_parser("run", help="replay one transcript's audio and diarization")
     run.add_argument("transcript", help="transcript id or stem")
-    run.add_argument("--threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD,
-                     help=f"cosine to join a pool voice (default {DEFAULT_SIMILARITY_THRESHOLD})")
+    run.add_argument("--threshold", type=float, default=POOL_THRESHOLD,
+                     help=f"cosine to join a pool voice and to match a profile "
+                          f"(default {POOL_THRESHOLD}, what the live labeler ships)")
     run.add_argument("--max-utterance-s", type=float, default=None,
                      help=f"split longer turns (default {DEFAULT_MAX_UTTERANCE_S:g})")
     run.add_argument("--boundaries", choices=("pauses", "turns"), default="pauses",

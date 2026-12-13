@@ -41,6 +41,7 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
   - Switching an input device mid-session, and recovering a degraded session (§1a, real devices).
   - The Discord channel picker with a real bot token (§2).
   - Live ticker shows a markup-like speaker name as text (§1b).
+- **Live speaker names and the 0–100 level scale, verified only by automated tests and a CPU smoke run of the embedding call** — `live-audio-test-plan.md` §1b–1c on real devices.
 - **Diarize stage progress (shipped 2026-10-25, verified by a Node-run test of the page script only).** On a real web job, watch the job page:
   - The bar only moves forward.
   - The step label reads *Diarizing (1/2: segmentation)…*, then *(2/2: speaker embeddings)…*, then *Aligning words…*.
@@ -79,13 +80,16 @@ Design in `architecture.md`. Open items:
 
 ## Live recording — feature requests
 
-### Research (approved 2026-10-06, no product change yet)
+### Live preview for Discord sessions (next)
 
-**4. Per-speaker labels on the live system track.** Today the system track is one RMS-attributed "Other": OS loopback is already mixed. Candidate design: for each committed system-track utterance, compute a WeSpeaker embedding (`speaker_manager.extract_embedding`), match it against a per-session pool of voices (cosine, the 0.55 threshold), and match pool voices to the campaign's enrolled profiles so lines read "Alice" instead of "Other". The final transcript stays the full pyannote pass after Stop; live labels are best-effort.
-- Harness: `scripts/live_diarization_eval.py` replays a transcript's audio in live-sized utterances (cut at 0.6 s pauses, force-cut at 15 s, scraps under 0.3 s dropped, as `web/live_transcribe.py` does), embeds each, and scores against the final pyannote labels.
-- **First measurement (2026-10-06, one ~2 h actual-play episode, 8 speakers, Apple Silicon/MPS):** embedding takes 27 ms p50 / ~97 ms p95 per utterance, well inside the live loop's budget. 21% of live utterances hold two speakers, which caps any per-utterance label. Lower pool thresholds win: at 0.35, 38 pool voices for 8 speakers, 84.7% label accuracy and 86.3% of speech showing the right enrolled name; at the 0.55 used offline, 80.1%; at 0.65, 75.4%. Cutting at speaker turns instead of pauses (a best case) didn't help: shorter excerpts embed worse.
-- Caveats: one session; remote podcast audio (cleaner than a table mic); the harness embeds the mixed file, not a loopback-only system track; ground truth is pyannote, not hand labels.
-- **Next:** run it on 2–3 more sessions (an in-room recording especially) before deciding. If they agree, build it with threshold ~0.35, show "Other" for voices not yet matched to a profile, and keep the post-Stop pass authoritative.
+Discord sessions have no live preview today (`JOB_LIVE` is local-only). Each Discord user arrives on their own track, so a live preview could name speakers exactly, with no voice matching:
+- Feed the `__mixed__` track into a `LiveRingBuffer` the way `LocalCaptureManager.set_live_sink()` does, and start `JOB_LIVE` for Discord recordings too.
+- Generalize `attribute_speaker()` from two tracks to N per-user tracks: the loudest uid over the line's span wins, shown as its bound profile name, else the Discord display name.
+- Keep the post-Stop Transcribe pass authoritative, as for local sessions.
+
+### Live speaker names: validation still owed
+
+Local live speaker names (`web/live_speakers.py`) were built with threshold 0.35 from one measured session (remote podcast audio, about 85% of live lines labelled right; the harness names voices once from the final centroids, while the live labeler re-matches each line, so early-session names may score lower). Run `scripts/live_diarization_eval.py` on 2–3 more sessions, an in-room table recording especially; if they disagree, move `POOL_THRESHOLD`/`MATCH_THRESHOLD`.
 
 ---
 

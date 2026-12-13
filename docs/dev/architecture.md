@@ -81,6 +81,7 @@ src/wisper_transcribe/
     ├── discord_bot.py   BotManager: Discord recording sessions via the JDA sidecar
     ├── local_capture.py LocalCaptureManager: local mic + system-audio recording (jitter buffer, soft limiter, discontinuity counters)
     ├── live_transcribe.py Near-real-time transcription for local sessions
+    ├── live_speakers.py Best-effort profile names for live system-track lines (voice pool + profile match)
     ├── _responses.py    Shared 400 / error-redirect helpers
     └── routes/
         ├── __init__.py      Jinja setup, urlencode filter, static_mtime(), app.state accessors
@@ -316,7 +317,7 @@ They coexist only because of the one-job-at-a-time invariant: layer 2 wraps one 
 
 ### Transcription options
 - **VAD:** `vad_filter` goes straight to faster-whisper's bundled Silero VAD. Timestamps stay relative to the original audio.
-- **Vocabulary:** `hotwords` (boosted tokens) and `initial_prompt` (fake prior context). `--vocab-file` (one word per line, `#` comments) overrides config `hotwords`.
+- **Vocabulary:** `hotwords` (boosted tokens) and `initial_prompt` (fake prior context). `--vocab-file` (one word per line, `#` comments) overrides config `hotwords`. The list reaches Whisper through `transcriber.hotwords_text()`, which joins it into one comma-separated string: faster-whisper's `hotwords` is a `str` (it calls `.strip()`, so a list crashes it), and MLX prefixes the same string to `initial_prompt`. `test_faster_whisper_hotwords_parameter_is_a_string` pins that contract.
 - **Compute type:** `resolve_compute_type()` maps `auto` to `float16` on CUDA and `int8` on CPU; explicit values pass through.
 - **MLX (Apple Silicon):** `use_mlx` = `auto` (use MLX if `mlx-whisper` imports), `true` (require it), `false` (faster-whisper CPU). Models come from `mlx-community/whisper-*-mlx` via `_MLX_MODEL_MAP`. MLX has no hotwords param, so hotwords are prefixed into `initial_prompt`; `vad_filter` is ignored. `verbose=False` is passed for its progress bar (see "Job progress display").
 
@@ -557,7 +558,7 @@ output/
 ### Where new transcripts are written
 A new transcript's campaign is the folder it is written into (a claimed campaign folder, or the output root). All four write paths resolve their target through `campaign_folders.ensure_folder()` (which never creates the output root) when a campaign is involved, and through `config.get_output_root()` otherwise:
 - **Web upload:** the route resolves the campaign and calls `ensure_folder` before spooling the upload, so an unknown campaign, a taken folder, or an absent output root refuses without leaving a temp file. It passes `output_dir` to the job; `keep_both` names the new copy `<name> (2)` via `next_free_stem`, and `overwrite` writes to the existing session's `loc.dir`/`loc.stem`.
-- **Recording hand-off:** a first run writes into `ensure_folder(campaign)` (or the root), named after the session (`routes/record.py:_first_transcript_stem`): `transcript_store.stem_from_title(recording.name)` repairs the free-text name into a valid stem (separators and control characters become `-`, cut to the length limits, a device name gets `_`), an unnamed session gets `Recording YYYY-MM-DD HHMM` from its local start time, and `next_free_stem()` (with the queue's `queued_stems()`) picks the first free variant, so the hand-off's `overwrite=True` never replaces another session. It never uses `recording.id`, because the campaign thread lists sessions by stem; a re-transcribe writes where its linked transcript's `.md` is (`locate(recording.transcript_id)`), under its current stem.
+- **Recording hand-off:** a first run writes into `ensure_folder(campaign)` (or the root), named after the session (`routes/record.py:_first_transcript_stem`): `transcript_store.stem_from_title(recording.name)` repairs the free-text name into a valid stem (separators and control characters become `-`, cut to the length limits, a device name gets `_`), a recording with no name (stored before blank names got a default) uses `recording_manager.default_recording_name()`, and `next_free_stem()` (with the queue's `queued_stems()`) picks the first free variant, so the hand-off's `overwrite=True` never replaces another session. It never uses `recording.id`, because the campaign thread lists sessions by stem; a re-transcribe writes where its linked transcript's `.md` is (`locate(recording.transcript_id)`), under its current stem.
 - **Re-transcribe:** `output_dir = loc.dir`, `original_stem = loc.stem`, so a misplaced session is replaced where it is.
 - **CLI `wisper transcribe --campaign`:** with no `-o`, or `-o` naming the output root, writes into the campaign's folder; a name already there is refused unless `--keep-both` (named after the run's start time, e.g. `Session 3 (2026-10-05 0142)`) or `--overwrite` is given. With `-o` elsewhere the campaign is a roster filter only.
 
@@ -857,12 +858,21 @@ Two managers write the same on-disk layout: `BotManager` (Discord, via a Java si
 ### Live transcription (`web/live_transcribe.py`)
 - `LiveRingBuffer` accumulates aligned mic/system/mixed PCM from the live sink.
 - `find_commit_boundary()` scans only the last ~1.6 s with Silero VAD (avoids O(n²) rescans). It cuts once ≥0.6 s of silence follows speech, or force-cuts at 15 s.
-- `attribute_speaker()` labels by louder track (`You`/`Other`, or the "This is me" profile name). If neither track clears the noise floor (`NOISE_FLOOR_RMS`, default 300), the chunk is dropped, since Whisper hallucinates text over room tone.
+- `attribute_speaker()` labels by louder track (`You`/`Other`, or the "This is me" profile name). If neither track clears the noise floor (`NOISE_FLOOR_RMS`, int16 RMS; the default is level 32, about 300 RMS), the chunk is dropped, since Whisper hallucinates text over room tone.
 - `transcribe_array()` reuses `transcriber._model` on an in-memory array; safe because `JOB_LIVE` holds the only queue slot.
 - `get_noise_floor` is re-read every iteration so the slider applies to the next chunk.
-- `initial_prompt` is never chained from previous output; chaining causes repetition loops.
+- **Level scale.** The Record page's gauges and slider use a 0–100 scale pinned to digital full scale: `level_from_rms()` maps an int16 RMS to dBFS (`20·log10(rms / 32768)`), then −60 dBFS (`LEVEL_FLOOR_DBFS`) → 0 and 0 dBFS → 100, clamped; `rms_from_level()` inverts it, with level 0 → 0 RMS (no floor). It is logarithmic so speech (roughly 40–70) isn't squeezed into the bottom few percent, and it doesn't depend on sample rate. The conversion lives only here: the status SSE sends levels, the slider posts a level, and the job keeps RMS.
+- `initial_prompt` is never chained from previous output; chaining causes repetition loops. The configured `hotwords` are passed on every chunk (read once at session start); they are fixed text, so they can't loop.
 - Per-chunk errors go to `on_warning` (the job log) and don't end the loop.
-- No pyannote here: the post-session Transcribe pass is the authoritative transcript.
+- No pyannote diarization here: the post-session Transcribe pass is the authoritative transcript.
+
+### Live speaker names (`web/live_speakers.py`)
+- OS loopback is already mixed, so RMS attribution can only say "Other" for the system track. `LiveSpeakerLabeler.label()` names those lines: it embeds the line's **system-track** span (WeSpeaker, in memory, no temp file), adds it to a per-session `VoicePool` (joins the closest running-mean centroid at cosine ≥ `POOL_THRESHOLD`, else opens a new voice), then runs `assign_labels` over every centroid against the candidate profiles at `MATCH_THRESHOLD`. Each profile names at most one voice; an unmatched voice keeps "Other". Mic lines are never embedded.
+- Both thresholds are 0.35, below the offline 0.55: a live line is one short excerpt, and in `scripts/live_diarization_eval.py` the lower threshold labelled more speech correctly (more pool voices, each purer). The harness imports `VoicePool` and defaults to `POOL_THRESHOLD`, so it replays the shipped pool. It names voices once from the final centroids, though, while the live labeler re-matches on every line, so names early in a session can be worse than its figure. Re-run it before changing either threshold or the embedding model.
+- Matching re-runs on every line, so a voice's name can change as its centroid grows. Lines already sent keep the label they had.
+- Candidates (`candidate_profiles()`): current-model profiles with an embedding, limited to the recording's campaign roster when it has a campaign (the Transcribe pass's filter), minus the "This is me" profile. They're read once at job start, so an enrollment made mid-session applies to the next session.
+- `build_labeler()` runs once at job start on the live thread, which never delegates to `ml_worker`, so the embedding model loads in the server process beside the live Whisper model. It embeds 1 s of synthetic noise as a warm-up, so a broken call path is caught once here and the first-call latency lands at job start. It returns `None` (plain "Other") when there are no candidates, in which case the model is never loaded, or when the model load or warm-up fails (logged, plus one generic line in the job log). A failed or NaN embedding, or a line shorter than `MIN_EMBED_S` (0.5 s), keeps "Other" for that line; the first failure per session is logged at WARNING.
+- A line holding two voices gets one label; the harness found that in about a fifth of live-sized utterances.
 
 ### Record routes (`web/routes/record.py`)
 
@@ -872,13 +882,13 @@ Two managers write the same on-disk layout: `BotManager` (Discord, via a Java si
 - `POST /api/record/switch-device` — `track` (`mic`/`system`) + `device_id` (must be in that track's enumeration) restarts one local track on a new device; a Discord session and an unknown device are generic 400s.
 - `POST /api/record/start` / `stop` — Discord sessions.
 - `GET /api/record/channels` — guilds and voice channels the bot can see; fills the Record page's guild/voice-channel picker, with raw-ID entry as a fallback when it errors (`no_token`/`invalid_token`/`fetch_failed`).
-- `POST /api/record/live-noise-floor` — updates the running `JOB_LIVE` job's noise floor.
+- `POST /api/record/live-noise-floor` — `{"level": 0–100}`; updates the running `JOB_LIVE` job's noise floor (stored as int16 RMS).
 - `/api/recordings/*` (list, detail, transcribe, delete) back `wisper record list/show/transcribe/delete`. `_recording_to_dict()` never includes filesystem paths.
 - `POST /api/recordings/{id}/delete` removes only the database rows unless `?purge=true`, because it has no confirmation step. The CLI passes `purge=true` after its own prompt.
 - `_current_active_recording()` is the one resolver for "which manager has the active session".
 
 **HTML**
-- `GET /record` — start forms, active-session toolbar, live ticker, noise-floor slider, level gauges (0–2000 RMS; the slider is 0–1000 so speech doesn't pin the bar), and a **Switch device** card for local sessions (per-track device selects, current device pre-selected). Speaker meters render only for Discord (local sessions have no per-participant data).
+- `GET /record` — start forms, active-session toolbar, live ticker, noise-floor slider, level gauges and slider on the 0–100 level scale (the bar width is the level; the slider starts at the running live job's floor, else `NOISE_FLOOR_LEVEL`), and a **Switch device** card for local sessions (per-track device selects, current device pre-selected). Speaker meters render only for Discord (local sessions have no per-participant data).
 - `GET /record/sse` — status stream; local sessions include `mic_rms`/`system_rms`.
 - `POST /record/marker` — `fetch()`, not a form, so the ticker keeps its scroll position. `GET /record` reads the session's markers from the database (the managers' in-memory `Recording` never sees them) into the ticker's `data-markers`, and the page replays them on load.
 - `GET /recordings` — list with bulk-select delete. Active and degraded rows have no checkbox. Bulk submit uses a separate hidden form because each row already contains its own form.
@@ -894,6 +904,8 @@ Two managers write the same on-disk layout: `BotManager` (Discord, via a Java si
 - Inline calls into `app.js` run inside a `DOMContentLoaded` listener, because `defer`red `app.js` executes after inline scripts.
 
 ### Transcribe hand-off
+A recording started without a name is stored with `default_recording_name()`: `<campaign display name> YYYY-MM-DD`, else `Recording YYYY-MM-DD`, in the server's local date (`create_recording()`). So pages, the banner, the live job's name, and the first transcript's stem never fall back to the id. Names needn't be unique; same-day transcripts get ` (2)` stems.
+
 `POST /recordings/{id}/transcribe` submits the recording's combined track (`combined.flac`, or a legacy `combined.wav`) in place as a normal transcription job with `title=recording.name`, `source_name=recording.name or recording.id` and the recording's campaign. The input is not an upload, so nothing moves, renames or deletes it. `original_stem` is the stem of the recording's linked transcript when it has one (a re-transcribe replaces it in place, even after a rename), else the recording id. `title` is separate from the stem because a free-text name must never become a filename. The first run's output dir comes from `campaign_folders.ensure_folder(campaign_id)` (the root without one); a re-transcribe's comes from `locate(recording.transcript_id).dir`. A taken campaign folder refuses with `folder_taken`; an absent output root with `output_unavailable`.
 
 - The job carries `recording_id`, which is what makes the recording read as `transcribing` while it is pending or running. The folder the job writes into decides the transcript's campaign; `on_complete` links it (`link_transcript(recording.id, transcript_id)`), so the recording reads as `transcribed`. Nothing needs undoing on failure or cancellation.
@@ -1124,6 +1136,7 @@ The job page shows step pills and one bar split into equal per-step slices:
 | Local capture latency | Each track buffers `JITTER_S` (0.25 s) before it is written, so a stall shorter than that inserts no silence; a longer one pads and re-primes (counted as an underrun). On Windows a stall over `WASAPI_BUFFER_S` (0.5 s) still drops device samples (counted as a discontinuity) |
 | Playback denoise is steady-noise only | The default `denoise_filter` (high-pass + `afftdn`) removes fans, HVAC, and rumble, not chatter or keyboard clicks; DeepFilterNet is the documented manual option. Only the transcript player uses the copy, never transcription or speaker matching |
 | Live session holds the queue | `JOB_LIVE` occupies the only worker slot for the session. A job already running when a session starts delays live transcription until it finishes (the Record page warns); the preview then starts from the last minute (`MAX_BUFFER_S`), not the start of the session. The combined track and the post-Stop transcript are unaffected |
+| Live speaker names are per line | `live_speakers` gives each system-track line one name, so a line holding two voices is partly wrong, and a voice not yet matched to a profile shows "Other". Profiles are read at job start; a mid-session enrollment applies to the next session. The post-Stop transcript is unaffected |
 | Uploads keep one audio track | The original upload (video, extra audio tracks) isn't kept, only the 16 kHz mono FLAC of its first audio track. To transcribe a file again with a different track, export that track and upload it |
 | Cooperative cancellation | With `ml_worker` on (default), Stop terminates the worker child: the GPU is freed at once and the next job respawns and reloads models. With it off, or for the CLI/live recording, cancel is checked on tqdm writes only, so the GPU finishes its current batch |
 | SDK providers cancel only between calls | The Anthropic, OpenAI, and Google clients are non-streaming SDK calls, so Stop takes effect once the in-flight call returns (bounded by the SDK's own timeout), not mid-call. The Ollama/LM Studio streaming clients poll the cancel scope and stop within ~0.25 s |

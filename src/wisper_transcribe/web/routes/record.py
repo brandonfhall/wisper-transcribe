@@ -201,6 +201,10 @@ def _start_live_transcription(
             compute_type=cfg.get("compute_type", "auto"),
             language=cfg.get("language", "en"),
             mic_label=mic_label,
+            campaign_slug=recording.campaign_slug,
+            mic_profile_key=mic_profile_key,
+            hotwords=cfg.get("hotwords") or [],
+            name=recording.name,
         )
         lcm.set_live_sink(job.live_ring_buffer.push)
         return queue_busy
@@ -289,7 +293,6 @@ async def record_switch_device(request: Request):
 
 # int16 RMS -- generous headroom above real speech levels observed in
 # testing (~250-1440), just to keep a fat-fingered slider value sane.
-_MAX_NOISE_FLOOR_RMS = 5000.0
 
 
 @router.post("/api/record/live-noise-floor")
@@ -297,6 +300,9 @@ async def record_live_noise_floor(request: Request):
     """Live-update the noise floor of the running local session's JOB_LIVE
     job (Record page slider). No effect on a Discord session -- those
     don't run JOB_LIVE at all.
+
+    Takes ``{"level": 0-100}`` on the gauges' scale (``live_transcribe``'s
+    level scale); the job stores the matching int16 RMS.
     """
     lcm = get_local_capture_manager(request)
     if lcm is None or lcm.active_recording is None or lcm.active_recording.status not in ACTIVE_STATUSES:
@@ -304,25 +310,24 @@ async def record_live_noise_floor(request: Request):
 
     try:
         body = await request.json()
-        noise_floor = float(body.get("noise_floor"))
+        level = float(body.get("level"))
     except (TypeError, ValueError):
-        return JSONResponse({"detail": "noise_floor must be a number"}, status_code=400)
+        return JSONResponse({"detail": "level must be a number"}, status_code=400)
     except Exception:
         return JSONResponse({"detail": "invalid JSON body"}, status_code=400)
 
-    if not (0.0 <= noise_floor <= _MAX_NOISE_FLOOR_RMS):
-        return JSONResponse(
-            {"detail": f"noise_floor must be between 0 and {_MAX_NOISE_FLOOR_RMS:.0f}"},
-            status_code=400,
-        )
+    if not (0.0 <= level <= 100.0):  # also rejects NaN
+        return JSONResponse({"detail": "level must be between 0 and 100"}, status_code=400)
 
     queue = get_queue(request)
     job = queue.find_live_job_for_recording(lcm.active_recording.id)
     if job is None:
         return JSONResponse({"detail": "no active live transcription job"}, status_code=404)
 
-    queue.set_live_noise_floor(job.id, noise_floor)
-    return JSONResponse({"noise_floor": noise_floor})
+    from wisper_transcribe.web.live_transcribe import rms_from_level
+
+    queue.set_live_noise_floor(job.id, rms_from_level(level))
+    return JSONResponse({"level": level})
 
 
 @router.post("/record/marker")
@@ -627,6 +632,15 @@ async def record_page(request: Request) -> HTMLResponse:
     # managers' in-memory Recording), so read them fresh for the ticker.
     stored = load_recording(active_recording.id, data_dir) if active_recording else None
     active_markers = [round(m.elapsed_s, 2) for m in stored.markers] if stored else []
+    # The slider starts where the running session's floor is, so a reload
+    # mid-session doesn't show the default while the job uses another value.
+    from wisper_transcribe.web.live_transcribe import NOISE_FLOOR_LEVEL, NOISE_FLOOR_RMS, level_from_rms
+
+    noise_floor_level = NOISE_FLOOR_LEVEL
+    if active_recording is not None:
+        live_job = get_queue(request).find_live_job_for_recording(active_recording.id)
+        if live_job is not None:
+            noise_floor_level = level_from_rms(live_job.kwargs.get("noise_floor", NOISE_FLOOR_RMS))
     return templates.TemplateResponse(
         request,
         "record.html",
@@ -635,6 +649,7 @@ async def record_page(request: Request) -> HTMLResponse:
             "campaigns": campaigns,
             "active_recording": active_recording,
             "active_markers": active_markers,
+            "noise_floor_level": round(noise_floor_level),
             "discord_presets": cfg.get("discord_presets", []),
             "default_guild": cfg.get("discord_default_guild", ""),
             "default_channel": cfg.get("discord_default_channel", ""),
@@ -670,9 +685,11 @@ async def record_sse(request: Request) -> StreamingResponse:
                 if rec.source == "local":
                     lcm = get_local_capture_manager(request)
                     if lcm is not None:
+                        from wisper_transcribe.web.live_transcribe import level_from_rms
+
                         levels = lcm.get_and_reset_levels()
-                        payload["mic_rms"] = levels["mic"]
-                        payload["system_rms"] = levels["system"]
+                        payload["mic_level"] = round(level_from_rms(levels["mic"]), 1)
+                        payload["system_level"] = round(level_from_rms(levels["system"]), 1)
             yield f"data: {json.dumps(payload)}\n\n"
             await asyncio.sleep(1.0)
 
@@ -1001,18 +1018,19 @@ async def recording_enroll_html(
 def _first_transcript_stem(recording, output_dir: Path, campaign_id, request: Request) -> str:
     """The name a recording's first transcript gets in ``output_dir``.
 
-    The session name typed at Start (repaired into a valid file name), else
-    ``Recording YYYY-MM-DD HHMM`` from its local start time; then the first
-    free variant (``name (2)``, …) against existing sessions and names queued
-    jobs will write, as an upload gets. Never the recording's id.
+    The recording's name (repaired into a valid file name). A recording made
+    before unnamed sessions got a default name, or one whose name repairs to
+    nothing, uses ``default_recording_name()`` (campaign + local start date).
+    Then the first free variant (``name (2)``, …) against existing sessions
+    and names queued jobs will write, as an upload gets. Never the id.
     """
+    from wisper_transcribe.recording_manager import default_recording_name
     from wisper_transcribe.transcript_store import next_free_stem, stem_from_title
 
     stem = stem_from_title(recording.name)
     if stem is None:
-        started = recording.started_at
-        local = started.astimezone() if started is not None else datetime.now()
-        stem = f"Recording {local:%Y-%m-%d %H%M}"
+        stem = stem_from_title(default_recording_name(recording.campaign_slug, recording.started_at)) \
+            or "Recording"
     queued = request.app.state.job_queue.queued_stems(output_dir)
     return next_free_stem(output_dir, stem, campaign_id, also_taken=queued)
 

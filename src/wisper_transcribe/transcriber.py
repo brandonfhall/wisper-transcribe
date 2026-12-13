@@ -35,6 +35,17 @@ def _is_mlx_available() -> bool:
     return importlib.util.find_spec("mlx_whisper") is not None
 
 
+def hotwords_text(hotwords: Optional[list[str]]) -> Optional[str]:
+    """The hotwords list as the comma-separated string both backends take.
+
+    faster-whisper's ``hotwords`` is a ``str`` (it calls ``.strip()`` on it),
+    and the MLX path prefixes the same text to ``initial_prompt``. Blank
+    entries are dropped; an empty result is None.
+    """
+    words = [w.strip() for w in (hotwords or []) if w and w.strip()]
+    return ", ".join(words) or None
+
+
 def _transcribe_mlx(
     audio_path: Path,
     model_size: str = "medium",
@@ -70,8 +81,8 @@ def _transcribe_mlx(
 
     # Inject hotwords into initial_prompt (mlx-whisper has no native hotwords param).
     effective_prompt = initial_prompt or ""
-    if hotwords:
-        hw_prefix = ", ".join(hotwords)
+    hw_prefix = hotwords_text(hotwords)
+    if hw_prefix:
         effective_prompt = (
             f"{hw_prefix}. {effective_prompt}".strip() if effective_prompt else hw_prefix
         )
@@ -245,7 +256,7 @@ def transcribe(
         beam_size=5,
         vad_filter=vad_filter,
         initial_prompt=initial_prompt,
-        hotwords=hotwords,
+        hotwords=hotwords_text(hotwords),
         word_timestamps=True,
     )
 

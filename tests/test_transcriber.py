@@ -235,7 +235,8 @@ def test_load_model_mps_falls_back_to_cpu():
 
 
 def test_transcribe_passes_hotwords():
-    """hotwords parameter is forwarded to model.transcribe()."""
+    """hotwords reach model.transcribe() as one string: faster-whisper's
+    ``hotwords`` is a str and calls .strip() on it, so a list crashes."""
     mock_model = MagicMock()
     mock_model.transcribe.return_value = (iter([]), _make_mock_info(1.0))
 
@@ -245,7 +246,27 @@ def test_transcribe_passes_hotwords():
 
     t.transcribe(Path("fake.wav"), device="cpu", hotwords=["Kyra", "Golarion"])
     _, kwargs = mock_model.transcribe.call_args
-    assert kwargs.get("hotwords") == ["Kyra", "Golarion"]
+    assert kwargs.get("hotwords") == "Kyra, Golarion"
+
+
+def test_faster_whisper_hotwords_parameter_is_a_string():
+    """Pin the contract hotwords_text() serves: if faster-whisper ever takes a
+    list, this fails and the join can go."""
+    import inspect
+
+    from faster_whisper import WhisperModel
+
+    annotation = str(inspect.signature(WhisperModel.transcribe).parameters["hotwords"].annotation)
+    assert "str" in annotation and "List" not in annotation and "list" not in annotation
+
+
+def test_hotwords_text_joins_and_drops_blanks():
+    from wisper_transcribe.transcriber import hotwords_text
+
+    assert hotwords_text(["Kyra", " Golarion ", "", "  "]) == "Kyra, Golarion"
+    assert hotwords_text([]) is None
+    assert hotwords_text(None) is None
+    assert hotwords_text(["  "]) is None
 
 
 def test_transcribe_passes_initial_prompt():

@@ -643,7 +643,7 @@ def test_newly_enrolled_speaker_appears_for_subsequent_speakers(
 
 @patch("wisper_transcribe.audio_utils.load_wav_for_whisper")
 def test_transcribe_passes_hotwords(_mock_load):
-    """hotwords list is forwarded to model.transcribe()."""
+    """The hotwords list reaches model.transcribe() as one string (faster-whisper's type)."""
     from unittest.mock import MagicMock
     mock_model = MagicMock()
     mock_model.transcribe.return_value = (iter([]), MagicMock(duration=1.0))
@@ -654,7 +654,7 @@ def test_transcribe_passes_hotwords(_mock_load):
 
     t.transcribe(Path("fake.wav"), device="cpu", hotwords=["Kyra", "Golarion"])
     _, kwargs = mock_model.transcribe.call_args
-    assert kwargs.get("hotwords") == ["Kyra", "Golarion"]
+    assert kwargs.get("hotwords") == "Kyra, Golarion"
 
 
 @patch("wisper_transcribe.audio_utils.load_wav_for_whisper")

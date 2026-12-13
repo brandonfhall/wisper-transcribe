@@ -933,6 +933,10 @@ class JobQueue:
         language: Optional[str] = "en",
         mic_label: str = "You",
         noise_floor: Optional[float] = None,
+        campaign_slug: Optional[str] = None,
+        mic_profile_key: str = "",
+        hotwords: Optional[list[str]] = None,
+        name: Optional[str] = None,
     ) -> Job:
         """Enqueue a JOB_LIVE job for a just-started local capture session.
 
@@ -940,6 +944,10 @@ class JobQueue:
         session.
 
         ``mic_label`` replaces "You" on mic-dominant lines ("This is me").
+        ``campaign_slug`` scopes live speaker names to that campaign's roster;
+        ``mic_profile_key`` (the "This is me" profile) is never offered as a
+        system-track voice. ``hotwords`` is the configured vocabulary, read
+        once at session start.
         ``noise_floor`` (default ``NOISE_FLOOR_RMS``) seeds
         ``job.kwargs["noise_floor"]``, which ``set_live_noise_floor()`` can change
         while the job runs; the loop re-reads it every chunk.
@@ -961,8 +969,11 @@ class JobQueue:
                 "compute_type": compute_type, "language": language,
                 "mic_label": mic_label,
                 "noise_floor": noise_floor if noise_floor is not None else NOISE_FLOOR_RMS,
+                "campaign_slug": campaign_slug,
+                "mic_profile_key": mic_profile_key,
+                "hotwords": list(hotwords or []),
             },
-            name=f"Live: {recording_id[:8]}",
+            name=f"Live: {name or recording_id[:8]}",
             job_type=JOB_LIVE,
             live_recording_id=recording_id,
             live_ring_buffer=LiveRingBuffer(),
@@ -1891,6 +1902,8 @@ class JobQueue:
         """
         from pathlib import Path
 
+        from wisper_transcribe.config import get_device
+        from wisper_transcribe.web.live_speakers import build_labeler
         from wisper_transcribe.web.live_transcribe import NOISE_FLOOR_RMS, run_live_loop
 
         def _on_line(line) -> None:
@@ -1913,6 +1926,14 @@ class JobQueue:
                         "# Live transcript\n\n", encoding="utf-8"
                     )
 
+            device = job.kwargs.get("device", "auto")
+            labeler = build_labeler(
+                job.kwargs.get("campaign_slug"),
+                job.kwargs.get("mic_profile_key", ""),
+                get_device() if device == "auto" else device,
+                on_warning=job.append_log,
+            )
+
             run_live_loop(
                 job.live_ring_buffer,
                 job.live_stop_event,
@@ -1924,6 +1945,8 @@ class JobQueue:
                 mic_label=job.kwargs.get("mic_label", "You"),
                 get_noise_floor=lambda: job.kwargs.get("noise_floor", NOISE_FLOOR_RMS),
                 on_warning=job.append_log,
+                labeler=labeler,
+                hotwords=job.kwargs.get("hotwords") or None,
             )
             job.status = COMPLETED
         except Exception:
