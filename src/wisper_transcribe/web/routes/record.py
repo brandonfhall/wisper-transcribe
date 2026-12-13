@@ -19,6 +19,7 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from wisper_transcribe.campaign_manager import load_campaigns
+from wisper_transcribe.vocabulary import hotwords_for
 from wisper_transcribe.config import get_data_dir, load_config, save_config
 from wisper_transcribe.recording_manager import (
     _validate_recording_id,
@@ -206,7 +207,7 @@ def _start_live_transcription(
             mic_label=mic_label,
             campaign_slug=recording.campaign_slug,
             mic_profile_key=mic_profile_key,
-            hotwords=cfg.get("hotwords") or [],
+            hotwords=hotwords_for(recording.campaign_slug, config=cfg),
             name=recording.name,
         )
         lcm.set_live_sink(job.live_ring_buffer.push)
@@ -257,7 +258,7 @@ def _start_discord_live_transcription(request: Request, bm, recording, data_dir:
             compute_type=cfg.get("compute_type", "auto"),
             language=cfg.get("language", "en"),
             campaign_slug=recording.campaign_slug,
-            hotwords=cfg.get("hotwords") or [],
+            hotwords=hotwords_for(recording.campaign_slug, config=cfg),
             name=recording.name,
             ring_buffer=DiscordLiveBuffer(name_for),
         )

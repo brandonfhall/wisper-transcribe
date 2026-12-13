@@ -84,13 +84,15 @@ Zeldris
 Korvosa
 ```
 
-To apply hotwords to every future transcription automatically, save them to config:
+Better, keep them with the campaign: on the Campaign page, put names and places in the **Vocabulary** box and each player's character in their **Character** field. Every transcription in that campaign, its live preview, and Refine use them.
+
+To apply terms to every transcription in any campaign, save them to config (or the Config page's vocabulary field):
 
 ```bash
 wisper config set hotwords "Kyra, Golarion, Zeldris, Korvosa"
 ```
 
-The `--vocab-file` flag takes precedence over the stored config when both are present.
+All sources are combined: `--vocab-file` terms, then the campaign's, then the config list. Duplicates keep the first spelling.
 
 ---
 

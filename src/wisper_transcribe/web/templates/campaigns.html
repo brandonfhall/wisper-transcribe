@@ -75,6 +75,8 @@
 <div style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">A Discord user ID is a number; copy it with Developer Mode on.</div>
 {% elif request.query_params.get('error') == 'unknown_profile' %}
 <div style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">Choose a speaker to add.</div>
+{% elif request.query_params.get('error') == 'too_long' %}
+<div style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">That's too long to save. Keep the vocabulary to names and places you hear in sessions.</div>
 {% elif request.query_params.get('error') == 'submit_failed' %}
 <div style="padding:12px 14px 0;color:var(--color-signal-amber);font-size:12.5px">The job could not be queued, so nothing was started. Try again.</div>
 {% endif %}
@@ -349,6 +351,12 @@
             <div style="flex:1">
               <div style="font-family:var(--font-serif);font-size:14px;color:var(--color-paper)">{{ p.name or member_key }}</div>
               <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint);letter-spacing:0.1em;margin-top:2px">{{ (p.role or '') | upper }}</div>
+              {%- set m = active_campaign.members[member_key] %}
+              <form method="post" action="/campaigns/{{ slug }}/members/{{ member_key | urlencode }}/character" data-testid="member-character" style="display:flex;gap:6px;margin-top:6px">
+                <input type="text" name="character" value="{{ m.character }}" placeholder="Character name" maxlength="200" aria-label="Character played by {{ p.name or member_key }}"
+                       style="flex:1;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:7px 10px;border-radius:5px;font-size:12px;font-family:var(--font-sans);padding:4px 8px;font-size:11.5px"/>
+                <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+              </form>
             </div>
             <form method="post" action="/campaigns/{{ slug }}/members/{{ member_key | urlencode }}/remove" style="display:inline">
               <button type="submit" style="background:none;border:none;color:var(--color-signal-rose);font-size:11.5px;cursor:pointer;padding:0">remove</button>
@@ -370,7 +378,25 @@
               <option value="{{ key }}">{{ p.name or key }}</option>
               {% endfor %}
             </select>
+            <input type="text" name="character" placeholder="Character (optional)" maxlength="200"
+                   style="width:150px;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:7px 10px;border-radius:5px;font-size:12px;font-family:var(--font-sans)"/>
             <button type="submit" class="btn btn-secondary btn-sm">Add</button>
+          </form>
+        </div>
+
+        <!-- Vocabulary -->
+        <div id="vocabulary" style="margin-bottom:24px">
+          <div class="mono-kicker" style="margin-bottom:6px">Vocabulary</div>
+          <div style="font-size:12px;color:var(--color-paper-faint);margin-bottom:8px;line-height:1.5">
+            Names and places Whisper should spell your way, one per line. Used when transcribing this campaign's sessions and in the live preview, along with the characters above and your global vocabulary on the Config page. Keep it to words you actually hear: Whisper only reads the first couple of hundred words.
+          </div>
+          {% if request.query_params.get('vocabulary') == 'saved' %}
+          <div data-testid="vocabulary-saved" style="font-size:12px;color:var(--color-signal-green);margin-bottom:6px">Saved. It applies to the next transcription.</div>
+          {% endif %}
+          <form method="post" action="/campaigns/{{ slug }}/vocabulary">
+            <textarea name="vocabulary" rows="6" data-testid="campaign-vocabulary" placeholder="Ryll&#10;Golarion&#10;Korvosa"
+                      style="width:100%;box-sizing:border-box;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:7px 10px;border-radius:5px;font-size:12px;font-family:var(--font-sans);font-family:var(--font-mono);resize:vertical">{{ active_campaign.vocabulary }}</textarea>
+            <button type="submit" class="btn btn-secondary btn-sm" style="margin-top:6px">Save vocabulary</button>
           </form>
         </div>
 

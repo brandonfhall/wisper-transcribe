@@ -79,6 +79,7 @@ class Campaign:
     id: int = 0
     folder: str = ""                                  # folder name under the output root
     transcript_ids: list = field(default_factory=list)  # list[int], same order as transcripts
+    vocabulary: str = ""                              # one term per line; see vocabulary.py
 
 
 # ---------------------------------------------------------------------------

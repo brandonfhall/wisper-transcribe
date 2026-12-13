@@ -22,6 +22,8 @@ from wisper_transcribe.campaign_manager import (
     load_campaigns,
     remove_member,
     reorder_campaign_transcript,
+    set_campaign_vocabulary,
+    set_member_character,
 )
 from wisper_transcribe.speaker_manager import load_profiles
 from wisper_transcribe.web._responses import error_redirect, invalid_input_response
@@ -543,6 +545,62 @@ async def campaign_bind_discord_id(
         )
 
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
+
+
+@router.post("/{slug}/members/{profile_key}/character", response_class=HTMLResponse)
+async def campaign_set_member_character(
+    request: Request,
+    slug: str,
+    profile_key: str,
+    character: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    """Set (or clear) a member's character name; it joins the campaign's vocabulary."""
+    safe_slug = _validate_campaign_slug(slug)
+    if safe_slug is None:
+        return invalid_input_response("Invalid campaign slug")
+
+    clean_key = _validate_profile_key(profile_key)
+    if clean_key is None:
+        return invalid_input_response("Invalid profile key")
+
+    campaign = load_campaigns().get(safe_slug)
+    if campaign is None:
+        return error_redirect("/campaigns", "not_found")
+
+    if len(character) > 200:
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=too_long", status_code=303)
+
+    try:
+        set_member_character(safe_slug, clean_key, character)
+    except KeyError:
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=not_found", status_code=303)
+
+    return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
+
+
+@router.post("/{slug}/vocabulary", response_class=HTMLResponse)
+async def campaign_set_vocabulary(
+    request: Request,
+    slug: str,
+    vocabulary: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    """Save the campaign's vocabulary (one term per line, or comma-separated)."""
+    safe_slug = _validate_campaign_slug(slug)
+    if safe_slug is None:
+        return invalid_input_response("Invalid campaign slug")
+
+    campaign = load_campaigns().get(safe_slug)
+    if campaign is None:
+        return error_redirect("/campaigns", "not_found")
+
+    try:
+        set_campaign_vocabulary(safe_slug, vocabulary)
+    except KeyError:
+        return error_redirect("/campaigns", "not_found")
+    except CampaignError:
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=too_long", status_code=303)
+
+    return RedirectResponse(url=f"/campaigns/{campaign.slug}?vocabulary=saved", status_code=303)
 
 
 @router.post("/{slug}/transcripts/remove", response_class=HTMLResponse)

@@ -880,7 +880,13 @@ def test_enroll_speaker_atomic_under_concurrent_calls(tmp_path):
     is invoked; `segments=[]` skips the ffmpeg reference-clip step."""
     import threading
 
+    from wisper_transcribe import db
     from wisper_transcribe.speaker_manager import enroll_speaker, load_profiles
+
+    # Migrate once first: this test is about concurrent enrollment writes, and
+    # 20 threads racing the first-ever migration of a fresh database can
+    # outwait the busy timeout on a slow runner ("database is locked").
+    db.migrate(tmp_path)
 
     n = 20
 

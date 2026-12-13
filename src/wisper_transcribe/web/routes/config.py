@@ -27,6 +27,7 @@ _CONFIG_FIELDS = [
     ("language",            "str",   "Default language code (e.g. en, fr) or auto", None),
     ("device",              "str",   "Compute device", ["auto", "cpu", "cuda", "mps"]),
     ("compute_type",        "str",   "CTranslate2 quantization", ["auto", "float16", "int8_float16", "int8", "float32"]),
+    ("hotwords",            "list",  "Vocabulary for every transcription (comma-separated names and places)", None),
     ("vad_filter",          "bool",  "Voice activity detection (skip silence)", None),
     ("timestamps",          "bool",  "Include timestamps in output", None),
     ("similarity_threshold","float", "Speaker matching similarity threshold (0–1)", None),
@@ -361,6 +362,9 @@ def _apply_fields(config: dict, form, fields) -> None:
                 config[key] = float(raw)
             except ValueError:
                 pass
+        elif type_ == "list":
+            from wisper_transcribe.vocabulary import parse_terms
+            config[key] = parse_terms(raw)
         elif type_ == "secret":
             # Never overwrite an existing secret with an empty submission
             if raw:

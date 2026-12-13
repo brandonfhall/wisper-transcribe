@@ -35,7 +35,7 @@ Stored in `config.toml`. View with `wisper config show`, change with `wisper con
 | `similarity_threshold` | `0.55` | Minimum voice-embedding similarity to match an enrolled speaker. A saved `0.65` (the old default, from the previous speaker model) is read as `0.55`; to keep a stricter value, set something other than exactly `0.65` |
 | `min_speakers` / `max_speakers` | `2` / `8` | Diarizer range when no speaker count is given |
 | `hf_token` | — | HuggingFace token (env `HF_TOKEN` takes precedence) |
-| `hotwords` | `[]` | Custom vocabulary (names, places) fed to Whisper as a prompt, in Transcribe jobs and the live recording preview |
+| `hotwords` | `[]` | Global vocabulary (names, places) fed to Whisper as a prompt, in Transcribe jobs, the live recording preview, and Refine. Merged with the campaign's vocabulary and character names; also editable on the Config page |
 | `use_mlx` | `auto` | Apple Silicon: `auto` uses MLX Whisper when installed, `true` requires it, `false` always uses faster-whisper |
 | `forced_alignment` | `auto` | Re-time Whisper's words against the audio before speaker assignment, so words at speaker changes land with the right person. `auto` = on when diarizing on a GPU (CUDA or Apple Silicon), off on CPU; `true` / `false` force it. Never runs with `--no-diarize`. `--forced-align/--no-forced-align` overrides. |
 | `parallel_stages` | `false` | Run transcription and diarization concurrently in two subprocesses. Uses more memory; benchmark before enabling. Ignored while the web job queue delegates to the ML worker (`ml_worker`). |
