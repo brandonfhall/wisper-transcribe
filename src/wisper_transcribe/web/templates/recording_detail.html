@@ -166,7 +166,7 @@
 
       <!-- Live transcript: SSE while recording; static draft once stopped
            and not yet transcribed. -->
-      {% if recording.source == 'local' and recording.status in ('recording', 'degraded') %}
+      {% if recording.status in ('recording', 'degraded') %}
       <div style="margin-bottom:28px">
         <div class="section-head">
           <div class="section-head-left"><span class="section-kicker">Live · near-real-time</span><h2 class="section-title">Transcript</h2></div>
@@ -296,7 +296,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-{% if recording.source == 'local' and recording.status in ('recording', 'degraded') %}
+{% if recording.status in ('recording', 'degraded') %}
 <script>
 // Live transcript pane via wisperConnectLiveStream.
 // Wait for DOMContentLoaded: deferred app.js runs after inline scripts.

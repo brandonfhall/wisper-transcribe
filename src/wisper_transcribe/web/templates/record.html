@@ -688,9 +688,9 @@
   });
 })();
 </script>
-{% if active_recording.source == 'local' %}
+{% if active_recording %}
 <script>
-// Live-transcript ticker (local sessions) via wisperConnectLiveStream.
+// Live-transcript ticker (local and Discord sessions) via wisperConnectLiveStream.
 // Wait for DOMContentLoaded: deferred app.js runs after inline scripts.
 (function(){
   function fmtElapsed(s) {

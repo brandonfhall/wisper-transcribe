@@ -295,6 +295,7 @@ def commit_and_transcribe(
     noise_floor: float = NOISE_FLOOR_RMS,
     labeler: Optional["LiveSpeakerLabeler"] = None,
     hotwords: Optional[list[str]] = None,
+    attribute: Optional[Callable[[int, int, float], Optional[str]]] = None,
 ) -> list[LiveLine]:
     """Transcribe one committed chunk, attributing each resulting whisper
     segment to a LiveLine. A chunk can yield zero, one, or several lines
@@ -303,6 +304,10 @@ def commit_and_transcribe(
 
     With a ``labeler``, a line attributed to ``other_label`` is renamed to the
     enrolled profile its system-track voice matches, if any.
+
+    ``attribute(start_sample, end_sample, noise_floor)`` replaces track-RMS
+    attribution for sources without mic/system tracks (a Discord session's
+    ``DiscordLiveBuffer.attribute``); None from it drops the line.
     """
     mixed_i16 = np.frombuffer(mixed_bytes, dtype="<i2")
     if len(mixed_i16) == 0:
@@ -323,6 +328,13 @@ def commit_and_transcribe(
     for seg in segments:
         start_sample = max(0, int(seg.start * RATE))
         end_sample = min(len(mic_i16), int(seg.end * RATE))
+        if attribute is not None:
+            speaker = attribute(max(0, int(seg.start * RATE)), int(seg.end * RATE), noise_floor)
+            if speaker is None:
+                continue
+            lines.append(LiveLine(speaker=speaker, text=seg.text,
+                                  start_s=chunk_start_s + seg.start, end_s=chunk_start_s + seg.end))
+            continue
         mic_span = mic_i16[start_sample:end_sample]
         system_span = system_i16[start_sample:end_sample]
         speaker = attribute_speaker(
@@ -365,6 +377,7 @@ def run_live_loop(
     on_warning: Optional[Callable[[str], None]] = None,
     labeler: Optional["LiveSpeakerLabeler"] = None,
     hotwords: Optional[list[str]] = None,
+    attribute: Optional[Callable[[int, int, float], Optional[str]]] = None,
 ) -> None:
     """Commit and transcribe chunks from the ring buffer until ``stop_event`` is set.
 
@@ -382,7 +395,8 @@ def run_live_loop(
     ``get_noise_floor`` is read every iteration so the Record page slider
     applies to the next chunk.
 
-    ``labeler`` (optional) names "Other" lines; see ``commit_and_transcribe``.
+    ``labeler`` (optional) names "Other" lines and ``attribute`` replaces
+    track attribution; see ``commit_and_transcribe``.
     """
     while not stop_event.is_set():
         mic, system, mixed, elapsed_s = ring_buffer.snapshot()
@@ -402,6 +416,7 @@ def run_live_loop(
                 model_size=model_size, device=device, compute_type=compute_type,
                 language=language, initial_prompt=initial_prompt, mic_label=mic_label,
                 noise_floor=get_noise_floor(), labeler=labeler, hotwords=hotwords,
+                attribute=attribute,
             )
         except Exception:
             log.warning("Live transcription chunk failed; skipping", exc_info=True)

@@ -80,7 +80,8 @@ src/wisper_transcribe/
     ├── audio_writer.py  SegmentedWavWriter, resampling helpers, WAV concatenation
     ├── discord_bot.py   BotManager: Discord recording sessions via the JDA sidecar
     ├── local_capture.py LocalCaptureManager: local mic + system-audio recording (jitter buffer, soft limiter, discontinuity counters)
-    ├── live_transcribe.py Near-real-time transcription for local sessions
+    ├── live_transcribe.py Near-real-time transcription for local and Discord sessions
+    ├── discord_live.py  DiscordLiveBuffer: live-preview buffer that names lines by Discord user
     ├── live_speakers.py Best-effort profile names for live system-track lines (voice pool + profile match)
     ├── _responses.py    Shared 400 / error-redirect helpers
     └── routes/
@@ -505,7 +506,7 @@ All user data lives in the OS user data dir unless `WISPER_DATA_DIR` is set. `co
 │       ├── per-user/<track>/NNNN.wav  60 s segments per Discord user id, or `mic` / `system`; kept only until the combined track is verified (see Recording layer)
 │       ├── combined/NNNN.wav        60 s segments of the mixed track; kept only until the combined track is verified
 │       ├── combined.flac            concatenated at session end; the recording's only lasting audio (a legacy capture left combined.wav, still read)
-│       └── live_transcript.md       live draft (local sessions)
+│       └── live_transcript.md       live draft
 └── output/                          transcripts (default output root; see below)
 ```
 
@@ -865,6 +866,14 @@ Two managers write the same on-disk layout: `BotManager` (Discord, via a Java si
 - `initial_prompt` is never chained from previous output; chaining causes repetition loops. The configured `hotwords` are passed on every chunk (read once at session start); they are fixed text, so they can't loop.
 - Per-chunk errors go to `on_warning` (the job log) and don't end the loop.
 - No pyannote diarization here: the post-session Transcribe pass is the authoritative transcript.
+- An optional `attribute(start_sample, end_sample, noise_floor)` callback replaces track-RMS attribution for a buffer without mic/system tracks (Discord); it returns a name, or None to drop the line.
+
+### Discord live preview (`web/discord_live.py`)
+- The JDA sidecar sends the pre-mixed `__mixed__` track plus a stream per speaking user. `BotManager.set_live_sink(sink, on_end)` taps both after downsampling: mixed frames go to `push_mixed()`, per-user frames to `note_user_frame()` (after the speaker binding, so the name lookup sees it). A sink that raises is detached, never the session.
+- `DiscordLiveBuffer` implements the ring-buffer interface `run_live_loop` uses (`snapshot`/`drop_prefix`/`len`). It keeps the mixed PCM, and per mixed frame (a ~20 ms slot) the peak RMS of each user's frames since the previous mixed frame. Per-user audio isn't kept: it arrives only while someone speaks and isn't sample-aligned with the mix.
+- `attribute()` sums each user's slot energies (those at or above the noise floor) over the line's span from the last snapshot; the highest total wins, ties to the smaller id. Nobody above the floor drops the line. Lines show the bound profile's display name, else `Speaker N` by first appearance.
+- `_start_discord_live_transcription()` (record routes) submits `JOB_LIVE` with a `DiscordLiveBuffer` as `ring_buffer`; `_run_live_job` skips `build_labeler()` when the buffer has `attribute`. `_finalise()` (and the no-token exit) calls `_end_live()`, which detaches the sink and stops the job once, whether the user pressed Stop or the session ended on its own.
+- The noise-floor slider is local-only (`/api/record/live-noise-floor` reads the local session), so a Discord preview uses the default `NOISE_FLOOR_RMS`.
 
 ### Live speaker names (`web/live_speakers.py`)
 - OS loopback is already mixed, so RMS attribution can only say "Other" for the system track. `LiveSpeakerLabeler.label()` names those lines: it embeds the line's **system-track** span (WeSpeaker, in memory, no temp file), adds it to a per-session `VoicePool` (joins the closest running-mean centroid at cosine ≥ `POOL_THRESHOLD`, else opens a new voice), then runs `assign_labels` over every centroid against the candidate profiles at `MATCH_THRESHOLD`. Each profile names at most one voice; an unmatched voice keeps "Other". Mic lines are never embedded.
@@ -880,7 +889,7 @@ Two managers write the same on-disk layout: `BotManager` (Discord, via a Java si
 - `GET /api/record/status` — `{"active": false}` or the active recording + `"active": true`; backs the global banner.
 - `GET /api/record/devices`, `POST /api/record/start-local` / `stop-local` — device ids are held in memory, never stored.
 - `POST /api/record/switch-device` — `track` (`mic`/`system`) + `device_id` (must be in that track's enumeration) restarts one local track on a new device; a Discord session and an unknown device are generic 400s.
-- `POST /api/record/start` / `stop` — Discord sessions.
+- `POST /api/record/start` / `stop` — Discord sessions. Start also submits the live preview job; the response's `live_transcript_delayed` is true when another job holds the queue.
 - `GET /api/record/channels` — guilds and voice channels the bot can see; fills the Record page's guild/voice-channel picker, with raw-ID entry as a fallback when it errors (`no_token`/`invalid_token`/`fetch_failed`).
 - `POST /api/record/live-noise-floor` — `{"level": 0–100}`; updates the running `JOB_LIVE` job's noise floor (stored as int16 RMS).
 - `/api/recordings/*` (list, detail, transcribe, delete) back `wisper record list/show/transcribe/delete`. `_recording_to_dict()` never includes filesystem paths.
@@ -983,7 +992,7 @@ Job types:
 - **`JOB_LIVE`** — open-ended; runs `run_live_loop()` until `stop_live()` sets `live_stop_event`, which is normal completion, not cancellation. It holds the only worker slot for the whole session. Lines go to `job.live_lines` and `recordings/<id>/live_transcript.md`.
   - `noise_floor` lives in `job.kwargs` and can be changed while running (`set_live_noise_floor()`).
   - `find_live_job_for_recording()` scans pending/running jobs instead of storing the job id on the recording.
-  - If `live_stop_event` is already set when the worker reaches a `JOB_LIVE` job (the session ended while it waited behind another job), the job fails with "Live transcript never started — the job queue was busy for the whole session". `_start_live_transcription()` also warns up front (`?error=live_delayed`) when another job is active.
+  - If `live_stop_event` is already set when the worker reaches a `JOB_LIVE` job (the session ended while it waited behind another job), the job fails with "Live transcript never started — the job queue was busy for the whole session". `_start_live_transcription()` and `_start_discord_live_transcription()` also warn up front (`?error=live_delayed`) when another job is active.
   - `stop_all_live()` runs on shutdown before `job_queue.stop()`: a running `to_thread` can't be cancelled, and an unstopped live thread would block exit.
   - The generic cancel button routes `JOB_LIVE` through `_stop_live_transcription()` (clear the sink, then `stop_live()`); the normal cancel event is never checked by the live loop.
 
@@ -1137,6 +1146,7 @@ The job page shows step pills and one bar split into equal per-step slices:
 | Playback denoise is steady-noise only | The default `denoise_filter` (high-pass + `afftdn`) removes fans, HVAC, and rumble, not chatter or keyboard clicks; DeepFilterNet is the documented manual option. Only the transcript player uses the copy, never transcription or speaker matching |
 | Live session holds the queue | `JOB_LIVE` occupies the only worker slot for the session. A job already running when a session starts delays live transcription until it finishes (the Record page warns); the preview then starts from the last minute (`MAX_BUFFER_S`), not the start of the session. The combined track and the post-Stop transcript are unaffected |
 | Live speaker names are per line | `live_speakers` gives each system-track line one name, so a line holding two voices is partly wrong, and a voice not yet matched to a profile shows "Other". Profiles are read at job start; a mid-session enrollment applies to the next session. The post-Stop transcript is unaffected |
+| Discord live preview is per line, default floor | Each line gets the one Discord user loudest over its span, so crosstalk can put a line under the wrong name. It always uses the default noise floor (the slider is local-only). The post-Stop transcript is unaffected |
 | Uploads keep one audio track | The original upload (video, extra audio tracks) isn't kept, only the 16 kHz mono FLAC of its first audio track. To transcribe a file again with a different track, export that track and upload it |
 | Cooperative cancellation | With `ml_worker` on (default), Stop terminates the worker child: the GPU is freed at once and the next job respawns and reloads models. With it off, or for the CLI/live recording, cancel is checked on tqdm writes only, so the GPU finishes its current batch |
 | SDK providers cancel only between calls | The Anthropic, OpenAI, and Google clients are non-streaming SDK calls, so Stop takes effect once the in-flight call returns (bounded by the SDK's own timeout), not mid-call. The Ollama/LM Studio streaming clients poll the cancel scope and stop within ~0.25 s |

@@ -587,3 +587,61 @@ def test_the_capture_time_bind_never_trims():
     trims = [n for n, line in enumerate(lines) if "trim_recording_audio" in line]
     assert binds and trims
     assert all(abs(t - b) > 20 for t in trims for b in binds)
+
+
+# ---------------------------------------------------------------------------
+# Live preview sink
+# ---------------------------------------------------------------------------
+
+class _RecordingSink:
+    def __init__(self, fail=False):
+        self.mixed, self.users, self.fail = 0, [], fail
+
+    def push_mixed(self, pcm):
+        if self.fail:
+            raise RuntimeError("sink broke")
+        self.mixed += 1
+
+    def note_user_frame(self, uid, pcm):
+        self.users.append(uid)
+
+
+async def test_live_sink_gets_mixed_and_user_frames_and_ends_with_the_session(tmp_path):
+    frames = [("U1", make_pcm_frame()), ("__mixed__", make_pcm_frame())] * 3
+    bm = BotManager(data_dir=tmp_path, audio_source_factory=scripted_source(frames))
+    bm.start()
+    await bm.start_session(None, "VC1", "G1")
+    sink, ended = _RecordingSink(), []
+    bm.set_live_sink(sink, on_end=lambda: ended.append(True))
+    await asyncio.wait_for(bm._task, timeout=5)
+    assert sink.mixed == 3 and sink.users == ["U1"] * 3
+    assert ended == [True]           # finalise told the live job to stop
+    assert bm._live_sink is None
+    await bm.stop()
+
+
+async def test_a_failing_live_sink_is_detached_and_recording_continues(tmp_path):
+    frames = [("__mixed__", make_pcm_frame())] * 5
+    bm = BotManager(data_dir=tmp_path, audio_source_factory=scripted_source(frames))
+    bm.start()
+    rec = await bm.start_session(None, "VC1", "G1")
+    bm.set_live_sink(_RecordingSink(fail=True))
+    await asyncio.wait_for(bm._task, timeout=5)
+    assert bm._live_sink is None
+    assert load_recordings(tmp_path)[rec.id].status == "completed"
+    await bm.stop()
+
+
+async def test_live_job_ends_when_the_session_aborts_without_a_token(tmp_path, monkeypatch):
+    """The no-token path returns before _finalise; the live job must still end."""
+    from wisper_transcribe.web import discord_bot
+
+    monkeypatch.setattr(BotManager, "_resolve_discord_token", lambda self, rec: None)
+    bm = BotManager(data_dir=tmp_path, audio_source_factory=discord_bot._unix_socket_source)
+    bm.start()
+    await bm.start_session(None, "VC1", "G1")
+    ended = []
+    bm.set_live_sink(_RecordingSink(), on_end=lambda: ended.append(True))
+    await asyncio.wait_for(bm._task, timeout=5)
+    assert ended == [True]
+    await bm.stop()

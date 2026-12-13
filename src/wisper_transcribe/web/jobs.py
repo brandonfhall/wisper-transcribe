@@ -937,6 +937,7 @@ class JobQueue:
         mic_profile_key: str = "",
         hotwords: Optional[list[str]] = None,
         name: Optional[str] = None,
+        ring_buffer=None,
     ) -> Job:
         """Enqueue a JOB_LIVE job for a just-started local capture session.
 
@@ -947,7 +948,9 @@ class JobQueue:
         ``campaign_slug`` scopes live speaker names to that campaign's roster;
         ``mic_profile_key`` (the "This is me" profile) is never offered as a
         system-track voice. ``hotwords`` is the configured vocabulary, read
-        once at session start.
+        once at session start. ``ring_buffer`` defaults to a local session's
+        ``LiveRingBuffer``; a Discord session passes a ``DiscordLiveBuffer``,
+        whose ``attribute()`` names lines by Discord user.
         ``noise_floor`` (default ``NOISE_FLOOR_RMS``) seeds
         ``job.kwargs["noise_floor"]``, which ``set_live_noise_floor()`` can change
         while the job runs; the loop re-reads it every chunk.
@@ -976,7 +979,7 @@ class JobQueue:
             name=f"Live: {name or recording_id[:8]}",
             job_type=JOB_LIVE,
             live_recording_id=recording_id,
-            live_ring_buffer=LiveRingBuffer(),
+            live_ring_buffer=ring_buffer if ring_buffer is not None else LiveRingBuffer(),
             live_output_path=output_path,
         )
         self._enqueue(job)
@@ -1926,13 +1929,18 @@ class JobQueue:
                         "# Live transcript\n\n", encoding="utf-8"
                     )
 
-            device = job.kwargs.get("device", "auto")
-            labeler = build_labeler(
-                job.kwargs.get("campaign_slug"),
-                job.kwargs.get("mic_profile_key", ""),
-                get_device() if device == "auto" else device,
-                on_warning=job.append_log,
-            )
+            # A Discord buffer names lines by user; voice matching is for the
+            # local system track only.
+            attribute = getattr(job.live_ring_buffer, "attribute", None)
+            labeler = None
+            if attribute is None:
+                device = job.kwargs.get("device", "auto")
+                labeler = build_labeler(
+                    job.kwargs.get("campaign_slug"),
+                    job.kwargs.get("mic_profile_key", ""),
+                    get_device() if device == "auto" else device,
+                    on_warning=job.append_log,
+                )
 
             run_live_loop(
                 job.live_ring_buffer,
@@ -1947,6 +1955,7 @@ class JobQueue:
                 on_warning=job.append_log,
                 labeler=labeler,
                 hotwords=job.kwargs.get("hotwords") or None,
+                attribute=attribute,
             )
             job.status = COMPLETED
         except Exception:

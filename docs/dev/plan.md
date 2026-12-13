@@ -29,12 +29,12 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 ## Manual verification owed
 
 - **Live recording edge cases:** `live-audio-test-plan.md` — device switching, live-ticker edge cases, the Discord channel picker, the busy-queue notice.
-- **Live Discord acceptance test.** The recording pipeline (WAV segments, `__mixed__` combined track, `combined_path` hand-off) is covered by synthesized-PCM tests, but the JDA → socket → Python path needs one real session: record a few minutes with 2+ speakers, play the per-user WAVs before binding any speaker (a bound user's track is deleted when the session ends or on binding), and run Transcribe.
+- **Live Discord acceptance test.** The recording pipeline (WAV segments, `__mixed__` combined track, `combined_path` hand-off) is covered by synthesized-PCM tests, but the JDA → socket → Python path needs one real session: record a few minutes with 2+ speakers, play the per-user WAVs before binding any speaker (a bound user's track is deleted when the session ends or on binding), and run Transcribe. While it records, check that the live preview names each line after the Discord user speaking (bound users by profile name, others `Speaker N`).
 - **GPU Docker image on an NVIDIA host.** The "Docker Build" workflow is disabled on GitHub, and the GPU image can only be built (not run) without NVIDIA hardware. Confirm a diarized job on the GPU image downloads the alignment model into `./cache/` and logs "Aligned words".
 - **SQLite storage in a browser and on real capture** (automated coverage: `test_e2e.py`, `test_schema.py`). With `WISPER_DATA_DIR` pointing at a copy of real data:
   - Journal: the stale-journal notice (move a folded session to another campaign) on the Campaign and Journal pages; **Rebuild journal** vs **Rebuild from transcripts** confirmations and their call counts; journal **Download** includes `journaled_sessions`.
   - Job history page, filters, paging, and a historical job's page after a restart.
-  - Recording end to end: record a few minutes, local and Discord. Add markers, including two in quick succession, and edit the notes mid-session, then stop. After stop, only `combined.flac` and (local) `live_transcript.md` remain; Discord also keeps unbound users' `per-user/<uid>/`. Transcribe it, play it back, and jump to a marker.
+  - Recording end to end: record a few minutes, local and Discord. Add markers, including two in quick succession, and edit the notes mid-session, then stop. After stop, only `combined.flac` and `live_transcript.md` remain; Discord also keeps unbound users' `per-user/<uid>/`. Transcribe it, play it back, and jump to a marker.
   - Search: edit a transcript in Obsidian while the server runs and search for the new words (the result shows "changed — reindexing", then matches after a reload).
 - **macOS loopback.** Record page on a Mac with BlackHole installed: BlackHole appears under System Audio and captures audio.
 - **Shipped 2026-10-06, verified only by automated tests** — steps in `live-audio-test-plan.md`:
@@ -79,13 +79,6 @@ Design in `architecture.md`. Open items:
 ---
 
 ## Live recording — feature requests
-
-### Live preview for Discord sessions (next)
-
-Discord sessions have no live preview today (`JOB_LIVE` is local-only). Each Discord user arrives on their own track, so a live preview could name speakers exactly, with no voice matching:
-- Feed the `__mixed__` track into a `LiveRingBuffer` the way `LocalCaptureManager.set_live_sink()` does, and start `JOB_LIVE` for Discord recordings too.
-- Generalize `attribute_speaker()` from two tracks to N per-user tracks: the loudest uid over the line's span wins, shown as its bound profile name, else the Discord display name.
-- Keep the post-Stop Transcribe pass authoritative, as for local sessions.
 
 ### Live speaker names: validation still owed
 

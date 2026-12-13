@@ -263,6 +263,11 @@ class BotManager:
         self._combined_segment_started_at: Optional[datetime] = None
         self._stop_event = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
+        # Live preview (web/discord_live.py): a DiscordLiveBuffer fed from
+        # _route_frame, and a callback that ends its JOB_LIVE job when the
+        # session finishes on its own.
+        self._live_sink = None
+        self._live_on_end: Optional[Callable[[], None]] = None
 
     # ------------------------------------------------------------------
     # Lifecycle (mirrors JobQueue)
@@ -289,6 +294,40 @@ class BotManager:
     @property
     def active_recording(self) -> Optional[Recording]:
         return self._active_recording
+
+    def set_live_sink(self, sink, on_end: Optional[Callable[[], None]] = None) -> None:
+        """Tap frames for the live preview, or detach with ``None``.
+
+        ``sink`` gets ``push_mixed(pcm)`` for each mixed frame and
+        ``note_user_frame(user_id, pcm)`` for each per-user frame (16 kHz mono).
+        A sink that raises is detached, never the session. ``on_end`` runs
+        once when the session finalises, so the live job can't outlive it.
+        """
+        self._live_sink = sink
+        self._live_on_end = on_end if sink is not None else None
+
+    def _end_live(self) -> None:
+        """Detach the live sink and run its ``on_end`` once."""
+        on_end = self._live_on_end
+        self.set_live_sink(None)
+        if on_end is not None:
+            try:
+                on_end()
+            except Exception:
+                log.warning("Could not stop the live preview job", exc_info=True)
+
+    def _feed_live(self, user_id: str, mono_16k: bytes) -> None:
+        sink = self._live_sink
+        if sink is None:
+            return
+        try:
+            if user_id == MIXED_USER_ID:
+                sink.push_mixed(mono_16k)
+            else:
+                sink.note_user_frame(user_id, mono_16k)
+        except Exception:
+            log.warning("Live preview sink failed; detaching it", exc_info=True)
+            self._live_sink = None
 
     async def start_session(
         self,
@@ -339,6 +378,7 @@ class BotManager:
         """Read audio frames, route to writers, handle reconnects."""
         token = self._resolve_discord_token(recording)
         if token is None:
+            self._end_live()  # no _finalise on this path
             return
 
         attempt = 0
@@ -415,6 +455,7 @@ class BotManager:
         mono_16k = downsample_48k_stereo_to_16k_mono(pcm)
 
         if user_id == MIXED_USER_ID:
+            self._feed_live(user_id, mono_16k)
             completed_path = self._combined_writer.write(mono_16k)
             if completed_path is not None:
                 self._combined_segment_started_at = record_completed_wav_segment(
@@ -453,6 +494,8 @@ class BotManager:
                                 recording.id, exc_info=True)
 
         self._writers[user_id].write(mono_16k)
+        # After the binding above, so the sink's name lookup can see it.
+        self._feed_live(user_id, mono_16k)
 
     async def _handle_disconnect(
         self, recording: Recording, close_code: int, attempt: int
@@ -524,8 +567,10 @@ class BotManager:
         ``recordings/<id>/combined.flac`` and verifies the frame count, then
         deletes the WAV; when any step fails the WAV is kept. Either way
         ``combined_path`` points at the file that survived, or stays None when
-        no audio was captured.
+        no audio was captured. The live preview is detached first and its job
+        told to end, whether the user pressed Stop or the session ended itself.
         """
+        self._end_live()
         for writer in self._writers.values():
             try:
                 writer.finalize()
