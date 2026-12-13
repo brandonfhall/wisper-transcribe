@@ -23,6 +23,7 @@ _INVALID = [
     "id/with/slashes",           # path separators
     "id\\backslash",             # backslash
     "evil\r\nLocation: x",       # CRLF injection
+    "name\n",                    # trailing newline ($ alone would let this through)
     "javascript:alert(1)",       # JS URI
     "\\\\evil.com",              # UNC path
     "name!@#",                   # special chars
