@@ -191,7 +191,6 @@
       </div>
     </div>
 
-    {% if active_recording.source == 'local' %}
     <div>
       <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px">
         <div class="mono-kicker">Noise floor</div>
@@ -203,6 +202,8 @@
       <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint);margin-top:6px;margin-bottom:14px;line-height:1.5">
         Higher filters out more background noise before it reaches the live transcript — but can also cut quiet speech. Adjusts live.
       </div>
+
+      {% if active_recording.source == 'local' %}
 
       <div style="display:flex;flex-direction:column;gap:12px">
         {% for track, label in [("mic", "Mic"), ("system", "System")] %}
@@ -242,8 +243,8 @@
           Switched tracks pick up on the new device; the session keeps recording.
         </div>
       </div>
+      {% endif %}
     </div>
-    {% endif %}
 
     <div>
       <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px">

@@ -92,6 +92,8 @@ recording's campaign.
 - [ ] With 2+ people talking, lines appear on the Record page's ticker and the
       recording's page, each named after the speaker: a bound user by profile
       name, an unbound one as **Speaker N** (same number all session).
+- [ ] The Record page shows the **Noise floor** slider (no mic/system meters).
+      Raising it high stops new lines; lowering it brings them back.
 - [ ] Stop the session from Discord's side (kick the bot): the live job ends
       on its own and the draft stays on the recording's page.
 - [ ] Start a Discord session while another job runs: the Record page shows the
