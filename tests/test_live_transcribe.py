@@ -387,6 +387,26 @@ def test_commit_and_transcribe_unmatched_voice_stays_other(monkeypatch):
     assert [line.speaker for line in lines] == ["You", "Other"]
 
 
+def test_commit_and_transcribe_attribute_hook_replaces_track_rms(monkeypatch):
+    """A Discord session has no mic/system tracks: attribute() names each line
+    from the segment's sample span, and None drops it."""
+    _install_fake_model(monkeypatch, [
+        _fake_whisper_segment(0.0, 1.0, "first"),
+        _fake_whisper_segment(1.0, 2.0, "dropped"),
+    ])
+    calls = []
+
+    def attribute(start, end, floor):
+        calls.append((start, end, floor))
+        return "Alice" if start == 0 else None
+
+    mixed = np.full(2 * RATE, 2000, dtype="<i2").tobytes()
+    lines = commit_and_transcribe(b"", b"", mixed, chunk_start_s=5.0, device="cpu",
+                                  noise_floor=123.0, attribute=attribute)
+    assert [(l.speaker, l.text, l.start_s) for l in lines] == [("Alice", "first", 5.0)]
+    assert calls == [(0, RATE, 123.0), (RATE, 2 * RATE, 123.0)]
+
+
 def test_commit_and_transcribe_empty_mixed_returns_no_lines(monkeypatch):
     _install_fake_model(monkeypatch, [])
     lines = commit_and_transcribe(b"", b"", b"", chunk_start_s=0.0)

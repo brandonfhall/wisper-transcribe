@@ -1976,6 +1976,21 @@ def test_run_live_job_passes_configured_hotwords_to_the_loop(tmp_path):
     assert loop.call_args.kwargs["hotwords"] == ["Kyra", "Golarion"]
 
 
+def test_run_live_job_uses_a_discord_buffers_attribute_and_skips_voice_matching(tmp_path):
+    from wisper_transcribe.web.discord_live import DiscordLiveBuffer
+
+    q = _make_queue()
+    buf = DiscordLiveBuffer()
+    job = q.submit_live("rec-123", str(tmp_path / "live.md"), device="cpu", ring_buffer=buf)
+    assert job.live_ring_buffer is buf
+    with patch("wisper_transcribe.web.live_speakers.build_labeler") as build, \
+         patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
+        q._run_live_job(job)
+    build.assert_not_called()
+    assert loop.call_args.kwargs["attribute"] == buf.attribute
+    assert loop.call_args.kwargs["labeler"] is None
+
+
 def test_run_live_job_wires_get_noise_floor_reading_job_kwargs_live(tmp_path):
     """The getter passed into run_live_loop must read job.kwargs fresh on
     each call -- not capture the value once at job start -- so a live

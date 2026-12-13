@@ -581,3 +581,56 @@ def test_record_sse_idle_status_omits_level_gauge_fields(client):
     payload = _first_sse_payload(c.app)
     assert payload["status"] == "idle"
     assert "mic_level" not in payload
+
+
+# ---------------------------------------------------------------------------
+# Discord sessions get a live preview too
+# ---------------------------------------------------------------------------
+
+class _FakeBotManager:
+    def __init__(self, recording):
+        self.active_recording = recording
+        self.sink = None
+        self.on_end = None
+
+    def set_live_sink(self, sink, on_end=None):
+        self.sink, self.on_end = sink, on_end
+
+
+def test_discord_start_submits_a_live_job_with_a_discord_buffer(tmp_path):
+    from wisper_transcribe.web.discord_live import DiscordLiveBuffer
+    from wisper_transcribe.web.routes.record import _start_discord_live_transcription
+
+    queue = JobQueue()
+    recording = _fake_recording("rec-d", campaign_slug="test-table")
+    recording.name = "Test Table 2026-01-01"
+    recording.discord_speakers = {}
+    bm = _FakeBotManager(recording)
+    with patch("wisper_transcribe.web.routes.record.load_config", return_value={"hotwords": ["Kyra"]}):
+        busy = _start_discord_live_transcription(_FakeRequest(queue), bm, recording, tmp_path)
+
+    assert busy is False
+    job = queue.find_live_job_for_recording("rec-d")
+    assert isinstance(job.live_ring_buffer, DiscordLiveBuffer)
+    assert bm.sink is job.live_ring_buffer
+    assert job.kwargs["hotwords"] == ["Kyra"]
+    assert job.name == "Live: Test Table 2026-01-01"
+    bm.on_end()                       # the bot finalising ends the live job
+    assert job.live_stop_event.is_set()
+
+
+def test_discord_live_names_bound_users_by_profile(tmp_path):
+    from wisper_transcribe.web.routes.record import _start_discord_live_transcription
+
+    from ._seed import seed_profile
+    seed_profile("alice", "Alice")
+    queue = JobQueue()
+    recording = _fake_recording("rec-d")
+    recording.name = "x"
+    recording.discord_speakers = {"111": "alice", "222": ""}
+    bm = _FakeBotManager(recording)
+    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}):
+        _start_discord_live_transcription(_FakeRequest(queue), bm, recording, tmp_path)
+    buf = queue.find_live_job_for_recording("rec-d").live_ring_buffer
+    assert buf.display_name("111") == "Alice"
+    assert buf.display_name("222") == "Speaker 1"

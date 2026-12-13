@@ -87,6 +87,16 @@ recording's campaign.
       raw ID fields, with no way to the (empty) list. Save-as-preset still
       picks up typed IDs.
 
+### 2a. Discord live preview
+
+- [ ] With 2+ people talking, lines appear on the Record page's ticker and the
+      recording's page, each named after the speaker: a bound user by profile
+      name, an unbound one as **Speaker N** (same number all session).
+- [ ] Stop the session from Discord's side (kick the bot): the live job ends
+      on its own and the draft stays on the recording's page.
+- [ ] Start a Discord session while another job runs: the Record page shows the
+      busy-queue notice and the preview starts when that job finishes.
+
 ---
 
 ## 3. Cross-feature

@@ -1099,7 +1099,8 @@ def test_recording_detail_hides_live_pane_when_completed(client):
     assert "live-transcript" not in resp.text
 
 
-def test_recording_detail_hides_live_pane_for_discord_source(client):
+def test_recording_detail_shows_live_pane_for_discord_source(client):
+    """Discord sessions have a live preview too (web/discord_live.py)."""
     from wisper_transcribe.recording_manager import create_recording
 
     c, data_dir = client
@@ -1107,7 +1108,7 @@ def test_recording_detail_hides_live_pane_for_discord_source(client):
     assert rec.source == "discord"
     resp = c.get(f"/recordings/{rec.id}")
     assert resp.status_code == 200
-    assert "live-transcript" not in resp.text
+    assert "live-transcript" in resp.text
 
 
 def test_recording_detail_invalid_id_returns_400(client):
@@ -1351,7 +1352,7 @@ def test_recording_detail_omits_draft_when_no_file_on_disk(client):
     assert "Saved" not in resp.text
 
 
-def test_recording_detail_omits_draft_for_discord_source(client):
+def test_recording_detail_shows_draft_for_discord_source(client):
     from wisper_transcribe.recording_manager import create_recording, save_recording
 
     c, tmp_path = client
@@ -1362,7 +1363,7 @@ def test_recording_detail_omits_draft_for_discord_source(client):
 
     resp = c.get(f"/recordings/{rec.id}")
     assert resp.status_code == 200
-    assert "hello from disk" not in resp.text
+    assert "hello from disk" in resp.text
 
 
 def test_recording_detail_active_session_uses_live_pane_not_static_draft(client):

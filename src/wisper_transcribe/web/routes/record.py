@@ -131,7 +131,10 @@ async def record_start(request: Request):
     except RuntimeError:
         return JSONResponse({"detail": "recording already in progress"}, status_code=409)
 
-    return JSONResponse(_recording_to_dict(recording), status_code=201)
+    queue_busy = _start_discord_live_transcription(request, bm, recording, get_data_dir())
+    payload = _recording_to_dict(recording)
+    payload["live_transcript_delayed"] = queue_busy
+    return JSONResponse(payload, status_code=201)
 
 
 @router.post("/api/record/stop")
@@ -207,6 +210,58 @@ def _start_live_transcription(
             name=recording.name,
         )
         lcm.set_live_sink(job.live_ring_buffer.push)
+        return queue_busy
+    except Exception:
+        log.warning(
+            "Failed to start live transcription for recording %s", recording.id, exc_info=True
+        )
+        return False
+
+
+def _start_discord_live_transcription(request: Request, bm, recording, data_dir: Path) -> bool:
+    """Submit a JOB_LIVE job for a just-started Discord session and wire its sink.
+
+    Lines are named by Discord user (``web/discord_live.py``): a user bound to
+    a profile shows its display name, others "Speaker N". The bot ends the job
+    when the session finalises, by Stop or on its own.
+
+    Best-effort like the local version; returns True when another job holds
+    the queue, so the preview starts late.
+    """
+    try:
+        from wisper_transcribe.speaker_manager import load_profiles
+        from wisper_transcribe.web.discord_live import DiscordLiveBuffer
+
+        queue = get_queue(request)
+        queue_busy = queue.active_count() > 0
+        cfg = load_config()
+        profiles = {"loaded": load_profiles()}
+
+        def name_for(user_id: str):
+            rec = bm.active_recording
+            key = rec.discord_speakers.get(user_id) if rec is not None else None
+            if not key:
+                return None
+            profile = profiles["loaded"].get(key)
+            if profile is None:  # enrolled after the session started
+                profiles["loaded"] = load_profiles()
+                profile = profiles["loaded"].get(key)
+            return profile.display_name if profile is not None else None
+
+        live_output_path = data_dir / "recordings" / recording.id / "live_transcript.md"
+        job = queue.submit_live(
+            recording_id=recording.id,
+            output_path=str(live_output_path),
+            model_size=cfg.get("model", "large-v3-turbo"),
+            device=cfg.get("device", "auto"),
+            compute_type=cfg.get("compute_type", "auto"),
+            language=cfg.get("language", "en"),
+            campaign_slug=recording.campaign_slug,
+            hotwords=cfg.get("hotwords") or [],
+            name=recording.name,
+            ring_buffer=DiscordLiveBuffer(name_for),
+        )
+        bm.set_live_sink(job.live_ring_buffer, on_end=lambda: queue.stop_live(job.id))
         return queue_busy
     except Exception:
         log.warning(
@@ -719,7 +774,7 @@ async def record_start_html(
         return error_redirect("/record", "already_active")
 
     try:
-        await bm.start_session(
+        recording = await bm.start_session(
             campaign_slug=campaign_slug.strip() or None,
             voice_channel_id=voice_channel_id.strip(),
             guild_id=guild_id.strip(),
@@ -727,6 +782,8 @@ async def record_start_html(
     except RuntimeError:
         return error_redirect("/record", "already_active")
 
+    if _start_discord_live_transcription(request, bm, recording, get_data_dir()):
+        return RedirectResponse(url="/record?error=live_delayed", status_code=303)
     return RedirectResponse(url="/record", status_code=303)
 
 
@@ -888,12 +945,11 @@ async def recording_detail_html(recording_id: str, request: Request) -> HTMLResp
 
     campaigns = load_campaigns(data_dir)
 
-    # Static live-transcript draft for a stopped local session that hasn't
-    # been transcribed yet. While recording, the SSE pane owns the view.
+    # Static live-transcript draft for a stopped session that hasn't been
+    # transcribed yet. While recording, the SSE pane owns the view.
     live_draft_blocks = None
     if (
-        recording.source == "local"
-        and recording.transcript_path is None
+        recording.transcript_path is None
         and recording.status not in ("recording", "degraded")
     ):
         live_path = data_dir / "recordings" / safe_id / "live_transcript.md"
