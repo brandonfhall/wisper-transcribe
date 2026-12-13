@@ -55,7 +55,7 @@ MAX_STEM_BYTES = 180
 # One writer at a time in this process: reconcile's scan and write, a
 # transcript move or rename, and finishing a folder rename all take it before
 # their transaction. A page-load reconcile takes it without blocking and skips
-# when it's held. A second process isn't covered (see architecture.md).
+# when it's held. A second process isn't covered (see docs/dev/architecture.md).
 # campaign_folders owns it: it imports nothing that imports this module.
 from . import campaign_folders  # noqa: E402
 from .campaign_folders import _LOCATION_LOCK  # noqa: E402

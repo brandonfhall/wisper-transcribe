@@ -1,0 +1,90 @@
+# Manual Test Plan — Live Recording
+
+Real-device and browser checks that unit tests can't cover. Everything here is
+already covered by `pytest`; this list confirms it behaves on real hardware and
+in a real browser.
+
+Daily use already covers the basic local session (capture, live You/Other
+preview, "This is me", Transcribe hand-off), the campaign journal, combined
+summaries and recaps, recording deletes, and Stop freeing the GPU on Windows.
+What's left are the paths everyday use doesn't hit.
+
+When a box fails, note: expected vs. actual, the server log at that moment, and
+OS + GPU/CPU.
+
+---
+
+## 0. Setup
+
+```powershell
+$env:WISPER_DEBUG=1; .venv\Scripts\wisper server
+```
+
+Run with `WISPER_DEBUG=1` so a debug log exists if the missing-transcript bug
+(see 3a) recurs. Open `http://localhost:8080/record`.
+
+---
+
+## 1. Local recording
+
+### 1a. Switching devices mid-session
+
+Needs two inputs, e.g. built-in mic + a USB mic or headset; on macOS,
+BlackHole for system audio.
+
+- [ ] Start a session on mic A. Mid-session, pick mic B in the active panel's
+      **Switch** selects and press **Switch**: the status line says
+      "Switched." and the session keeps recording (no new recording in
+      `/recordings`).
+- [ ] Speak on mic B: the mic level meter moves and the live ticker keeps
+      producing lines. Changing only the system track leaves the mic track
+      untouched (no gap in it).
+- [ ] Pressing **Switch** without changing a select says "Pick a different
+      device first." and does nothing.
+- [ ] Unplug mic A mid-session: the session goes **DEGRADED**. Switch the mic
+      to another device: it returns to recording. If instead you switch only
+      the *system* track, it stays degraded.
+- [ ] After stop, `combined.flac` plays through the switch with a short gap at
+      most, and the transcript covers speech from both mics.
+
+### 1b. Live ticker edge cases
+
+- [ ] Rename a speaker profile to `<b>Ann</b>` and record with it bound: the
+      live ticker shows the name as literal text `<b>Ann</b>`, not bold.
+- [ ] Reloading `/record` mid-session puts earlier markers back into the
+      ticker, between the lines spoken before and after each one.
+- [ ] Starting a Discord recording while a local session is active is rejected.
+
+---
+
+## 2. Discord channel picker
+
+- [ ] With a bot token set, the Record page's Discord form shows a **Guild**
+      select, then a **Voice channel** select filtered to that guild. Starting
+      a recording uses the chosen channel.
+- [ ] A preset or the configured default guild/channel is pre-selected.
+- [ ] **Enter IDs manually** shows the raw ID fields; **Show channel list**
+      switches back.
+- [ ] Remove the bot token (or set a wrong one): the form says so and shows the
+      raw ID fields, with no way to the (empty) list. Save-as-preset still
+      picks up typed IDs.
+
+---
+
+## 3. Cross-feature
+
+### 3a. Missing transcript file (unresolved — watch for it)
+
+A local-recording Transcribe job once reported COMPLETED ("Wrote `<id>.md`")
+but the file never existed on disk. It could not be root-caused afterwards.
+
+- [ ] If it recurs, **don't restart the server**. Save the job's log from its
+      job page and the `WISPER_DEBUG` log first.
+
+### 3b. Live transcript on a busy queue
+
+- [ ] Start a long job (e.g. **Rebuild journal**, or a long transcription).
+- [ ] Start a local session while it runs. The Record page shows an amber
+      "another job is already running" notice.
+- [ ] Stop before the other job finishes. The live-transcript job shows
+      **FAILED** ("job queue was busy for the whole session"), not COMPLETED.

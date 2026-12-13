@@ -1,6 +1,6 @@
 # wisper-transcribe — Architecture Reference
 
-Current-state technical reference: what each part does and why it is built that way. History lives in git; open work lives in `plan.md`.
+Current-state technical reference: what each part does and why it is built that way. History lives in git; open work lives in `plan.md` (this folder).
 
 ---
 
@@ -1094,7 +1094,7 @@ The job page shows step pills and one bar split into equal per-step slices:
 - Recording managers are tested through injected fake sources (`tests/_discord_fakes.py`) and a scripted `capture_factory` + instant `ticker`.
 - `test_db.py` covers the migration runner (rollback, `foreign_key_check`, snapshot, cross-process race under spawn), every guard, lease scenarios with `detect_runtime` mocked, and Windows path conversion via `PureWindowsPath`. Thread and process tests use `join(timeout)` so a lock bug fails instead of hanging the suite.
 - Security controls have regression tests in `test_path_traversal.py` (null bytes, regex-busting ids, open-redirect/CRLF) and `test_owasp.py` (XSS sanitizer, headers, no stack traces).
-- There is no JS test harness; client-only behavior (e.g. ticker de-dupe) is verified manually via `LIVE_AUDIO_TEST_PLAN.md`.
+- There is no JS test harness; client-only behavior (e.g. ticker de-dupe) is verified manually via `live-audio-test-plan.md` (this folder).
 
 **CI** (`.github/workflows/ci.yml`):
 - Python 3.13 and 3.14, both blocking — the versions shipped (Docker `python:3.14-slim`; `requires-python >= 3.13`).

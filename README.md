@@ -56,4 +56,4 @@ Only the first audio track of an uploaded file is transcribed. wisper keeps that
 | [Docker & Discord bot](docs/docker.md) | Container setup, volume layout, recording bot |
 | [Configuration](docs/configuration.md) | Env vars, data storage, debugging flags |
 | [Common scenarios](docs/scenarios.md) | How-to guides and known limitations |
-| [Architecture](architecture.md) | Technical deep-dive (for contributors) |
+| [Architecture](docs/dev/architecture.md) | Technical deep-dive (for contributors) |
