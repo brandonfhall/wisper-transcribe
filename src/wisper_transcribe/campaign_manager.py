@@ -196,6 +196,7 @@ def load_campaigns(data_dir: Optional[Path] = None) -> dict[str, Campaign]:
             transcripts=[],
             id=r["id"],
             folder=r["folder"],
+            vocabulary=r["vocabulary"],
         )
         by_id[r["id"]] = c
         campaigns[c.slug] = c
@@ -382,6 +383,43 @@ def add_member(
             "role = excluded.role, character = excluded.character, discord_user_id = NULL",
             (cid, pid, role, character),
         )
+
+
+def set_member_character(slug: str, profile_key: str, character: str,
+                         data_dir: Optional[Path] = None) -> None:
+    """Set a member's character name in this campaign (blank clears it).
+
+    Keeps the member's role and Discord binding. Raises KeyError if the
+    campaign doesn't exist or the profile isn't a member.
+    """
+    with db.transaction(data_dir) as conn:
+        cid = _campaign_id(conn, slug)
+        cur = conn.execute(
+            "UPDATE campaign_members SET character = ? WHERE campaign_id = ? AND profile_id = "
+            "(SELECT id FROM profiles WHERE key = ?)",
+            (character.strip(), cid, profile_key),
+        )
+        if cur.rowcount == 0:
+            raise KeyError(profile_key)
+
+
+def set_campaign_vocabulary(slug: str, text: str, data_dir: Optional[Path] = None) -> list[str]:
+    """Store the campaign's vocabulary, normalised to one term per line.
+
+    Accepts newline- or comma-separated text; returns the stored terms.
+    Raises KeyError for an unknown campaign and CampaignError("too_long")
+    past ``vocabulary.MAX_VOCABULARY_CHARS``.
+    """
+    from .vocabulary import MAX_VOCABULARY_CHARS, parse_terms
+
+    terms = parse_terms(text)
+    stored = "\n".join(terms)
+    if len(stored) > MAX_VOCABULARY_CHARS:
+        raise CampaignError("too_long", "Vocabulary is too long")
+    with db.transaction(data_dir) as conn:
+        cid = _campaign_id(conn, slug)
+        conn.execute("UPDATE campaigns SET vocabulary = ? WHERE id = ?", (stored, cid))
+    return terms
 
 
 def remove_member(slug: str, profile_key: str, data_dir: Optional[Path] = None) -> None:

@@ -458,9 +458,12 @@ def process_file(
         compute_type = config.get("compute_type", "auto")
     if vad_filter is None:
         vad_filter = config.get("vad_filter", True)
-    if hotwords is None:
-        config_hotwords = config.get("hotwords", [])
-        hotwords = config_hotwords if config_hotwords else None
+    # The job's own terms, then the campaign's vocabulary and characters,
+    # then the global list (vocabulary.hotwords_for).
+    from .vocabulary import hotwords_for
+    hotwords = hotwords_for(campaign, extra=hotwords, config=config) or None
+    if hotwords:
+        tqdm.write(f"  Vocabulary: {len(hotwords)} term(s)")
     if (
         not no_diarize
         and num_speakers is None

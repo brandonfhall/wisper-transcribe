@@ -47,7 +47,8 @@ Drag a file onto `/transcribe` and choose options:
 
 - **Whisper model** — preselected from your config (`large-v3-turbo` if the configured model isn't one of the options shown).
 - **Detect speakers** — on by default. Turn it off for audiobooks or lectures to skip diarization. When on, pick **?** (auto-detect) or pin a count of 1–10.
-- **Campaign** — restricts speaker matching to that campaign's roster, and chooses the folder the transcript is written into.
+- **Campaign** — restricts speaker matching to that campaign's roster, chooses the folder the transcript is written into, and adds the campaign's vocabulary (below).
+- **Vocabulary file** (optional) — extra terms for this upload, one per line; they're added to the campaign's and the global vocabulary.
 - **Refine** / **Summarize** — LLM post-processing that runs after transcription in the same job.
 
 Large uploads show a byte-level progress bar ("Uploading… N%", then "Processing…") before the job page opens.
@@ -91,7 +92,7 @@ A transcript with audio has a **Re-transcribe** button in its toolbar. It asks f
 - **Reset:** speaker names you set by hand. If the transcript was folded into the campaign journal, the journal is marked as needing a rebuild.
 - **Reused from the original run:** speaker counts, language, timestamps, and the refine and summarize options.
 - **Taken from the current config:** the model, device, VAD, and word alignment.
-- **Not reused:** custom vocabulary and prompts from the original upload.
+- **Not reused:** prompts and the vocabulary file from the original upload. The campaign's and the global vocabulary apply as usual.
 - **No audio:** the page says the transcript has no saved audio to re-transcribe from.
 - **Recording-linked:** a transcript made from a recording reruns from the recording's combined track (`combined.flac`, or a legacy `combined.wav`), the same as **Transcribe** on the recording.
 
@@ -167,7 +168,7 @@ The **Local capture** card appears only when the extra is installed and devices 
 
 While recording:
 
-- **Live preview** — lines appear a few seconds after each pause, labelled **You** (mic) or the system-audio speaker by whichever track is louder. A system-audio voice that matches an enrolled speaker shows their name; any other voice shows **Other**. Only profiles in the recording's campaign are matched, when it has one. Names are a best guess and can be wrong when two people talk at once. The full transcript after **Transcribe** decides who said what. The preview uses your configured `hotwords`, as Transcribe does, so names and places are spelled the same way.
+- **Live preview** — lines appear a few seconds after each pause, labelled **You** (mic) or the system-audio speaker by whichever track is louder. A system-audio voice that matches an enrolled speaker shows their name; any other voice shows **Other**. Only profiles in the recording's campaign are matched, when it has one. Names are a best guess and can be wrong when two people talk at once. The full transcript after **Transcribe** decides who said what. The preview uses the same vocabulary as Transcribe (the recording's campaign plus the global list), so names and places are spelled the same way.
 - **Noise floor** slider and **level gauges** — audio below the floor is ignored, so room noise isn't transcribed as speech. A gauge turns green when its level clears the floor. Changes apply immediately, and a reload keeps the session's setting. Both use a 0–100 scale: 100 is the loudest a recording can be (0 dBFS; louder clips), 0 is −60 dBFS or quieter, and each step is the same loudness change. Speech usually reads 40–70 and room noise under 25; the default floor is 32.
 - **Switch device** — change the microphone or system-audio device without stopping: pick it in the active-session panel's **Switch device** card and click **Switch**. The session keeps recording (segments, mix, and live transcript continue) with a brief gap on the switched track. If a track's device died and left the session **DEGRADED**, switching that track back to a working device returns it to **RECORDING**.
 - **Add marker** — bookmarks the current moment; markers are listed on the recording's detail page. Reloading the Record page mid-session puts earlier markers back into the ticker, in time order among the transcript lines.
@@ -198,6 +199,12 @@ Configure a provider on the Config page first (or run `wisper config llm`).
 **Afterwards:** open a transcript and click **Refine** or **Summarize**. Each queues a job.
 
 **Campaign notes:** when a `.summary.md` exists, the transcript card shows a notes icon and the detail page offers **View Summary** (recap, loot, NPCs, follow-ups) and a download.
+
+### Campaign vocabulary
+
+Whisper spells names it doesn't know by sound, so a character called Ryll comes out as "Rill". Each campaign page has a **Vocabulary** box: enter names and places one per line (or comma-separated) and **Save vocabulary**. Each roster member also has a **Character** field (and the Add member form takes one); character names join the vocabulary automatically.
+
+The vocabulary applies to every transcription in that campaign (uploads, recording **Transcribe**, re-transcribe), to the live preview of a recording started in it, and to **Refine**. The global list on the Config page (`hotwords`) applies everywhere. Vocabulary makes the right spelling much more likely but doesn't guarantee it; Refine with the same list catches most of the rest. Whisper reads only the first couple of hundred words, so keep the list to terms you actually hear. A change applies to the next transcription; it doesn't rewrite existing transcripts.
 
 ### Campaign journal
 
@@ -238,7 +245,7 @@ The Campaign page's **Rolling journal** panel combines session summaries into on
 
 ## Settings (Config page)
 
-- All `config.toml` settings, including forced word alignment (`auto` / `true` / `false`), the LLM provider, model, and API keys. Choice fields ignore values outside their list. A blank API-key field keeps the stored key; env vars take precedence.
+- All `config.toml` settings, including the global **vocabulary** (`hotwords`, comma-separated, used by every transcription; see [Campaign vocabulary](#campaign-vocabulary) for per-campaign terms), forced word alignment (`auto` / `true` / `false`), the LLM provider, model, and API keys. Choice fields ignore values outside their list. A blank API-key field keeps the stored key; env vars take precedence.
 - The model field lists installed models for Ollama and LM Studio, the Ollama Cloud catalog, and (once a key is entered) Anthropic, OpenAI, and Google models.
 - Discord bot token, default guild/channel, and presets.
 - **Open data folder** opens the data directory in your file manager.

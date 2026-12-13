@@ -2002,14 +2002,8 @@ class JobQueue:
 
         if do_refine:
             from wisper_transcribe.refine import refine_transcript
-            hotwords = list(cfg.get("hotwords", []) or [])
-            character_names: list[str] = []
-            for p in profiles.values():
-                if p.notes:
-                    for token in p.notes.replace(";", ",").split(","):
-                        t = token.strip()
-                        if t and not t.lower().startswith("voice_of:"):
-                            character_names.append(t)
+            from wisper_transcribe.vocabulary import refine_terms
+            hotwords, character_names = refine_terms(transcript_path, profiles, cfg)
             job.append_log(f"Refining vocabulary in {transcript_path.name} ...")
             try:
                 refined_md, edits, _unresolved = refine_transcript(

@@ -152,7 +152,8 @@ wisper transcribe <path>
                            Useful for character names, locations, and game-specific terms
                            that Whisper might not recognize (e.g. "Kyra", "Golarion").
                            Lines starting with # are ignored.
-                           Overrides hotwords stored in config.
+                           Added to the campaign's vocabulary (with --campaign) and
+                           the hotwords stored in config.
   --initial-prompt TEXT    Text prepended as prior context to guide transcription style
                            and vocabulary. Alternative to --vocab-file for short hints.
   --overwrite              Re-process files that already have output. Without it an existing
@@ -247,6 +248,8 @@ wisper campaigns reorder d-d-mondays --set "s01,s02,s03" # replace the whole ord
 `rename` changes the display name, the slug, the campaign's folder on disk, and its journal file together. A rename that can't finish (a file open in another program) prints a notice and stays pending; `wisper campaigns show` reports `Rename pending → <folder>`, and the Transcripts page's Needs attention panel offers Retry.
 
 `set-folder` keeps a campaign somewhere other than your transcripts folder, such as next to your own notes in an Obsidian vault. wisper writes only into one subfolder of the folder you give (`Transcripts` unless you pass `--subfolder`) and never reads or changes anything else there. The folder must already exist and can't be inside your transcripts folder or wisper's data folder, or overlap another campaign's folder. The subfolder must be absent, empty, or hold only this campaign's own files. The campaign's sessions, summaries, journal, and recaps move into the subfolder, so it holds only Markdown; each session's audio, speaker data (`_diar.json`), speaker clips, and `.md.bak` backup move to wisper's data folder (`transcript-files/<id>/`). Files are copied and checked before the originals are deleted, so a folder on another drive works, and nothing changes if a copy fails. `--clear` moves everything back. A job running for the campaign refuses the move. The web UI's **Change folder** page (Campaign page) does the same: **Browse…** opens your system's folder window when the browser is on the computer running wisper, and its folder tree is limited to folders under `campaign_roots`. When the folder is unavailable (an unplugged drive, a sync app offline), `wisper campaigns show` says so and the campaign's sessions are left alone until it is back: nothing is flagged missing.
+
+`--character` names the character a member plays in this campaign. Character names join the campaign's vocabulary, so Whisper spells them right in this campaign's transcriptions, live preview, and Refine. The rest of the campaign's vocabulary (places, NPCs) is set in the Campaign page's **Vocabulary** box; see [web-ui.md](web-ui.md#campaign-vocabulary).
 
 `reorder` sets the order sessions are folded into the journal and numbered on the campaign page. The order is when each transcript was added to the campaign, not its date, so a late-added session can land out of place. `--set` takes every transcript stem in the campaign, comma-separated, and errors unless it is an exact permutation of the current list.
 
@@ -402,7 +405,7 @@ The rename counts as a manual one, like a rename in the web **Name speakers** wi
 
 LLM-assisted cleanup of an existing transcript. Two tasks:
 
-- **`vocabulary`** *(default)* — fixes proper-noun misspellings (Whisper renders "Kyra" as "Kira"). Edits are validated against your configured `hotwords` + enrolled character names — freeform rewrites are rejected.
+- **`vocabulary`** *(default)* — fixes proper-noun misspellings (Whisper renders "Kyra" as "Kira"). Edits are validated against the transcript's campaign vocabulary and character names, your configured `hotwords`, and character names in profile notes — freeform rewrites are rejected.
 - **`unknown`** — suggests identities for `Unknown Speaker N` labels based on surrounding dialogue. Suggestions are **never auto-applied**; confirm with `wisper fix`.
 
 ```bash

@@ -1936,16 +1936,11 @@ def refine(transcript: Path, tasks_raw: str, provider: Optional[str],
     tasks = _parse_tasks(tasks_raw, ("vocabulary", "unknown"))
 
     cfg = load_config()
-    hotwords: list[str] = list(cfg.get("hotwords", []) or [])
     profiles = load_profiles()
-    # Character names come from profile.notes (comma- or semicolon-separated).
-    character_names: list[str] = []
-    for p in profiles.values():
-        if p.notes:
-            for token in p.notes.replace(";", ",").split(","):
-                t = token.strip()
-                if t and not t.lower().startswith("voice_of:"):
-                    character_names.append(t)
+    # The transcript's campaign vocabulary plus the global list; character
+    # names from profile notes (vocabulary.refine_terms).
+    from .vocabulary import refine_terms
+    hotwords, character_names = refine_terms(transcript, profiles, cfg)
 
     client = _get_llm_client(provider, model, endpoint)
     original = transcript.read_text(encoding="utf-8")
@@ -2061,14 +2056,8 @@ def summarize(transcript: Path, provider: Optional[str], model: Optional[str],
         refine_tasks = _parse_tasks(refine_tasks_raw, ("vocabulary", "unknown"))
         click.echo("Running refine step first...", err=True)
         cfg = load_config()
-        hotwords = list(cfg.get("hotwords", []) or [])
-        character_names: list[str] = []
-        for p in profiles.values():
-            if p.notes:
-                for token in p.notes.replace(";", ",").split(","):
-                    t = token.strip()
-                    if t and not t.lower().startswith("voice_of:"):
-                        character_names.append(t)
+        from .vocabulary import refine_terms
+        hotwords, character_names = refine_terms(transcript, profiles, cfg)
         try:
             refined_md, applied_edits, unresolved = refine_transcript(
                 current_md,

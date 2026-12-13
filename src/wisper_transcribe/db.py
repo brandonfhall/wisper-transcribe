@@ -1378,6 +1378,14 @@ END;
 """
 
 
+# A campaign's vocabulary: names and places Whisper should spell its way, one
+# term per line, merged into each transcription's hotwords (vocabulary.py).
+_V17_DDL = """
+ALTER TABLE campaigns ADD COLUMN vocabulary TEXT NOT NULL DEFAULT ''
+  CHECK (length(vocabulary) <= 20000);
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "foundation", _V1_DDL, _v1_pin_output_dir),
     Migration(2, "profiles-campaigns", _V2_DDL, _v2_import),
@@ -1395,6 +1403,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(14, "campaign-digests", _V14_DDL),
     Migration(15, "recording-listen-copy", _V15_DDL),
     Migration(16, "campaign-roots", _V16_DDL),
+    Migration(17, "campaign-vocabulary", _V17_DDL),
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 

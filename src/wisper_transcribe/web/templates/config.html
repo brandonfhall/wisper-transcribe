@@ -65,6 +65,10 @@
               <option value="true"  {% if config.get(key) %}selected{% endif %}>On</option>
               <option value="false" {% if not config.get(key) %}selected{% endif %}>Off</option>
             </select>
+          {% elif type == 'list' %}
+            {%- set v = config.get(key) or [] -%}
+            <input type="text" name="{{ key }}" value="{{ v if v is string else v | join(', ') }}" placeholder="Ryll, Golarion"
+                   style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono);width:280px"/>
           {% elif options %}
             <select name="{{ key }}" style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono)">
               {% for opt in options %}
