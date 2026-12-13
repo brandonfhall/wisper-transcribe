@@ -15,11 +15,15 @@ Use the two-layer pattern for any URL parameter or form field used in a file pat
 
 `Path.resolve()` on tainted input is **not** sufficient — CodeQL does not recognise it as a sanitiser. Use `os.path.abspath` + `startswith`.
 
+Keep every use of the path inside the `if path.startswith(base):` branch (or pass it to a helper from there). CodeQL only honours the check where it directly guards the use; a flag set in a loop (`inside = True; break`) and read later is not recognised.
+
 For a transcript or its companions in the output root, use `transcript_store.safe_path(stem, suffix)`. It applies the same two layers and also finds a file whose name is stored NFD on disk (`existing_form()`). `safe_path` is for building a path inside a directory that is already known (a transcript's own folder).
 
 Transcript routes take a database **id** (`{transcript_id:int}`), not a name, and resolve every path from the database (`transcript_store.locate`). No transcript route builds a path from user input.
 
 ## User input in redirect URLs (CWE-601 Open Redirect)
+Route every error redirect through `_responses.error_redirect(base, code)`. It drops backslashes and sends any `base` that isn't a local path (`urlparse(...).netloc` set, or not starting with a single `/`) to `/`, the guard CodeQL's URL-redirection query recognises.
+
 Use `_validate_job_id()` (defined in `transcribe.py`) for every job ID that appears in a `RedirectResponse` or `Location` header. For other ID types, apply the same two-layer pattern:
 1. Strict regex guard `re.match(r"^[\w\-]+$", value)` — rejects everything except alphanumerics and hyphens.
 2. `os.path` dummy-guard round-trip — `os.path.basename(os.path.abspath(os.path.join(base, value)))` — to produce a string that CodeQL's taint tracker recognises as clean.

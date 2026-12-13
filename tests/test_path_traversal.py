@@ -1186,3 +1186,27 @@ def test_campaign_folder_browse_takes_no_path(client, picker, monkeypatch, tmp_p
                       follow_redirects=False)
     assert resp.headers["location"] == "/campaigns/the-game/folder"
     assert not (tmp_path / "Outside" / "Transcripts").exists()
+
+
+@pytest.mark.parametrize("base", [
+    "//evil.example", "\\\\evil.example", "/\\/evil.example", "/\t/evil.example",
+    "https://evil.example/x", "javascript:alert(1)", "relative/path", "",
+])
+def test_error_redirect_never_leaves_the_site(base):
+    """error_redirect sends anything that isn't a local path to ``/``."""
+    from wisper_transcribe.web._responses import error_redirect
+    resp = error_redirect(base, "bad")
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/?error=bad"
+
+
+def test_error_redirect_keeps_a_local_path():
+    from wisper_transcribe.web._responses import error_redirect
+    resp = error_redirect("/campaigns/my-campaign/folder", "invalid_subfolder")
+    assert resp.headers["location"] == "/campaigns/my-campaign/folder?error=invalid_subfolder"
+
+
+def test_error_redirect_drops_backslashes():
+    """A backslash is dropped rather than left for a browser to read as ``/``."""
+    from wisper_transcribe.web._responses import error_redirect
+    assert error_redirect("/\\evil.example", "x").headers["location"] == "/evil.example?error=x"

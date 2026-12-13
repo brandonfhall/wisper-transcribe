@@ -2614,17 +2614,23 @@ def delete_unowned_file(path: Path, output_dir: Optional[Path] = None,
     if output_dir is None:
         output_dir = get_output_root()
     target = os.path.abspath(str(path))
-    inside_one = False
     for directory, _cid in transcript_dirs(data_dir=data_dir, output_dir=output_dir):
         base = os.path.abspath(str(directory))
         if not base.endswith(os.sep):
             base += os.sep
-        rest = target[len(base):]
-        if target.startswith(base) and rest and os.sep not in rest:
-            inside_one = True
-            break
-    if not inside_one:
-        return False
+        # Every use of ``target`` stays inside this ``startswith`` branch so
+        # CodeQL's path-injection query sees the containment check guard it.
+        if target.startswith(base):
+            rest = target[len(base):]
+            if rest and os.sep not in rest:
+                return _delete_unowned_contained(target, output_dir, data_dir)
+    return False
+
+
+def _delete_unowned_contained(target: str, output_dir: Path,
+                              data_dir: Optional[Path]) -> bool:
+    """Second half of :func:`delete_unowned_file`, for a ``target`` already
+    confirmed directly inside a scanned transcript directory."""
     if os.path.islink(target) or not os.path.isfile(target):
         return False
     if file_registry.is_registered(Path(target), data_dir=data_dir, output_dir=output_dir):
