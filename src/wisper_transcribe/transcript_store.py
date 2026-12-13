@@ -2614,16 +2614,21 @@ def delete_unowned_file(path: Path, output_dir: Optional[Path] = None,
     if output_dir is None:
         output_dir = get_output_root()
     target = os.path.abspath(str(path))
-    inside_one = False
+    base = None
     for directory, _cid in transcript_dirs(data_dir=data_dir, output_dir=output_dir):
-        base = os.path.abspath(str(directory))
-        if not base.endswith(os.sep):
-            base += os.sep
-        rest = target[len(base):]
-        if target.startswith(base) and rest and os.sep not in rest:
-            inside_one = True
+        candidate = os.path.abspath(str(directory))
+        if not candidate.endswith(os.sep):
+            candidate += os.sep
+        rest = target[len(candidate):]
+        if target.startswith(candidate) and rest and os.sep not in rest:
+            base = candidate
             break
-    if not inside_one:
+    if base is None:
+        return False
+    # Re-check on ``target`` itself, ahead of every filesystem call: CodeQL's
+    # path-injection model needs the abspath + startswith pair to guard the
+    # value that reaches the sink, not a flag set inside the loop.
+    if not target.startswith(base) or not target[len(base):] or os.sep in target[len(base):]:
         return False
     if os.path.islink(target) or not os.path.isfile(target):
         return False

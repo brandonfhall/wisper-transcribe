@@ -15,6 +15,8 @@ Use the two-layer pattern for any URL parameter or form field used in a file pat
 
 `Path.resolve()` on tainted input is **not** sufficient — CodeQL does not recognise it as a sanitiser. Use `os.path.abspath` + `startswith`.
 
+The `startswith` check must directly guard the value passed to the filesystem call: return early when it fails, then use that same variable. A check that only sets a flag (`found = True; break` in a loop) is not recognised.
+
 For a transcript or its companions in the output root, use `transcript_store.safe_path(stem, suffix)`. It applies the same two layers and also finds a file whose name is stored NFD on disk (`existing_form()`). `safe_path` is for building a path inside a directory that is already known (a transcript's own folder).
 
 Transcript routes take a database **id** (`{transcript_id:int}`), not a name, and resolve every path from the database (`transcript_store.locate`). No transcript route builds a path from user input.
@@ -25,6 +27,8 @@ Use `_validate_job_id()` (defined in `transcribe.py`) for every job ID that appe
 2. `os.path` dummy-guard round-trip — `os.path.basename(os.path.abspath(os.path.join(base, value)))` — to produce a string that CodeQL's taint tracker recognises as clean.
 
 `re.match().group(1)` is **still considered tainted** by CodeQL even after a format check. The `os.path` round-trip is required to break the taint chain.
+
+**`validate_path_component()` output (`_validate_campaign_slug()`, `_validate_recording_id()`) is still tainted for py/url-redirection.** Redirect with the loaded object's field (`campaign.slug`), never the validated request value. `error_redirect()` (`web/_responses.py`) also refuses any base that isn't a same-site path and any code outside `[a-z0-9_]+`.
 
 **Prefer server-generated IDs in redirect URLs.** Even after `_validate_job_id()`, CodeQL may still track the validated value as tainted. The cleanest solution is to look up the server object (e.g. a `Job`) using the validated ID and then use the object's own `id` field (set from `uuid.uuid4()` at creation — never from user input) in the redirect URL. This removes user-controlled data from the taint sink entirely:
 ```python

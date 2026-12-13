@@ -431,8 +431,9 @@ async def campaign_delete(
             # campaign.slug comes from the database, not the URL.
             campaign = load_campaigns().get(safe)
             if campaign is not None:
-                return error_redirect(
-                    f"/campaigns/{campaign.slug}", f"delete_kept&count={len(outcome.kept)}")
+                return RedirectResponse(
+                    url=f"/campaigns/{campaign.slug}?error=delete_kept&count={len(outcome.kept)}",
+                    status_code=303)
         if outcome.status == "delete_incomplete":
             return error_redirect("/campaigns", "delete_incomplete")
         # A kept journal becomes an unowned file; list it without waiting for the throttle.
@@ -710,7 +711,7 @@ async def campaign_journal_update(
             )
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
-        return error_redirect(f"/campaigns/{safe}", "submit_failed")
+        return error_redirect(f"/campaigns/{campaign.slug}", "submit_failed")
     # job.id is a server-generated uuid4 — never user input (CodeQL-safe redirect).
     return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
 
@@ -731,7 +732,7 @@ async def campaign_summarize(request: Request, slug: str) -> RedirectResponse:
             safe, name=f"Combined summary: {campaign.display_name}")
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
-        return error_redirect(f"/campaigns/{safe}", "submit_failed")
+        return error_redirect(f"/campaigns/{campaign.slug}", "submit_failed")
     # job.id is a server-generated uuid4 — never user input (CodeQL-safe redirect).
     return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
 
@@ -758,7 +759,7 @@ async def campaign_recap(request: Request, slug: str,
             safe, sessions=count, name=f"Recap: {campaign.display_name}")
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
-        return error_redirect(f"/campaigns/{safe}", "submit_failed")
+        return error_redirect(f"/campaigns/{campaign.slug}", "submit_failed")
     # job.id is a server-generated uuid4 — never user input (CodeQL-safe redirect).
     return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
 
@@ -851,7 +852,7 @@ async def campaign_relabel(request: Request, slug: str) -> RedirectResponse:
         )
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
-        return error_redirect(f"/campaigns/{safe}", "submit_failed")
+        return error_redirect(f"/campaigns/{campaign.slug}", "submit_failed")
     # job.id is a server-generated uuid4 — never user input (CodeQL-safe redirect).
     return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
 

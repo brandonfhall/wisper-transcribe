@@ -1186,3 +1186,37 @@ def test_campaign_folder_browse_takes_no_path(client, picker, monkeypatch, tmp_p
                       follow_redirects=False)
     assert resp.headers["location"] == "/campaigns/the-game/folder"
     assert not (tmp_path / "Outside" / "Transcripts").exists()
+
+
+@pytest.mark.parametrize("base, code, location", [
+    ("/campaigns", "not_found", "/campaigns?error=not_found"),
+    ("/campaigns/the-game/folder", "invalid_subfolder",
+     "/campaigns/the-game/folder?error=invalid_subfolder"),
+    ("/recordings/rec_1", "not_ready", "/recordings/rec_1?error=not_ready"),
+])
+def test_error_redirect_keeps_local_paths_and_codes(base, code, location):
+    from wisper_transcribe.web._responses import error_redirect
+
+    resp = error_redirect(base, code)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == location
+
+
+@pytest.mark.parametrize("base", [
+    "//evil.example", "/\\evil.example", "https://evil.example/x", "evil.example",
+    "", "/campaigns?next=//evil", "/campaigns\r\nLocation: //evil", "/x\x00",
+    "/campaigns/../..//evil", "javascript:alert(1)",
+])
+def test_error_redirect_refuses_a_non_local_base(base):
+    from wisper_transcribe.web._responses import error_redirect
+
+    assert error_redirect(base, "not_found").headers["location"] == "/?error=not_found"
+
+
+@pytest.mark.parametrize("code", [
+    "", "Not_Found", "x&next=//evil", "x\r\nLocation: //evil", "x\x00", "../x", "a b",
+])
+def test_error_redirect_drops_a_malformed_code(code):
+    from wisper_transcribe.web._responses import error_redirect
+
+    assert error_redirect("/campaigns", code).headers["location"] == "/campaigns"
