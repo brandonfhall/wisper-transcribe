@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from wisper_transcribe.tailwind import build_css  # noqa: E402
 
 CSS = "src/wisper_transcribe/static/tailwind.min.css"
-DOC_PATHS = ("architecture.md", "README.md", "docs/", "plan.md")
+DOC_PATHS = ("README.md", "docs/")
 COMMIT_RE = re.compile(r"\bgit\b(?:\s+-[Cc]\s+\S+)*\s+commit\b(.*)")
 
 
@@ -65,7 +65,7 @@ def main():
     if any(f.startswith("src/") for f in changed) and not any(f.startswith(DOC_PATHS) for f in changed):
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "additionalContext": "This commit changes src/ but no docs (architecture.md, docs/, README.md, plan.md). "
+            "additionalContext": "This commit changes src/ but no docs (docs/, README.md). "
                                  "Confirm per CLAUDE.md Documentation Rules that no doc update is needed.",
         }}))
 

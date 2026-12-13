@@ -1,6 +1,6 @@
 # wisper-transcribe — Open Items
 
-Active plans, open bugs, and parked designs. Shipped work is removed; its design lives in `architecture.md` and its history in git.
+Active plans, open bugs, and parked designs. Shipped work is removed; its design lives in `architecture.md` (this folder) and its history in git.
 
 ---
 
@@ -28,7 +28,7 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
 
 ## Manual verification owed
 
-- **Live recording + campaign journal:** `LIVE_AUDIO_TEST_PLAN.md` — real-device capture, live transcript, journal browser flows, bulk delete, busy-queue notice.
+- **Live recording edge cases:** `live-audio-test-plan.md` — device switching, live-ticker edge cases, the Discord channel picker, the busy-queue notice.
 - **Live Discord acceptance test.** The recording pipeline (WAV segments, `__mixed__` combined track, `combined_path` hand-off) is covered by synthesized-PCM tests, but the JDA → socket → Python path needs one real session: record a few minutes with 2+ speakers, play the per-user WAVs before binding any speaker (a bound user's track is deleted when the session ends or on binding), and run Transcribe.
 - **GPU Docker image on an NVIDIA host.** The "Docker Build" workflow is disabled on GitHub, and the GPU image can only be built (not run) without NVIDIA hardware. Confirm a diarized job on the GPU image downloads the alignment model into `./cache/` and logs "Aligned words".
 - **SQLite storage in a browser and on real capture** (automated coverage: `test_e2e.py`, `test_schema.py`). With `WISPER_DATA_DIR` pointing at a copy of real data:
@@ -36,14 +36,11 @@ The same redesign dropped the Add member form's per-campaign **role** and **char
   - Job history page, filters, paging, and a historical job's page after a restart.
   - Recording end to end: record a few minutes, local and Discord. Add markers, including two in quick succession, and edit the notes mid-session, then stop. After stop, only `combined.flac` and (local) `live_transcript.md` remain; Discord also keeps unbound users' `per-user/<uid>/`. Transcribe it, play it back, and jump to a marker.
   - Search: edit a transcript in Obsidian while the server runs and search for the new words (the result shows "changed — reindexing", then matches after a reload).
-- **Campaign folders, real journal fold:** fold a session into a campaign journal with a real LLM and confirm `<folder> Journal.md` updates in the campaign folder (rehearsals covered it only with a mocked LLM).
 - **macOS loopback.** Record page on a Mac with BlackHole installed: BlackHole appears under System Audio and captures audio.
-- **Shipped 2026-10-06, verified only by automated tests** — steps in `LIVE_AUDIO_TEST_PLAN.md`:
+- **Shipped 2026-10-06, verified only by automated tests** — steps in `live-audio-test-plan.md`:
   - Switching an input device mid-session, and recovering a degraded session (§1a, real devices).
-  - The Discord channel picker with a real bot token (§1e).
-  - Combined summary and recaps in the browser, and keep-files delete + re-create (§2c–2d). Generation itself was checked once with a real LLM.
+  - The Discord channel picker with a real bot token (§2).
   - Live ticker shows a markup-like speaker name as text (§1b).
-  - Stop frees the GPU on NVIDIA/CUDA and on Windows (§5); rehearsed only on Apple Silicon.
 - **Diarize stage progress (shipped 2026-10-25, verified by a Node-run test of the page script only).** On a real web job, watch the job page:
   - The bar only moves forward.
   - The step label reads *Diarizing (1/2: segmentation)…*, then *(2/2: speaker embeddings)…*, then *Aligning words…*.

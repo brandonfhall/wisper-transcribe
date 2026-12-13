@@ -41,7 +41,7 @@
       "Bash(git -C /Users/brandon/VSCode/wisper-transcribe commit -m ' *)",
       "Bash(git -C /Users/brandon/VSCode/wisper-transcribe status)",
       "Bash(git -C /Users/brandon/VSCode/wisper-transcribe diff)",
-      "Bash(git -C /Users/brandon/VSCode/wisper-transcribe add .claude/settings.json plan.md)",
+      "Bash(git -C /Users/brandon/VSCode/wisper-transcribe add .claude/settings.json docs/dev/plan.md)",
       "Bash(.venv/bin/pytest *)",
       "Bash(.venv/bin/python -m pytest *)",
       "Bash(.venv/Scripts/pytest *)",

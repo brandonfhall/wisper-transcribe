@@ -8,7 +8,7 @@
 - Tests inject ``audio_source_factory=`` instead of a real sidecar.
 
 The wire format is the stable interface: a Python sidecar emitting the same
-frames can replace the Java one (see plan.md, "DAVE sidecar → Python").
+frames can replace the Java one (see docs/dev/plan.md, "DAVE sidecar → Python").
 """
 from __future__ import annotations
 

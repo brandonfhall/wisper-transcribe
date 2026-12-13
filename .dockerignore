@@ -15,8 +15,7 @@ build/
 tests/
 example-file/
 CLAUDE.md
-plan.md
-architecture.md
+docs/dev/
 
 # Secrets and user data (never bake into image)
 .env
