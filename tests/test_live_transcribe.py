@@ -40,6 +40,47 @@ def _silence_i16(seconds: float) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Level scale (0-100, pinned to 0 dBFS)
+# ---------------------------------------------------------------------------
+
+def test_level_scale_is_pinned_to_full_scale_and_minus_60_dbfs():
+    from wisper_transcribe.web.live_transcribe import FULL_SCALE, level_from_rms
+
+    assert level_from_rms(FULL_SCALE) == 100.0           # 0 dBFS
+    assert level_from_rms(FULL_SCALE * 10) == 100.0      # clamped above full scale
+    assert level_from_rms(FULL_SCALE / 1000) == 0.0      # -60 dBFS
+    assert level_from_rms(0.0) == 0.0                    # silence
+    assert level_from_rms(FULL_SCALE / 10) == pytest.approx(200 / 3)  # -20 dBFS
+
+
+def test_level_scale_is_logarithmic():
+    """Each tenfold rise in RMS (20 dB) adds the same 33.3 points."""
+    from wisper_transcribe.web.live_transcribe import level_from_rms
+
+    assert level_from_rms(1000) - level_from_rms(100) == pytest.approx(100 / 3)
+    assert level_from_rms(3000) - level_from_rms(300) == pytest.approx(100 / 3)
+
+
+@pytest.mark.parametrize("level", [1, 25, 32, 50, 99, 100])
+def test_rms_from_level_inverts_level_from_rms(level):
+    from wisper_transcribe.web.live_transcribe import level_from_rms, rms_from_level
+
+    assert level_from_rms(rms_from_level(level)) == pytest.approx(level)
+
+
+def test_level_zero_means_no_floor():
+    from wisper_transcribe.web.live_transcribe import rms_from_level
+
+    assert rms_from_level(0) == 0.0
+    assert rms_from_level(-10) == 0.0
+
+
+def test_default_noise_floor_keeps_its_old_strength():
+    """The default moved from 300 RMS to level 32: within a few RMS of it."""
+    assert NOISE_FLOOR_RMS == pytest.approx(300, abs=5)
+
+
+# ---------------------------------------------------------------------------
 # LiveRingBuffer
 # ---------------------------------------------------------------------------
 
@@ -244,6 +285,30 @@ def test_transcribe_array_returns_transcription_segments(monkeypatch):
     assert result[0].text == "hello there"
 
 
+def test_transcribe_array_passes_hotwords_as_one_string(monkeypatch):
+    model = _install_fake_model(monkeypatch, [])
+    transcribe_array(np.zeros(RATE, dtype=np.float32), device="cpu", hotwords=["Kyra", "Golarion"])
+    assert model.transcribe.call_args.kwargs["hotwords"] == "Kyra, Golarion"
+
+
+def test_transcribe_array_without_hotwords_passes_none(monkeypatch):
+    model = _install_fake_model(monkeypatch, [])
+    transcribe_array(np.zeros(RATE, dtype=np.float32), device="cpu")
+    assert model.transcribe.call_args.kwargs["hotwords"] is None
+
+
+def test_run_live_loop_passes_hotwords_to_every_chunk(monkeypatch):
+    model = _install_fake_model(monkeypatch, [_fake_whisper_segment(0.0, 1.0, "yo")])
+    buf = LiveRingBuffer()
+    buf.push(_tone_i16(1.0, 1000), _silence_i16(1.0), _tone_i16(1.0, 1000))
+    buf.push(_silence_i16(1.0), _silence_i16(1.0), _silence_i16(1.0))
+    stop_event = threading.Event()
+    with patch("faster_whisper.vad.get_speech_timestamps", return_value=[{"start": 0, "end": RATE}]):
+        run_live_loop(buf, stop_event, lambda line: stop_event.set(), hotwords=["Kyra"],
+                      model_size="base", device="cpu", poll_interval_s=0.0, sleep_fn=lambda s: None)
+    assert model.transcribe.call_args.kwargs["hotwords"] == "Kyra"
+
+
 def test_transcribe_array_skips_blank_segments(monkeypatch):
     _install_fake_model(monkeypatch, [_fake_whisper_segment(0.0, 1.0, "   ")])
     audio = np.zeros(RATE, dtype=np.float32)
@@ -281,6 +346,45 @@ def test_commit_and_transcribe_uses_custom_mic_label(monkeypatch):
         model_size="base", device="cpu", mic_label="Brandon",
     )
     assert lines[0].speaker == "Brandon"
+
+
+class _FakeLabeler:
+    def __init__(self, name):
+        self.name = name
+        self.spans = []
+
+    def label(self, system_span):
+        self.spans.append(system_span)
+        return self.name
+
+
+def _two_lines(monkeypatch):
+    """A chunk whose first line is mic-dominant and second system-dominant."""
+    _install_fake_model(monkeypatch, [
+        _fake_whisper_segment(0.0, 1.0, "mine"),
+        _fake_whisper_segment(1.0, 2.0, "theirs"),
+    ])
+    n = RATE
+    mic = np.concatenate([np.full(n, 5000), np.zeros(n)]).astype("<i2").tobytes()
+    system = np.concatenate([np.zeros(n), np.full(n, 5000)]).astype("<i2").tobytes()
+    return mic, system, system
+
+
+def test_commit_and_transcribe_labeler_names_only_other_lines(monkeypatch):
+    mic, system, mixed = _two_lines(monkeypatch)
+    labeler = _FakeLabeler("Alice")
+    lines = commit_and_transcribe(mic, system, mixed, chunk_start_s=0.0, device="cpu",
+                                  labeler=labeler)
+    assert [line.speaker for line in lines] == ["You", "Alice"]
+    assert len(labeler.spans) == 1
+    assert len(labeler.spans[0]) == RATE  # the system track over that line only
+
+
+def test_commit_and_transcribe_unmatched_voice_stays_other(monkeypatch):
+    mic, system, mixed = _two_lines(monkeypatch)
+    lines = commit_and_transcribe(mic, system, mixed, chunk_start_s=0.0, device="cpu",
+                                  labeler=_FakeLabeler(None))
+    assert [line.speaker for line in lines] == ["You", "Other"]
 
 
 def test_commit_and_transcribe_empty_mixed_returns_no_lines(monkeypatch):

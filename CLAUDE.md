@@ -77,9 +77,9 @@ python scripts/alignment_eval.py score alignment-eval/*/
 # Re-run before changing the aligner, smoothing thresholds, or the forced_alignment default
 
 # Measure live per-speaker labeling offline (output: live-diarization-eval/, gitignored)
-python scripts/live_diarization_eval.py run <transcript-id-or-stem> --threshold 0.55
+python scripts/live_diarization_eval.py run <transcript-id-or-stem>   # defaults to the shipped threshold
 python scripts/live_diarization_eval.py score live-diarization-eval/*/
-# Re-run before changing the live voice-pool threshold or embedding model
+# Re-run before changing web/live_speakers.py's thresholds or the embedding model
 ```
 
 ---

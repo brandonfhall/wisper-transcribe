@@ -134,12 +134,13 @@ def test_start_session_passes_through_name(tmp_path):
     mgr.stop_session()
 
 
-def test_start_session_defaults_name_to_none(tmp_path):
+def test_start_session_without_a_name_gets_a_dated_default(tmp_path):
+    """Unknown campaign slug: the generic ``Recording YYYY-MM-DD`` default."""
     mgr = LocalCaptureManager(
         data_dir=tmp_path, capture_factory=scripted_capture_factory({}), ticker=instant_ticker(0),
     )
     rec = mgr.start_session("campaign-1", "mic-dev", "sys-dev")
-    assert rec.name is None
+    assert rec.name == f"Recording {rec.started_at.astimezone():%Y-%m-%d}"
     mgr.stop_session()
 
 
@@ -161,8 +162,7 @@ def test_device_names_fall_back_to_id_when_not_given(tmp_path):
         capture_factory=scripted_capture_factory({}),
         ticker=instant_ticker(0),
     )
-    rec = mgr.start_session(None, "mic-dev", "sys-dev")
-    assert rec.name is None
+    mgr.start_session(None, "mic-dev", "sys-dev")
     assert mgr.current_device_ids() == {"mic": "mic-dev", "system": "sys-dev"}
     mgr.stop_session()
 

@@ -390,6 +390,28 @@ def _insert_rejoin(conn: sqlite3.Connection, recording_id: str, attempt: RejoinA
 # CRUD
 # ---------------------------------------------------------------------------
 
+def default_recording_name(
+    campaign_slug: Optional[str],
+    started_at: Optional[datetime] = None,
+    data_dir: Optional[Path] = None,
+) -> str:
+    """The name a recording gets when none is typed at Start.
+
+    ``<campaign display name> YYYY-MM-DD`` for a recording in a campaign,
+    else ``Recording YYYY-MM-DD``, in the server's local date. Names needn't
+    be unique: two sessions on one day share it, and their transcripts get
+    ``(2)``-style stems from ``next_free_stem``.
+    """
+    local = (started_at or datetime.now(timezone.utc)).astimezone()
+    campaign_name = None
+    if campaign_slug:
+        with db.connection(data_dir) as conn:
+            row = conn.execute("SELECT display_name FROM campaigns WHERE slug = ?",
+                               (campaign_slug,)).fetchone()
+        campaign_name = row[0] if row is not None else None
+    return f"{campaign_name or 'Recording'} {local:%Y-%m-%d}"
+
+
 def create_recording(
     voice_channel_id: str,
     guild_id: str,
@@ -402,15 +424,20 @@ def create_recording(
 
     `source` backs local capture sessions (`web/local_capture.py`):
     `voice_channel_id`/`guild_id` are empty strings there.
-    `name` is an optional user-supplied session title, set at session
-    start -- display-only, never used in a file path. Device names are not
-    stored; capture threads hold device ids in memory.
+    `name` is the session title typed at Start; blank gets
+    ``default_recording_name()`` (campaign + date), so no page or transcript
+    falls back to the id. Display-only, never used in a file path directly
+    (a transcript stem is repaired from it). Device names are not stored;
+    capture threads hold device ids in memory.
     """
     recording_id = str(uuid.uuid4())
+    started_at = datetime.now(timezone.utc)
+    if not (name and name.strip()):
+        name = default_recording_name(campaign_slug, started_at, data_dir)
     recording = Recording(
         id=recording_id,
         campaign_slug=campaign_slug,
-        started_at=datetime.now(timezone.utc),
+        started_at=started_at,
         ended_at=None,
         status="recording",
         voice_channel_id=voice_channel_id,
