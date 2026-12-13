@@ -1743,7 +1743,7 @@ def test_transcribe_recording_handoff(client):
         resp = c.post(f"/recordings/{rec.id}/transcribe", follow_redirects=False)
 
     assert resp.status_code == 303
-    assert f"/recordings/{rec.id}" in resp.headers["location"]
+    assert resp.headers["location"] == f"/transcribe/jobs/{fake_job.id}"
 
     loaded = load_recordings(tmp_path)[rec.id]
     assert loaded.status == "transcribing"
@@ -1968,6 +1968,28 @@ def test_transcribe_recording_unnamed_passes_its_default_name_as_title(client):
     assert kwargs["title"] == rec.name == f"Recording {rec.started_at.astimezone():%Y-%m-%d}"
 
 
+
+def test_transcribing_recording_page_links_to_the_job(client):
+    """Coming back to a transcribing recording still reaches the job's progress page."""
+    from wisper_transcribe.web.jobs import Job as JobCls
+    import uuid as _uuid
+
+    from ._seed import seed_recording
+
+    c, tmp_path = client
+    rec = seed_recording(tmp_path)
+    fake_job = JobCls(
+        id=str(_uuid.uuid4()), status="pending", created_at=rec.started_at,
+        input_path=str(tmp_path / "recordings" / rec.id / "combined.wav"), kwargs={}, name=rec.id,
+    )
+    queue = c.app.state.job_queue
+    with patch.object(queue, "submit", side_effect=_queue_fake_job(queue, fake_job)):
+        c.post(f"/recordings/{rec.id}/transcribe", follow_redirects=False)
+
+    html = c.get(f"/recordings/{rec.id}").text
+    assert f'href="/transcribe/jobs/{fake_job.id}"' in html
+    assert "View progress" in html
+
 def test_failed_transcription_leaves_recording_transcribable(client):
     """"transcribing" is derived from an active job, so a failed or cancelled
     job needs no status revert: the recording is transcribable again."""
@@ -2114,8 +2136,7 @@ def test_transcribe_recording_no_audio_regression_after_real_bot_session(client)
         resp = c.post(f"/recordings/{rec.id}/transcribe", follow_redirects=False)
 
     assert resp.status_code == 303
-    assert "error=no_audio" not in resp.headers["location"]
-    assert f"/recordings/{rec.id}" in resp.headers["location"]
+    assert resp.headers["location"] == f"/transcribe/jobs/{fake_job.id}"
     mock_submit.assert_called_once()
 
     assert mock_submit.call_args.args[0] == str(loaded.combined_path)
