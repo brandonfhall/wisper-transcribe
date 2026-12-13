@@ -499,6 +499,38 @@ def test_live_noise_floor_updates_running_job(client):
     assert job.kwargs["noise_floor"] == pytest.approx(rms_from_level(40))  # the job keeps RMS
 
 
+
+def test_live_noise_floor_updates_a_discord_sessions_job(client):
+    """The slider applies to a Discord session's live job too."""
+    c, data_dir = client
+    from wisper_transcribe.recording_manager import create_recording
+    from wisper_transcribe.web.live_transcribe import rms_from_level
+
+    rec = create_recording("", "", data_dir=data_dir, source="discord")
+    rec.status = "recording"
+    c.app.state.bot_manager = _FakeLCMWithActiveRecording(rec)
+    c.app.state.local_capture_manager = _FakeLCMWithActiveRecording(None)
+
+    job = _make_live_job(rec.id, [])
+    c.app.state.job_queue._jobs[job.id] = job
+
+    resp = c.post("/api/record/live-noise-floor", json={"level": 20})
+    assert resp.status_code == 200
+    assert job.kwargs["noise_floor"] == pytest.approx(rms_from_level(20))
+
+
+def test_live_noise_floor_ignores_a_finished_session(client):
+    c, data_dir = client
+    from wisper_transcribe.recording_manager import create_recording
+
+    rec = create_recording("", "", data_dir=data_dir, source="discord")
+    rec.status = "completed"
+    c.app.state.bot_manager = _FakeLCMWithActiveRecording(rec)
+    c.app.state.local_capture_manager = _FakeLCMWithActiveRecording(None)
+
+    resp = c.post("/api/record/live-noise-floor", json={"level": 20})
+    assert resp.status_code == 400
+
 _NO_DEVICES = {"mics": [], "loopbacks": [], "available": True}
 
 
@@ -529,6 +561,20 @@ def test_record_page_slider_defaults_before_the_live_job_exists(client):
         html = c.get("/record").text
     assert f'max="100" step="1" value="{round(NOISE_FLOOR_LEVEL)}"' in html
 
+
+
+def test_record_page_shows_slider_but_no_track_meters_for_discord(client):
+    from wisper_transcribe.recording_manager import create_recording
+
+    c, data_dir = client
+    rec = create_recording("", "", data_dir=data_dir, source="discord")
+    rec.status = "recording"
+    with patch("wisper_transcribe.web.routes.record._current_active_recording", return_value=rec), \
+         patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=_NO_DEVICES):
+        html = c.get("/record").text
+    assert 'id="noise-floor-slider"' in html
+    assert 'id="level-meter-mic"' not in html
+    assert 'id="switch-device-btn"' not in html
 
 # ---------------------------------------------------------------------------
 # GET /record/sse -- level-gauge fields for a local session.

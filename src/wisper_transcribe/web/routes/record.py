@@ -352,16 +352,16 @@ async def record_switch_device(request: Request):
 
 @router.post("/api/record/live-noise-floor")
 async def record_live_noise_floor(request: Request):
-    """Live-update the noise floor of the running local session's JOB_LIVE
-    job (Record page slider). No effect on a Discord session -- those
-    don't run JOB_LIVE at all.
+    """Live-update the noise floor of the active session's JOB_LIVE job
+    (Record page slider), local or Discord. A Discord preview compares each
+    user's frame loudness against it; a local one, each track's.
 
     Takes ``{"level": 0-100}`` on the gauges' scale (``live_transcribe``'s
     level scale); the job stores the matching int16 RMS.
     """
-    lcm = get_local_capture_manager(request)
-    if lcm is None or lcm.active_recording is None or lcm.active_recording.status not in ACTIVE_STATUSES:
-        return JSONResponse({"detail": "no active local session"}, status_code=400)
+    active = _current_active_recording(request)
+    if active is None:
+        return JSONResponse({"detail": "no active session"}, status_code=400)
 
     try:
         body = await request.json()
@@ -375,7 +375,7 @@ async def record_live_noise_floor(request: Request):
         return JSONResponse({"detail": "level must be between 0 and 100"}, status_code=400)
 
     queue = get_queue(request)
-    job = queue.find_live_job_for_recording(lcm.active_recording.id)
+    job = queue.find_live_job_for_recording(active.id)
     if job is None:
         return JSONResponse({"detail": "no active live transcription job"}, status_code=404)
 
