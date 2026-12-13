@@ -1176,7 +1176,9 @@ def _submit_recording_transcription(recording, request: Request, data_dir: Path)
 
 @router.post("/recordings/{recording_id}/transcribe", response_class=HTMLResponse)
 async def recording_transcribe_html(recording_id: str, request: Request) -> RedirectResponse:
-    """Hand off a completed recording to the transcription JobQueue."""
+    """Hand off a completed recording to the transcription JobQueue and open
+    the job's progress page, as an upload does. Redirects via ``job.id``
+    (server-generated uuid4), never the request's recording id."""
     safe_id = _validate_recording_id(recording_id)
     if safe_id is None:
         return invalid_input_response("Invalid recording ID")
@@ -1187,8 +1189,8 @@ async def recording_transcribe_html(recording_id: str, request: Request) -> Redi
     if recording is None:
         return error_redirect("/recordings", "not_found")
 
-    _job, error = _submit_recording_transcription(recording, request, data_dir)
+    job, error = _submit_recording_transcription(recording, request, data_dir)
     if error is not None:
         return error_redirect(f"/recordings/{recording.id}", error)
 
-    return RedirectResponse(url=f"/recordings/{recording.id}", status_code=303)
+    return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)

@@ -139,6 +139,7 @@
         <div style="display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--color-accent)">
           <span class="dot-live" style="width:8px;height:8px"></span>
           Transcribing…
+          {% if recording.job_id %}<a href="/transcribe/jobs/{{ recording.job_id }}" class="btn btn-secondary btn-sm" style="margin-left:8px">View progress</a>{% endif %}
         </div>
         {% elif recording.status == 'transcribed' %}
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">

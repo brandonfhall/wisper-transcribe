@@ -178,7 +178,7 @@ If another job is already running when you start, the Record page warns that the
 
 ### After recording
 
-- Stopping never starts transcription automatically. Click **Transcribe** on the recording (or from **Transcripts → Awaiting transcription**) to run the full diarized pass. The live draft stays on the recording's detail page until then.
+- Stopping never starts transcription automatically. Click **Transcribe** on the recording (or from **Transcripts → Awaiting transcription**) to run the full diarized pass. It opens the job's progress page, as an upload does; the recording's page shows **View progress** while it runs. The live draft stays on the recording's detail page until the transcript exists.
 - **Campaign:** a recording shows the campaign its transcript is in. Moving the transcript to another campaign moves the recording with it. Before a transcript exists, it shows the campaign chosen when recording started.
 - **Transcript name:** a recording's transcript is named after the session name you typed at Start (characters a file name can't hold, like `:` or `/`, become `-`), so the Campaign page lists it by that name. A session started without a name gets its campaign and date (`Curse of Strahd 2026-03-07`), or `Recording 2026-03-07`. If the name is taken in that campaign, as with two sessions on one day, it gets ` (2)`, as an upload does.
 - **Re-transcribe** asks first, then replaces the recording's transcript (same name, same campaign place). If a transcription fails or you stop it, the recording is simply transcribable again.
