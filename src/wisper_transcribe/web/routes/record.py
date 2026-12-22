@@ -30,6 +30,7 @@ from wisper_transcribe.recording_manager import (
     load_recordings,
 )
 from wisper_transcribe.web._responses import error_redirect, invalid_input_response
+from wisper_transcribe.web.discord_bot import DISCORD_ERRORS, SidecarError
 from wisper_transcribe.web.jobs import resume_slice
 from wisper_transcribe.web.local_capture import (
     ACTIVE_STATUSES,
@@ -131,6 +132,8 @@ async def record_start(request: Request):
         )
     except RuntimeError:
         return JSONResponse({"detail": "recording already in progress"}, status_code=409)
+    except SidecarError as exc:
+        return JSONResponse({"detail": DISCORD_ERRORS[exc.code]}, status_code=503)
 
     queue_busy = _start_discord_live_transcription(request, bm, recording, get_data_dir())
     payload = _recording_to_dict(recording)
@@ -697,6 +700,11 @@ async def record_page(request: Request) -> HTMLResponse:
         live_job = get_queue(request).find_live_job_for_recording(active_recording.id)
         if live_job is not None:
             noise_floor_level = level_from_rms(live_job.kwargs.get("noise_floor", NOISE_FLOOR_RMS))
+    # A start that was refused, else why the last Discord session failed.
+    discord_error = DISCORD_ERRORS.get(request.query_params.get("error", ""))
+    bm = get_bot_manager(request)
+    if discord_error is None and active_recording is None and bm is not None:
+        discord_error = DISCORD_ERRORS.get(bm.last_error)
     return templates.TemplateResponse(
         request,
         "record.html",
@@ -705,6 +713,7 @@ async def record_page(request: Request) -> HTMLResponse:
             "campaigns": campaigns,
             "active_recording": active_recording,
             "active_markers": active_markers,
+            "discord_error": discord_error,
             "noise_floor_level": round(noise_floor_level),
             "discord_presets": cfg.get("discord_presets", []),
             "default_guild": cfg.get("discord_default_guild", ""),
@@ -782,6 +791,8 @@ async def record_start_html(
         )
     except RuntimeError:
         return error_redirect("/record", "already_active")
+    except SidecarError as exc:
+        return error_redirect("/record", exc.code)
 
     if _start_discord_live_transcription(request, bm, recording, get_data_dir()):
         return RedirectResponse(url="/record?error=live_delayed", status_code=303)

@@ -3,8 +3,11 @@
 - Python opens a Unix socket server; the JDA sidecar connects and writes
   length-prefixed 48 kHz stereo PCM frames.
 - Wire format: [u32 user_id_len][user_id bytes][u32 pcm_len][pcm bytes]
+- PCM samples are signed 16-bit **big-endian**, as JDA delivers them.
 - ``user_id == "__mixed__"`` is JDA's pre-mixed all-speakers track.
 - Control frame: ``user_id == "__ctrl__"``, pcm = ``struct.pack("<I", close_code)``.
+- The stream ending without a control frame means the sidecar died; the source
+  reports it as ``CLOSE_SIDECAR_LOST`` so the session rejoins.
 - Tests inject ``audio_source_factory=`` instead of a real sidecar.
 
 The wire format is the stable interface: a Python sidecar emitting the same
@@ -15,8 +18,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import struct
 import subprocess
+import time
+from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncIterator, Callable, Optional
@@ -51,9 +57,49 @@ CTRL_USER_ID = "__ctrl__"
 # is written directly as the combined/mixed track rather than re-mixed here.
 MIXED_USER_ID = "__mixed__"
 
-# Close codes: close codes that warrant a retry vs hard abort
-_TRANSIENT = frozenset({4009, 4015})
-_PERMANENT = frozenset({4014, 4011, 4022})
+# Close codes that end the session. Main.java sends 4004 (bad token), 4011
+# (server or channel not found) and 4014 (kicked, channel deleted, permission
+# lost); anything else is retried.
+_PERMANENT = frozenset({4004, 4011, 4014, 4022})
+# Discord's "voice server crashed", reused for a sidecar that dies.
+CLOSE_SIDECAR_LOST = 4015
+
+# How long the sidecar gets to connect back, to leave the channel by itself
+# once stdin closes, and to die after each signal.
+_CONNECT_TIMEOUT_S = 15.0
+_EXIT_TIMEOUT_S = 3.0
+# A connection that lasted this long was good: the next drop starts a fresh
+# set of rejoin attempts.
+_GOOD_CONNECTION_S = 60.0
+
+
+# Why a session failed, by the generic code used in ``?error=`` and
+# ``BotManager.last_error``. Shown on the Record page and returned by the API.
+DISCORD_ERRORS = {
+    "discord_unsupported": "Discord recording doesn't run natively on Windows. "
+                           "Run wisper in Docker or WSL to use it.",
+    "discord_no_java": "Discord recording needs Java 25 or newer, and none was found.",
+    "discord_no_sidecar": "The Discord bot program (discord-bot-all.jar) isn't installed. "
+                          "The Docker image includes it.",
+    "discord_no_token": "No Discord bot token is set. Add one on the Config page.",
+    "discord_bad_token": "Discord rejected the bot token. Check it on the Config page.",
+    "discord_not_found": "The bot can't see that server or voice channel. "
+                         "Check that it was invited and that the IDs are right.",
+    "discord_start_failed": "The Discord bot program didn't start. The server log says why.",
+    "discord_disconnected": "The bot was disconnected from the voice channel and the session "
+                            "ended. What it recorded was saved.",
+    "discord_failed": "The Discord session stopped on an error. Anything it recorded was kept; "
+                      "open the recording to recover it.",
+}
+_ERROR_BY_CLOSE_CODE = {4004: "discord_bad_token", 4011: "discord_not_found"}
+
+
+class SidecarError(Exception):
+    """The Discord sidecar can't run. ``code`` is a key of ``DISCORD_ERRORS``."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +112,7 @@ def _find_sidecar_jar() -> Path:
     Lookup order:
       1. WISPER_SIDECAR_JAR env var
       2. discord-bot/discord-bot-all.jar alongside the running process (Docker)
-      3. discord-bot/ directory in the package install tree
+      3. discord-bot/ in the repo root, or Gradle's output folder below it
     """
     env = os.environ.get("WISPER_SIDECAR_JAR", "").strip()
     if env:
@@ -80,9 +126,9 @@ def _find_sidecar_jar() -> Path:
     # Editable/development install: JAR in the repo root
     import wisper_transcribe
     pkg_dir = Path(wisper_transcribe.__file__).resolve().parent.parent.parent
-    repo_jar = pkg_dir / "discord-bot" / "discord-bot-all.jar"
-    if repo_jar.exists():
-        return repo_jar
+    for folder in (pkg_dir / "discord-bot", pkg_dir / "discord-bot" / "build" / "libs"):
+        if (folder / "discord-bot-all.jar").exists():
+            return folder / "discord-bot-all.jar"
 
     raise FileNotFoundError(
         "JDA sidecar JAR not found. Build it with: cd discord-bot && gradle shadowJar\n"
@@ -90,14 +136,34 @@ def _find_sidecar_jar() -> Path:
     )
 
 
+def sidecar_problem() -> Optional[SidecarError]:
+    """Why the sidecar can't be started on this machine, or None."""
+    if not hasattr(asyncio, "start_unix_server"):
+        return SidecarError(
+            "discord_unsupported",
+            "Discord recording needs Unix sockets, which Python doesn't offer on Windows; "
+            "run wisper in Docker or WSL")
+    if shutil.which("java") is None:
+        return SidecarError("discord_no_java", "Java was not found; Discord recording needs Java 25+")
+    try:
+        jar = _find_sidecar_jar()
+    except FileNotFoundError as exc:
+        return SidecarError("discord_no_sidecar", str(exc))
+    if not jar.is_file():
+        return SidecarError("discord_no_sidecar", f"WISPER_SIDECAR_JAR does not exist: {jar}")
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Unix socket frame reader
 # ---------------------------------------------------------------------------
 
-async def _read_frame(reader: asyncio.StreamReader) -> Optional[tuple[str, bytes]]:
-    """Read one length-prefixed frame from the socket.
+async def _read_frame(reader: asyncio.StreamReader) -> tuple[str, bytes]:
+    """Read one length-prefixed frame: ``(user_id, pcm_bytes)``.
 
-    Returns (user_id, pcm_bytes) or None on EOF.
+    Raises ``IncompleteReadError`` at the end of the stream. Don't wrap it in a
+    timeout: cancelling a half-read frame loses its first bytes, and every
+    later frame is then misread.
     """
     # user_id_len (4-byte big-endian)
     raw_len = await reader.readexactly(4)
@@ -128,19 +194,21 @@ async def _unix_socket_source(
     Opens a Unix domain socket server, spawns the JDA fat JAR as a subprocess
     (which connects back as a client), and yields (user_id, pcm) tuples read
     from the wire. Control frames (__ctrl__) are yielded to the caller for
-    disconnect handling.
+    disconnect handling; a sidecar that dies without sending one ends the
+    stream with a ``CLOSE_SIDECAR_LOST`` frame.
+
+    Raises ``SidecarError`` when the sidecar never connects. However it ends,
+    the sidecar is stopped and the socket removed before it returns, so close
+    it (``aclosing``) before opening another.
     """
     from wisper_transcribe.config import get_data_dir
 
     data_dir = get_data_dir()
     socket_path = data_dir / "discord-bot.sock"
-
-    # Remove stale socket file
-    if socket_path.exists():
-        socket_path.unlink()
+    socket_path.unlink(missing_ok=True)  # left by a crash
 
     # Use a Future to capture the first (and only) connection
-    connected: asyncio.Future = asyncio.Future()
+    connected: asyncio.Future = asyncio.get_running_loop().create_future()
 
     async def _on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         if not connected.done():
@@ -158,65 +226,79 @@ async def _unix_socket_source(
         "--voice-channel", voice_channel_id,
         "--socket", str(socket_path),
     ]
+    log.info("Starting JDA sidecar: %s", ["***" if arg == token else arg for arg in cmd])
 
-    safe_cmd = list(cmd)
+    server = await asyncio.start_unix_server(_on_connect, path=str(socket_path))
+    proc: Optional[asyncio.subprocess.Process] = None
     try:
-        ti = safe_cmd.index("--token")
-        safe_cmd[ti + 1] = "***"
-    except (ValueError, IndexError):
-        pass
-    log.info("Starting JDA sidecar: %s", safe_cmd)
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=subprocess.PIPE,
-    )
-
-    server = await asyncio.start_unix_server(
-        _on_connect,
-        path=str(socket_path),
-    )
-
-    try:
-        # Wait for the Java sidecar to connect (15 s timeout)
-        reader, writer = await asyncio.wait_for(connected, timeout=15.0)
+        proc = await asyncio.create_subprocess_exec(*cmd, stdin=subprocess.PIPE)
+        exited = asyncio.ensure_future(proc.wait())
+        try:
+            await asyncio.wait({connected, exited}, timeout=_CONNECT_TIMEOUT_S,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            exited.cancel()
+        if not connected.done():
+            raise SidecarError("discord_start_failed",
+                               f"the JDA sidecar did not connect (exit code {proc.returncode})")
+        reader, _writer = connected.result()
         log.info("JDA sidecar connected on %s", socket_path)
 
+        # No timeout or process polling: a sidecar that exits closes its end.
+        told_why = False
         while True:
             try:
-                frame = await asyncio.wait_for(_read_frame(reader), timeout=1.0)
-            except asyncio.TimeoutError:
-                if proc.returncode is not None:
-                    log.info("JDA sidecar exited with code %s", proc.returncode)
-                    break
-                continue
-            except asyncio.IncompleteReadError:
-                log.info("JDA sidecar closed connection")
+                frame = await _read_frame(reader)
+            except (asyncio.IncompleteReadError, ConnectionError):
                 break
-
-            if frame is None:
-                break
+            told_why = told_why or frame[0] == CTRL_USER_ID
             yield frame
-
+        if not told_why:
+            log.warning("The JDA sidecar stopped without a disconnect code")
+            yield CTRL_USER_ID, struct.pack("<I", CLOSE_SIDECAR_LOST)
     finally:
-        server.close()
-        await server.wait_closed()
+        try:
+            await _stop_sidecar(proc, connected, server)
+        finally:
+            if proc is not None and proc.returncode is None:
+                proc.kill()  # cleanup itself was cancelled
+            socket_path.unlink(missing_ok=True)
 
-        if proc.returncode is None:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except (ProcessLookupError, asyncio.TimeoutError):
-                proc.kill()
 
-        if socket_path.exists():
+async def _stop_sidecar(
+    proc: Optional[asyncio.subprocess.Process],
+    connected: asyncio.Future,
+    server: asyncio.AbstractServer,
+) -> None:
+    """Close the connection, stop the sidecar, then close the server.
+
+    In that order: ``Server.wait_closed()`` waits for open connections, so
+    awaiting it first never returns. Closing the connection also frees a
+    sidecar blocked on writing to it, and closing stdin asks it to leave the
+    voice channel; signals follow only if it doesn't.
+    """
+    if connected.done() and not connected.cancelled():
+        connected.result()[1].close()
+    if proc is not None and proc.returncode is None:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        for signal_it in (None, proc.terminate, proc.kill):
             try:
-                socket_path.unlink()
-            except OSError:
-                pass
+                if signal_it is not None:
+                    signal_it()
+                await asyncio.wait_for(proc.wait(), timeout=_EXIT_TIMEOUT_S)
+                break
+            except ProcessLookupError:
+                break
+            except asyncio.TimeoutError:
+                log.warning("The JDA sidecar is still running; stopping it harder")
+    server.close()
+    try:
+        await asyncio.wait_for(server.wait_closed(), timeout=_EXIT_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        log.warning("The sidecar's socket did not close in time")
 
 
 # ---------------------------------------------------------------------------
@@ -262,12 +344,19 @@ class BotManager:
         # duration -- see that function's docstring.
         self._combined_segment_started_at: Optional[datetime] = None
         self._stop_event = asyncio.Event()
+        # The whole session (capture, then finalise) and, inside it, the
+        # capture. Stop cancels only the capture: cancelling the finalise
+        # would leave the recording "recording" for good.
         self._task: Optional[asyncio.Task] = None
+        self._capture_task: Optional[asyncio.Task] = None
+        # Why the last session failed: a generic code the Record page shows.
+        self.last_error: Optional[str] = None
         # Live preview (web/discord_live.py): a DiscordLiveBuffer fed from
         # _route_frame, and a callback that ends its JOB_LIVE job when the
         # session finishes on its own.
         self._live_sink = None
         self._live_on_end: Optional[Callable[[], None]] = None
+        self._disk_failing = False
 
     # ------------------------------------------------------------------
     # Lifecycle (mirrors JobQueue)
@@ -278,14 +367,21 @@ class BotManager:
         log.info("BotManager started")
 
     async def stop(self) -> None:
-        """Called from FastAPI lifespan — stops any active session."""
+        """Called from FastAPI lifespan — stops any active session, and waits
+        for its audio to be saved."""
+        self._request_stop()
         if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except (asyncio.CancelledError, Exception):
-                pass
+            await asyncio.wait({self._task})
         log.info("BotManager stopped")
+
+    def _request_stop(self) -> None:
+        """End the capture. Only the first request cancels it: another would
+        interrupt the sidecar's cleanup."""
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        if self._capture_task is not None:
+            self._capture_task.cancel()
 
     # ------------------------------------------------------------------
     # Session control
@@ -335,13 +431,24 @@ class BotManager:
         voice_channel_id: str,
         guild_id: str,
     ) -> Recording:
-        """Create a Recording and start the audio capture task."""
+        """Create a Recording and start the audio capture task.
+
+        Raises ``RuntimeError`` while a session is active, and ``SidecarError``
+        (before anything is created) when Discord recording can't work here.
+        """
         if self._active_recording and self._active_recording.status in {
             "recording", "degraded"
         }:
             raise RuntimeError(
                 f"Session {self._active_recording.id} is already active"
             )
+        if self._task is not None and not self._task.done():
+            raise RuntimeError("the previous session is still being saved")
+        if self._source_factory is _unix_socket_source:
+            problem = sidecar_problem()
+            if problem is not None:
+                log.error("Cannot record Discord: %s", problem)
+                raise problem
 
         recording = create_recording(
             voice_channel_id=voice_channel_id,
@@ -350,6 +457,9 @@ class BotManager:
             data_dir=self._data_dir,
         )
         self._active_recording = recording
+        self.last_error = None
+        self._disk_failing = False
+        self._capture_task = None
         self._stop_event.clear()
         self._task = asyncio.create_task(
             self._session_loop(recording),
@@ -359,14 +469,14 @@ class BotManager:
         return recording
 
     async def stop_session(self) -> None:
-        """Signal the session to stop and wait for it to finalise."""
-        self._stop_event.set()
+        """End the session and wait for it to finalise. Safe to call again.
+
+        Joining and encoding a long session can outlast the wait; it carries
+        on in the background and the recording completes when it is done.
+        """
+        self._request_stop()
         if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await asyncio.wait_for(self._task, timeout=30)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
+            await asyncio.wait({self._task}, timeout=30)
         log.info("Recording session stopped: %s",
                  self._active_recording.id if self._active_recording else "none")
 
@@ -375,26 +485,57 @@ class BotManager:
     # ------------------------------------------------------------------
 
     async def _session_loop(self, recording: Recording) -> None:
-        """Read audio frames, route to writers, handle reconnects."""
+        """Run the capture until it ends or is stopped, then finalise."""
         token = self._resolve_discord_token(recording)
         if token is None:
             self._end_live()  # no _finalise on this path
             return
 
-        attempt = 0
+        if not self._stop_event.is_set():
+            self._capture_task = asyncio.create_task(self._capture(recording, token))
+            await asyncio.wait({self._capture_task})
+            if not self._capture_task.cancelled():
+                exc = self._capture_task.exception()
+                if exc is not None:
+                    self._fail(recording, exc)
+        await self._finalise(recording)
+
+    def _fail(self, recording: Recording, exc: BaseException) -> None:
+        """Record why a capture ended on an error; the session becomes failed."""
+        self.last_error = exc.code if isinstance(exc, SidecarError) else "discord_failed"
+        log.error("Discord recording %s failed: %s", recording.id, exc, exc_info=exc)
+        self._set_status(recording, "failed")
+
+    def _set_status(self, recording: Recording, status: str) -> None:
+        """Set the status here and in the database. Never raises: a database
+        error must not end the capture or skip the finalise."""
+        recording.status = status
+        if status in ("failed", "completed"):
+            recording.ended_at = datetime.now(timezone.utc)
         try:
-            while not self._stop_event.is_set():
-                result = await self._run_connection_attempt(recording, token, attempt)
-                if result is None:   # fatal disconnect; status already set
+            update_recording_status(recording.id, status, self._data_dir,
+                                    ended_at=recording.ended_at)
+        except Exception:
+            log.warning("Could not save status %s for recording %s", status, recording.id,
+                        exc_info=True)
+
+    async def _capture(self, recording: Recording, token: str) -> None:
+        """Read audio frames, route to writers, handle reconnects."""
+        attempt = 0
+        while True:
+            try:
+                following = await self._run_connection_attempt(recording, token, attempt)
+            except SidecarError as exc:
+                if attempt == 0:
+                    raise
+                # A rejoin that couldn't start counts as another drop.
+                log.warning("Rejoin failed: %s", exc)
+                if not await self._handle_disconnect(recording, CLOSE_SIDECAR_LOST, attempt):
                     return
-                if result:           # transient disconnect; schedule reconnect
-                    attempt += 1
-                else:                # clean exit or stop requested
-                    break
-        except asyncio.CancelledError:
-            pass  # clean stop via stop_session()
-        finally:
-            await self._finalise(recording)
+                following = attempt + 1
+            if following is None:
+                return
+            attempt = following
 
     def _resolve_discord_token(self, recording: Recording) -> Optional[str]:
         """Return the configured bot token, or None after aborting the recording."""
@@ -407,31 +548,35 @@ class BotManager:
                 log.error(
                     "No Discord bot token configured; aborting recording %s", recording.id
                 )
-                recording.status = "failed"
-                recording.ended_at = datetime.now(timezone.utc)
-                update_recording_status(recording.id, "failed", self._data_dir,
-                                        ended_at=recording.ended_at)
+                self.last_error = "discord_no_token"
+                self._set_status(recording, "failed")
                 return None
             return "__test_token__"  # non-production source factory; token unused by sidecar
         return token
 
     async def _run_connection_attempt(
         self, recording: Recording, token: str, attempt: int
-    ) -> Optional[bool]:
-        """Drive one sidecar connection. Returns True=reconnect, False=done, None=fatal."""
+    ) -> Optional[int]:
+        """Drive one sidecar connection. Returns the next attempt number, or
+        None when the session is over (its status is already set)."""
         self._ensure_writers(recording)
-        source = self._source_factory(
+        close_code = None
+        started = time.monotonic()
+        # aclosing: the old sidecar and its socket must be gone before a rejoin
+        # opens new ones.
+        async with aclosing(self._source_factory(
             recording.id, recording.voice_channel_id, recording.guild_id, token
-        )
-        async for user_id, pcm in source:
-            if self._stop_event.is_set():
-                return False
-            if user_id == CTRL_USER_ID:
-                close_code = struct.unpack("<I", pcm[:4])[0]
-                should_retry = await self._handle_disconnect(recording, close_code, attempt)
-                return True if should_retry else None
-            self._route_frame(user_id, pcm, recording)
-        return False  # source exhausted cleanly
+        )) as source:
+            async for user_id, pcm in source:
+                if user_id == CTRL_USER_ID:
+                    close_code = struct.unpack("<I", pcm[:4])[0]
+                    break
+                self._route_frame(user_id, pcm, recording)
+        if close_code is None:
+            return None  # source exhausted cleanly
+        if time.monotonic() - started >= _GOOD_CONNECTION_S:
+            attempt = 0
+        return attempt + 1 if await self._handle_disconnect(recording, close_code, attempt) else None
 
     def _ensure_writers(self, recording: Recording) -> None:
         """Initialise the combined-track writer (idempotent across reconnects)."""
@@ -456,7 +601,7 @@ class BotManager:
 
         if user_id == MIXED_USER_ID:
             self._feed_live(user_id, mono_16k)
-            completed_path = self._combined_writer.write(mono_16k)
+            completed_path = self._write(self._combined_writer, mono_16k, recording)
             if completed_path is not None:
                 self._combined_segment_started_at = record_completed_wav_segment(
                     recording.id,
@@ -493,9 +638,30 @@ class BotManager:
                     log.warning("Could not record speaker %s on recording %s", user_id,
                                 recording.id, exc_info=True)
 
-        self._writers[user_id].write(mono_16k)
+        self._write(self._writers[user_id], mono_16k, recording)
         # After the binding above, so the sink's name lookup can see it.
         self._feed_live(user_id, mono_16k)
+
+    def _write(self, writer: SegmentedWavWriter, pcm: bytes, recording: Recording) -> Optional[Path]:
+        """Write to a track. A disk error doesn't end the session: the writer
+        keeps the audio and retries it with the next frame."""
+        try:
+            completed = writer.write(pcm)
+        except OSError as exc:
+            if not self._disk_failing:
+                self._disk_failing = True
+                log.error("Could not save audio for recording %s (%s); retrying", recording.id, exc)
+                if recording.status == "recording":
+                    self._set_status(recording, "degraded")
+            return None
+        if self._disk_failing and not any(
+            w.failing for w in (self._combined_writer, *self._writers.values())
+        ):
+            self._disk_failing = False
+            log.info("Saving audio for recording %s again", recording.id)
+            if recording.status == "degraded":
+                self._set_status(recording, "recording")
+        return completed
 
     async def _handle_disconnect(
         self, recording: Recording, close_code: int, attempt: int
@@ -506,10 +672,8 @@ class BotManager:
                 "Permanent disconnect (code %d) on recording %s — aborting",
                 close_code, recording.id,
             )
-            recording.status = "failed"
-            recording.ended_at = datetime.now(timezone.utc)
-            update_recording_status(recording.id, "failed", self._data_dir,
-                                    ended_at=recording.ended_at)
+            self.last_error = _ERROR_BY_CLOSE_CODE.get(close_code, "discord_disconnected")
+            self._set_status(recording, "failed")
             return False
 
         if attempt >= len(self._backoff):
@@ -517,8 +681,8 @@ class BotManager:
                 "Max retries (%d) exhausted on recording %s — marking degraded",
                 len(self._backoff), recording.id,
             )
-            recording.status = "degraded"
-            update_recording_status(recording.id, "degraded", self._data_dir)
+            self.last_error = "discord_disconnected"
+            self._set_status(recording, "degraded")
             return False
 
         delay = self._backoff[attempt]
@@ -546,15 +710,12 @@ class BotManager:
 
         The FLAC is verified before the joined WAV is deleted; on any failure
         the WAV is kept and becomes the combined file, so the capture still
-        finishes. Returns None when no audio was captured.
+        finishes. Returns None when no audio was captured; raises when the
+        segments couldn't be joined.
         """
         combined_out = combined_wav_path_for(recording_id, self._data_dir)
         combined_out.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            merged = concat_wav_segments(combined_dir, combined_out)
-        except Exception as exc:
-            log.warning("Failed to concatenate combined-track segments: %s", exc)
-            return None
+        merged = concat_wav_segments(combined_dir, combined_out)
         if merged is not None and encode_combined_flac(recording_id, merged, self._data_dir) is not None:
             merged.unlink(missing_ok=True)
             return combined_path_for(recording_id, self._data_dir)
@@ -569,6 +730,9 @@ class BotManager:
         ``combined_path`` points at the file that survived, or stays None when
         no audio was captured. The live preview is detached first and its job
         told to end, whether the user pressed Stop or the session ended itself.
+
+        When the segments can't be joined (disk full) the recording is marked
+        failed, which offers Recover: the segments are all still there.
         """
         self._end_live()
         for writer in self._writers.values():
@@ -599,7 +763,11 @@ class BotManager:
             self._combined_segment_started_at = None
 
             # Joining and encoding a long session takes minutes: off the event loop.
-            merged = await asyncio.to_thread(self._store_combined, recording.id, combined_dir)
+            try:
+                merged = await asyncio.to_thread(self._store_combined, recording.id, combined_dir)
+            except Exception as exc:
+                merged = None
+                self._fail(recording, exc)
             if merged is not None:
                 recording.combined_path = merged
                 log.info("Recording %s combined track written to %s", recording.id, merged)
@@ -613,17 +781,10 @@ class BotManager:
         # Degraded (rejoins exhausted) is a live state: once the session ends it
         # completes like any other, or it would block every new session. The
         # rejoin log keeps the history; only failed is terminal.
-        became_completed = recording.status in ("recording", "degraded")
-        if became_completed:
-            recording.status = "completed"
-            recording.ended_at = datetime.now(timezone.utc)
-
-        # combined.flac's path is derived from the layout, so only a status
-        # change needs writing; a failed status saved by a disconnect handler
-        # is kept.
-        if became_completed:
-            update_recording_status(recording.id, "completed", self._data_dir,
-                                    ended_at=recording.ended_at)
+        if recording.status in ("recording", "degraded"):
+            # combined.flac's path is derived from the layout, so only the
+            # status needs writing.
+            self._set_status(recording, "completed")
             log.info("Recording %s finalised as completed", recording.id)
         # The denoised playback copy is made in the background.
         start_listen_copy(recording.id, self._data_dir)

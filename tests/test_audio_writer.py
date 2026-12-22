@@ -9,9 +9,9 @@ import pytest
 
 from wisper_transcribe.web.audio_writer import (
     SegmentedWavWriter,
+    StreamResampler,
     concat_wav_segments,
     downsample_48k_stereo_to_16k_mono,
-    resample_to_16k_mono,
 )
 
 # ---------------------------------------------------------------------------
@@ -20,7 +20,7 @@ from wisper_transcribe.web.audio_writer import (
 
 def _stereo_48k_frame(value: int = 1000, n_samples: int = 960) -> bytes:
     """One 20 ms 48 kHz stereo 16-bit PCM frame (960 samples/channel)."""
-    sample = struct.pack("<hh", value, value)  # L + R
+    sample = struct.pack(">hh", value, value)  # L + R
     return sample * n_samples
 
 
@@ -177,9 +177,19 @@ def test_downsample_silence_stays_silent():
     assert all(s == 0 for s in samples)
 
 
+def test_downsample_reads_jdas_big_endian_samples():
+    """A 440 Hz tone in JDA's byte order stays a 440 Hz tone. Read in the wrong
+    order it becomes noise with almost no energy at 440 Hz."""
+    t = np.arange(48000) / 48000
+    tone = (8000 * np.sin(2 * np.pi * 440 * t)).astype(">i2")
+    out = downsample_48k_stereo_to_16k_mono(np.repeat(tone, 2).tobytes())
+    energy = np.abs(np.fft.rfft(np.frombuffer(out, dtype="<i2"))) ** 2
+    assert energy[439:442].sum() / energy.sum() > 0.99
+
+
 def test_downsample_averages_left_right():
     """Distinct L/R values average to mono rather than picking one channel."""
-    sample = struct.pack("<hh", 1000, -1000)  # L=1000, R=-1000 -> mono ~0
+    sample = struct.pack(">hh", 1000, -1000)  # L=1000, R=-1000 -> mono ~0
     frame = sample * 960
     out = downsample_48k_stereo_to_16k_mono(frame)
     samples = struct.unpack(f"<{len(out)//2}h", out)
@@ -191,7 +201,7 @@ def test_downsample_ramp_stays_monotonic_and_nonsilent():
     as a (non-decreasing, non-silent) mono ramp — content is not destroyed."""
     n = 960
     values = np.linspace(-30000, 30000, n).astype("<i2")
-    stereo = np.empty(n * 2, dtype="<i2")
+    stereo = np.empty(n * 2, dtype=">i2")
     stereo[0::2] = values
     stereo[1::2] = values
     out = downsample_48k_stereo_to_16k_mono(stereo.tobytes())
@@ -216,57 +226,58 @@ def test_downsample_clips_to_int16_range():
 
 
 # ---------------------------------------------------------------------------
-# resample_to_16k_mono (local capture: arbitrary samplerate, float32)
+# StreamResampler (local capture: arbitrary samplerate, float32)
 # ---------------------------------------------------------------------------
 
-def test_resample_48k_stereo_produces_320_samples_per_20ms_block():
-    """A 20 ms block at 48 kHz (960 frames) resamples to exactly 320 samples."""
-    n = 960
-    data = np.full((n, 2), 0.5, dtype=np.float32)
-    out = resample_to_16k_mono(data, 48000)
-    samples = np.frombuffer(out, dtype="<i2")
-    assert len(samples) == 320
+@pytest.mark.parametrize("rate", [44100, 48000, 96000])
+def test_resampling_in_blocks_equals_resampling_the_whole_signal(rate):
+    """Device block sizes (512 on a Mac) don't divide evenly into 16 kHz. The
+    output must have no drift and no seams: identical to one long conversion."""
+    import scipy.signal
+
+    signal = 0.1 * np.random.default_rng(0).standard_normal(rate * 3)
+    ratio = np.gcd(16000, rate)
+    whole = np.round(scipy.signal.resample_poly(signal, 16000 // ratio, rate // ratio) * 32767)
+
+    resampler = StreamResampler(rate)
+    blocks = np.split(signal, range(512, len(signal), 512))
+    out = np.frombuffer(b"".join(resampler.process(b) for b in blocks), dtype="<i2")
+
+    assert 0 <= len(whole) - len(out) <= 16  # under 1 ms is still in the filter
+    assert np.array_equal(out, whole[:len(out)])
+    assert len(resampler._history) < 2000  # doesn't keep the whole session
 
 
 def test_resample_scales_float_amplitude_to_int16_range():
     """A constant 0.5 float32 input must scale to ~16383, not round to silence."""
     n = 4800  # 100 ms @ 48k, well past filter transients
     data = np.full((n, 2), 0.5, dtype=np.float32)
-    out = resample_to_16k_mono(data, 48000)
+    out = StreamResampler(48000).process(data)
     samples = np.frombuffer(out, dtype="<i2")
     # Ignore edge samples affected by resample_poly's boundary transients.
     steady = samples[10:-10]
     assert np.all(np.abs(steady.astype(np.int32) - 16383) < 200)
 
 
-def test_resample_44100_non_integer_ratio_produces_320_samples_per_20ms_block():
-    """44.1kHz -> 16kHz is a non-integer ratio (up=160, down=441)."""
-    n = 882  # 20 ms @ 44100
-    data = np.full((n, 2), 0.3, dtype=np.float32)
-    out = resample_to_16k_mono(data, 44100)
-    samples = np.frombuffer(out, dtype="<i2")
-    assert len(samples) == 320
-
-
 def test_resample_mono_passthrough_1d_input():
     """1-D (n_frames,) mono input is accepted without a channel-average step."""
     n = 4800
     data = np.full(n, 0.25, dtype=np.float32)
-    out = resample_to_16k_mono(data, 48000)
+    out = StreamResampler(48000).process(data)
     samples = np.frombuffer(out, dtype="<i2")
     steady = samples[10:-10]
     assert np.all(np.abs(steady.astype(np.int32) - 8192) < 200)
 
 
 def test_resample_empty_input_returns_empty():
-    assert resample_to_16k_mono(np.zeros((0, 2), dtype=np.float32), 48000) == b""
-    assert resample_to_16k_mono(np.zeros(0, dtype=np.float32), 48000) == b""
+    assert StreamResampler(48000).process(np.zeros((0, 2), dtype=np.float32)) == b""
+    assert StreamResampler(48000).process(np.zeros(0, dtype=np.float32)) == b""
 
 
 def test_resample_already_16k_is_passthrough_no_scipy_call():
     n = 320
     data = np.full((n, 2), -0.5, dtype=np.float32)
-    out = resample_to_16k_mono(data, 16000)
+    out = StreamResampler(16000).process(data)
     samples = np.frombuffer(out, dtype="<i2")
     assert len(samples) == 320
     assert np.all(np.abs(samples.astype(np.int32) - (-16384)) < 5)
@@ -275,7 +286,7 @@ def test_resample_already_16k_is_passthrough_no_scipy_call():
 def test_resample_clips_to_int16_range():
     n = 960
     data = np.full((n, 2), 1.5, dtype=np.float32)  # out-of-range input
-    out = resample_to_16k_mono(data, 48000)
+    out = StreamResampler(48000).process(data)
     samples = np.frombuffer(out, dtype="<i2")
     assert samples.max() <= 32767
     assert samples.min() >= -32768
@@ -334,3 +345,109 @@ def test_concat_all_segments_unreadable_returns_none(tmp_path):
 
     out = concat_wav_segments(segments_dir, tmp_path / "combined.wav")
     assert out is None
+
+
+class _FullDisk:
+    """Makes every segment write fail while ``full`` is set."""
+
+    def __init__(self, monkeypatch):
+        self.full = False
+        real = SegmentedWavWriter._append
+
+        def _append(writer, pcm):
+            if self.full:
+                writer._abandon_segment()
+                raise OSError(28, "No space left on device")
+            real(writer, pcm)
+
+        monkeypatch.setattr(SegmentedWavWriter, "_append", _append)
+
+
+def _all_samples(stream_dir) -> np.ndarray:
+    return np.concatenate([np.frombuffer(_read_wav(p)[4], dtype="<i2")
+                           for p in sorted(stream_dir.glob("*.wav"))])
+
+
+def _numbered(value: int) -> bytes:
+    return struct.pack("<320h", *([value] * 320))
+
+
+def test_writer_keeps_audio_through_a_full_disk(tmp_path, monkeypatch):
+    disk = _FullDisk(monkeypatch)
+    writer = SegmentedWavWriter(stream_dir=tmp_path)
+    for i in range(10):
+        disk.full = 3 <= i < 7
+        if disk.full:
+            with pytest.raises(OSError):
+                writer.write(_numbered(i))
+            assert writer.failing
+        else:
+            writer.write(_numbered(i))
+    writer.finalize()
+    assert not writer.failing
+    assert _all_samples(tmp_path)[::320].tolist() == list(range(10))
+
+
+def test_writer_owes_silence_past_its_backlog_cap(tmp_path, monkeypatch):
+    """Whatever can't be kept is replaced by silence, so later audio doesn't shift."""
+    disk = _FullDisk(monkeypatch)
+    monkeypatch.setattr(SegmentedWavWriter, "MAX_BACKLOG_S", 0.04)  # two chunks
+    writer = SegmentedWavWriter(stream_dir=tmp_path)
+    disk.full = True
+    for i in range(1, 5):
+        with pytest.raises(OSError):
+            writer.write(_numbered(i))
+    disk.full = False
+    writer.write(_numbered(5))
+    writer.finalize()
+    assert _all_samples(tmp_path)[::320].tolist() == [1, 2, 0, 0, 5]
+
+
+def test_writer_survives_a_segment_that_cannot_be_opened(tmp_path, monkeypatch):
+    """Rotation closes one file and opens the next; if the open fails the next
+    write must try again, not crash on a closed file."""
+    writer = SegmentedWavWriter(stream_dir=tmp_path, segment_duration_s=0.02)
+    writer.write(_numbered(1))
+    real = SegmentedWavWriter._open_segment
+    monkeypatch.setattr(SegmentedWavWriter, "_open_segment",
+                        lambda self: (_ for _ in ()).throw(PermissionError("locked")))
+    with pytest.raises(OSError):
+        writer.write(_numbered(2))
+    monkeypatch.setattr(SegmentedWavWriter, "_open_segment", real)
+    completed = writer.write(_numbered(3))
+    writer.finalize()
+    assert completed is not None  # the segment closed before the failure is still reported
+    assert _all_samples(tmp_path)[::320].tolist() == [1, 2, 3]
+
+
+def test_closing_a_segment_forces_it_to_disk(tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr("wisper_transcribe.web.audio_writer.os.fsync", synced.append)
+    writer = SegmentedWavWriter(stream_dir=tmp_path)
+    writer.write(_mono_16k_frame())
+    assert synced == []
+    writer.finalize()
+    assert len(synced) == 1
+
+
+def test_concat_reports_a_full_disk_instead_of_returning_a_short_file(tmp_path, monkeypatch):
+    """An output that can't be written isn't an unreadable segment to skip."""
+    segments = tmp_path / "combined"
+    for _ in range(3):
+        writer = SegmentedWavWriter(stream_dir=segments)
+        writer.write(_mono_16k_frame())
+        writer.finalize()
+    real, calls = wave.Wave_write.writeframes, []
+
+    def _writeframes(self, data):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        real(self, data)
+
+    monkeypatch.setattr(wave.Wave_write, "writeframes", _writeframes)
+    out = tmp_path / "combined.wav"
+    with pytest.raises(OSError):
+        concat_wav_segments(segments, out)
+    assert not out.exists()
+    assert len(list(segments.glob("*.wav"))) == 3

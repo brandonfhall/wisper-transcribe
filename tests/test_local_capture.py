@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 import types
 import wave
 from unittest.mock import MagicMock
@@ -17,7 +18,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from wisper_transcribe.recording_manager import append_marker, load_recordings
+from wisper_transcribe.recording_manager import append_marker, load_recordings, recover_recording
 from wisper_transcribe.web.audio_writer import SegmentedWavWriter
 from wisper_transcribe.web.local_capture import (
     FIFO_CAP_BYTES,
@@ -1106,7 +1107,8 @@ def test_stop_session_keeps_the_audio_still_in_the_jitter_buffer(tmp_path):
                               ticker=instant_ticker(0), jitter_s=0.25)
     rec = mgr.start_session(None, "mic-dev", "sys-dev")
     _run_session_to_completion(mgr)   # no ticks ran: everything is still buffered
-    assert combined_frames(rec.combined_path) == n * 320
+    # The resampler's filter still holds the last 10 samples (0.6 ms).
+    assert combined_frames(rec.combined_path) == n * 320 - 10
 
 
 def test_soft_limit_passes_normal_levels_and_never_wraps():
@@ -1219,16 +1221,26 @@ def test_other_warnings_still_reach_the_previous_handler(monkeypatch, fresh_warn
     warnings.warn_explicit("unrelated", UserWarning, "x.py", 1)
     assert [str(m) for m in seen] == ["unrelated"]
 
-def test_get_microphone_by_id_retries_numeric_id_for_macos():
-    # macOS CoreAudio ids are ints; the <select> round-trips them as strings.
+
+def _match_like_coreaudio(devices: dict):
+    """soundcard's CoreAudio matching: exact id, then substring of a name."""
+    def _get(id, include_loopback):
+        if id in devices:
+            return devices[id]
+        for name in devices.values():
+            if id in name:
+                return name
+        raise IndexError(id)
+    return MagicMock(get_microphone=_get)
+
+
+def test_get_microphone_by_id_looks_up_macos_ids_as_numbers():
+    """The <select> returns CoreAudio's integer ids as strings. Looked up as a
+    string, "55" is also part of the other device's name."""
     from wisper_transcribe.web.local_capture import _get_microphone_by_id
 
-    device = object()
-    sc = MagicMock()
-    sc.get_microphone.side_effect = lambda id, include_loopback: (
-        device if id == 73 else (_ for _ in ()).throw(IndexError(id))
-    )
-    assert _get_microphone_by_id(sc, "73") is device
+    sc = _match_like_coreaudio({41: "Scarlett 455", 55: "Built-in Microphone"})
+    assert _get_microphone_by_id(sc, "55") == "Built-in Microphone"
 
 
 def test_get_microphone_by_id_reraises_for_non_numeric_id():
@@ -1239,3 +1251,170 @@ def test_get_microphone_by_id_reraises_for_non_numeric_id():
     with pytest.raises(IndexError):
         _get_microphone_by_id(sc, "{0.0.1.00000000}.{abc}")
     assert sc.get_microphone.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# A device or disk that fails without ending the session
+# ---------------------------------------------------------------------------
+
+def _wait_for(condition, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def _short_ticker():
+    """Real-time ticks, sped up."""
+    while True:
+        time.sleep(0.002)
+        yield
+
+
+class _Device:
+    """A device that delivers blocks until told to go quiet, then blocks in
+    ``record()`` without an error, as CoreAudio does for an unplugged one."""
+
+    def __init__(self):
+        self.live = threading.Event()
+        self.live.set()
+        self.released = threading.Event()
+
+    def factory(self, device_id, samplerate):
+        while not self.released.is_set():
+            if device_id != "mic-dev" or self.live.wait(0.01):
+                time.sleep(0.002)
+                yield _block()
+
+
+@pytest.fixture
+def device():
+    d = _Device()
+    yield d
+    d.released.set()
+
+
+def test_a_device_that_goes_silent_degrades_the_session_until_it_returns(tmp_path, monkeypatch, device):
+    monkeypatch.setattr("wisper_transcribe.web.local_capture.DEVICE_SILENT_S", 0.2)
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=device.factory, ticker=_short_ticker)
+    rec = mgr.start_session(None, "mic-dev", "sys-dev")
+    _wait_for(lambda: mgr._ticks > 20)
+    assert rec.status == "recording"
+
+    device.live.clear()
+    _wait_for(lambda: load_recordings(tmp_path)[rec.id].status == "degraded")
+    device.live.set()
+    _wait_for(lambda: load_recordings(tmp_path)[rec.id].status == "recording")
+    mgr.stop_session()
+    assert load_recordings(tmp_path)[rec.id].status == "completed"
+
+
+def test_stop_does_not_wait_long_for_blocked_devices(tmp_path, monkeypatch):
+    monkeypatch.setattr("wisper_transcribe.web.local_capture._CAPTURE_JOIN_S", 0.2)
+    release = threading.Event()
+
+    def _blocked(device_id, samplerate):
+        release.wait(30)
+        yield _block()
+
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=_blocked, ticker=_short_ticker)
+    mgr.start_session(None, "mic-dev", "sys-dev")
+    started = time.monotonic()
+    mgr.stop_session()
+    release.set()
+    assert time.monotonic() - started < 2.0  # both threads share one deadline
+
+
+def test_stop_and_switch_wait_for_the_capture_thread(tmp_path):
+    """A thread in the middle of a block finishes before the session is saved."""
+    def _slow(device_id, samplerate):
+        while True:
+            time.sleep(0.1)
+            yield _block()
+
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=_slow, ticker=_short_ticker)
+    mgr.start_session(None, "mic-dev", "sys-dev")
+    before = mgr._track_threads["mic"]
+    mgr.switch_device("mic", "mic-2")
+    assert not before.is_alive()
+    threads = list(mgr._capture_threads)
+    mgr.stop_session()
+    assert not any(t.is_alive() for t in threads)
+
+
+def test_an_error_in_one_tick_does_not_end_the_recording(tmp_path, monkeypatch, device):
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=device.factory, ticker=_short_ticker)
+    real, failures = mgr._do_tick, []
+
+    def _do_tick(flush=False):
+        if 10 <= mgr._ticks < 15:
+            failures.append(1)
+            raise ValueError("unexpected")
+        real(flush)
+
+    monkeypatch.setattr(mgr, "_do_tick", _do_tick)
+    rec = mgr.start_session(None, "mic-dev", "sys-dev")
+    _wait_for(lambda: mgr._ticks > 40)
+    assert len(failures) == 5
+    assert rec.status == "degraded"
+    mgr.stop_session()
+    assert combined_frames(rec.combined_path) > 25 * 320
+
+
+def test_a_disk_error_loses_no_audio_and_clears_when_it_ends(tmp_path, monkeypatch, device):
+    from wisper_transcribe.web.audio_writer import SegmentedWavWriter as Writer
+
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=device.factory, ticker=_short_ticker)
+    disk_full, real = threading.Event(), Writer._append
+
+    def _append(self, pcm):
+        if disk_full.is_set():
+            self._abandon_segment()
+            raise OSError(28, "No space left on device")
+        real(self, pcm)
+
+    monkeypatch.setattr(Writer, "_append", _append)
+    rec = mgr.start_session(None, "mic-dev", "sys-dev")
+    _wait_for(lambda: mgr._ticks > 10)
+    disk_full.set()
+    _wait_for(lambda: rec.status == "degraded")
+    seen = mgr._ticks
+    _wait_for(lambda: mgr._ticks > seen + 10)
+    disk_full.clear()
+    _wait_for(lambda: rec.status == "recording")
+    mgr.stop_session()
+    assert combined_frames(rec.combined_path) >= mgr._ticks * 320
+
+
+def test_two_stops_finalise_once(tmp_path, monkeypatch):
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=scripted_capture_factory({}),
+                              ticker=instant_ticker(5))
+    calls, real = [], mgr._finalise
+
+    def _finalise(recording):
+        calls.append(1)
+        time.sleep(0.2)
+        real(recording)
+
+    monkeypatch.setattr(mgr, "_finalise", _finalise)
+    mgr.start_session(None, "mic-dev", "sys-dev")
+    stops = [threading.Thread(target=mgr.stop_session) for _ in range(2)]
+    for t in stops:
+        t.start()
+    for t in stops:
+        t.join()
+    assert calls == [1]
+
+
+def test_a_failed_join_leaves_the_recording_recoverable(tmp_path, monkeypatch):
+    monkeypatch.setattr("wisper_transcribe.web.local_capture.concat_wav_segments",
+                        MagicMock(side_effect=OSError(28, "No space left on device")))
+    mgr = LocalCaptureManager(data_dir=tmp_path, capture_factory=scripted_capture_factory({}),
+                              ticker=instant_ticker(5))
+    rec = mgr.start_session(None, "mic-dev", "sys-dev")
+    _run_session_to_completion(mgr)
+    assert load_recordings(tmp_path)[rec.id].status == "failed"
+
+    recovered = recover_recording(rec.id, tmp_path)
+    assert recovered.status == "completed"
+    assert combined_frames(recovered.combined_path) == 5 * 320

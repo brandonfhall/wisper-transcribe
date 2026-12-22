@@ -19,8 +19,9 @@ from wisper_transcribe.web.discord_bot import CTRL_USER_ID
 # ---------------------------------------------------------------------------
 
 def make_pcm_frame(n_samples: int = 960, value: int = 1000) -> bytes:
-    """One fake 20 ms 48 kHz stereo 16-bit PCM frame (3840 bytes)."""
-    return struct.pack(f"<{n_samples * 2}h", *(value,) * (n_samples * 2))
+    """One fake 20 ms 48 kHz stereo 16-bit PCM frame (3840 bytes), big-endian
+    like JDA's (``AudioReceiveHandler.OUTPUT_FORMAT``)."""
+    return struct.pack(f">{n_samples * 2}h", *(value,) * (n_samples * 2))
 
 
 def make_disconnect_frame(close_code: int) -> tuple[str, bytes]:

@@ -58,8 +58,8 @@ from wisper_transcribe.recording_manager import (
 )
 from wisper_transcribe.web.audio_writer import (
     SegmentedWavWriter,
+    StreamResampler,
     concat_wav_segments,
-    resample_to_16k_mono,
 )
 from wisper_transcribe.web.live_transcribe import _rms
 
@@ -82,6 +82,13 @@ WASAPI_BUFFER_S = 0.5
 # Combined-mix soft limiter: linear up to this fraction of full scale, then a
 # tanh knee that approaches (never reaches past) full scale.
 LIMIT_KNEE = 0.8
+# A device that delivers nothing for this long is treated as gone. CoreAudio's
+# ``record()`` waits forever on an unplugged device instead of raising; a working
+# device that is merely quiet still delivers blocks (of zeros).
+DEVICE_SILENT_S = 5.0
+# How long Stop waits for the capture threads, all together. One blocked in
+# ``record()`` never pushes again (its stop event is set) and is left behind.
+_CAPTURE_JOIN_S = 2.0
 # How often the tick thread logs capture health at debug level.
 _STATS_EVERY_TICKS = int(60 / TICK_S)
 
@@ -229,18 +236,15 @@ def soft_limit(mixed: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 def _get_microphone_by_id(sc, device_id: str):
-    """``sc.get_microphone()``, retrying all-digit ids as ints.
+    """``sc.get_microphone()`` with macOS ids turned back into ints.
 
-    Ids reach us as strings from the ``<select>``. That's fine for WASAPI and
-    PulseAudio ids, but macOS ids are CoreAudio integers, so the string lookup
-    raises ``IndexError`` and the capture thread would die.
+    Ids reach us as strings from the ``<select>``, but CoreAudio's are integers.
+    All-digit ids are looked up only as ints: a string that isn't an exact id is
+    matched against device *names*, so ``"55"`` would open "Scarlett 455".
+    WASAPI and PulseAudio ids are never all digits.
     """
-    try:
-        return sc.get_microphone(id=device_id, include_loopback=True)
-    except IndexError:
-        if not device_id.isdigit():
-            raise
-        return sc.get_microphone(id=int(device_id), include_loopback=True)
+    wanted = int(device_id) if device_id.isdigit() else device_id
+    return sc.get_microphone(id=wanted, include_loopback=True)
 
 
 def _soundcard_capture_factory(device_id: str, samplerate: int) -> Iterator:
@@ -422,6 +426,14 @@ class LocalCaptureManager:
         # Tracks whose capture thread died on a device error; a new thread on
         # that track clears it. A degraded session recovers only when empty.
         self._failed_tracks: set[str] = set()
+        # When each track last delivered a block, and the tracks the tick
+        # thread found silent (a device that starts delivering again recovers).
+        self._last_block: dict[str, float] = {}
+        self._silent_tracks: set[str] = set()
+        # The tick thread can't save audio; the writers hold it and retry.
+        self._disk_failing = False
+        # Two Stop requests must not finalise the same session twice.
+        self._stop_lock = threading.Lock()
         # Optional live-transcription tap, called from the tick thread with
         # (mic, system, mixed) bytes each tick. Must not block.
         self._live_sink: Optional[Callable[[bytes, bytes, bytes], None]] = None
@@ -521,6 +533,8 @@ class LocalCaptureManager:
         self._active_recording = recording
         self._track_threads = {}
         self._failed_tracks = set()
+        self._silent_tracks = set()
+        self._disk_failing = False
         self._capture_events = {}
         self._capture_threads = []
         self._track_device_ids = {"mic": mic_device_id, "system": system_device_id}
@@ -541,14 +555,19 @@ class LocalCaptureManager:
 
         The only finaliser: the tick thread never finalises, so there is
         exactly one finalise per session whether the ticker ends on its own
-        (tests) or via ``stop_event``.
+        (tests) or via ``stop_event``. A second call waits for the first and
+        then has nothing to do.
         """
-        if self._active_recording is None:
-            return
-        recording = self._active_recording
+        with self._stop_lock:
+            recording = self._active_recording
+            if recording is not None and recording.status in ACTIVE_STATUSES:
+                self._stop(recording)
+
+    def _stop(self, recording: Recording) -> None:
         self._stop_event.set()
+        deadline = time.monotonic() + _CAPTURE_JOIN_S
         for t in self._capture_threads:
-            t.join(timeout=5.0)
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
         if self._tick_thread is not None:
             self._tick_thread.join(timeout=5.0)
         # Play out what the jitter buffer still holds (with no buffer there
@@ -579,6 +598,8 @@ class LocalCaptureManager:
             event = threading.Event()
         self._capture_events[track] = event
         self._failed_tracks.discard(track)
+        self._silent_tracks.discard(track)
+        self._last_block[track] = time.monotonic()
         thread = threading.Thread(
             target=self._capture_loop,
             args=(track, device_id, self._fifos[track], event),
@@ -620,27 +641,22 @@ class LocalCaptureManager:
         self._primed[track] = False
         self._start_capture_thread(track, device_id)
 
-        # Recover a track-killed session, but only once no track is still
-        # failed: switching the healthy track leaves the dead one dead. Via the targeted writer (a full-object save is off-limits
-        # during capture).
-        if recording.status == "degraded" and not self._failed_tracks:
-            recording.status = "recording"
-            try:
-                update_recording_status(recording.id, "recording", self._data_dir)
-            except Exception:
-                log.warning("Failed to return recording %s to recording",
-                            recording.id, exc_info=True)
+        self._clear_degraded()
         log.info("Switched %s capture to device %s on recording %s",
                  track, device_id, recording.id)
 
     def _capture_loop(
         self, track: str, device_id: str, fifo: "_ByteFifo", event: threading.Event
     ) -> None:
+        resampler: Optional[StreamResampler] = None
         try:
             for block, samplerate in self._capture_factory(device_id, _DEFAULT_CAPTURE_SAMPLERATE):
                 if self._stop_event.is_set() or event.is_set():
                     return
-                pcm = resample_to_16k_mono(np.asarray(block), samplerate)
+                self._last_block[track] = time.monotonic()
+                if resampler is None:
+                    resampler = StreamResampler(samplerate)
+                pcm = resampler.process(np.asarray(block))
                 if pcm:
                     # Re-check right before the push: a switch that lands
                     # between the check above and here must still keep the
@@ -656,25 +672,55 @@ class LocalCaptureManager:
                 self._mark_degraded()
 
     def _mark_degraded(self) -> None:
-        """Mark the session degraded when a capture thread dies (e.g. device unplugged).
+        """Mark the session degraded: a device died or went silent, or audio
+        can't be saved.
 
         Otherwise the dead track silently records silence. Never raises: the
         tick thread keeps running regardless.
         """
+        self._change_live_status("recording", "degraded")
+
+    def _clear_degraded(self) -> None:
+        """Back to ``recording``, but only once nothing is wrong any more:
+        switching the healthy track leaves the dead one dead."""
+        if not (self._failed_tracks or self._silent_tracks or self._disk_failing):
+            self._change_live_status("degraded", "recording")
+
+    def _change_live_status(self, old: str, new: str) -> None:
         recording = self._active_recording
-        if recording is None or recording.status != "recording":
+        if recording is None or recording.status != old:
             return
+        recording.status = new
         try:
-            recording.status = "degraded"
-            update_recording_status(recording.id, "degraded", self._data_dir)
+            # The targeted writer: a full save is off-limits during capture.
+            update_recording_status(recording.id, new, self._data_dir)
         except Exception:
-            log.warning("Failed to mark recording %s degraded", recording.id, exc_info=True)
+            log.warning("Failed to mark recording %s %s", recording.id, new, exc_info=True)
+
+    def _check_devices(self) -> None:
+        """Notice devices that stopped delivering, and ones that came back."""
+        now = time.monotonic()
+        for track, last in list(self._last_block.items()):
+            silent = now - last > DEVICE_SILENT_S
+            if silent and track not in self._silent_tracks and track not in self._failed_tracks:
+                self._silent_tracks.add(track)
+                log.warning("The %s device has sent nothing for %.0f s; recording silence for it",
+                            track, DEVICE_SILENT_S)
+                self._mark_degraded()
+            elif not silent and track in self._silent_tracks:
+                self._silent_tracks.discard(track)
+                log.info("The %s device is delivering again", track)
+                self._clear_degraded()
 
     # ------------------------------------------------------------------
     # Tick thread -- does ALL writing
     # ------------------------------------------------------------------
 
     def _tick_loop(self) -> None:
+        """Run a tick every ~20 ms until stopped. An error in one tick is
+        logged and marks the session degraded; the loop goes on, because
+        nothing else writes audio."""
+        broken = False
         last = time.monotonic()
         for _ in self._ticker():
             if self._stop_event.is_set():
@@ -682,7 +728,15 @@ class LocalCaptureManager:
             now = time.monotonic()
             self._max_tick_gap_s = max(self._max_tick_gap_s, now - last)
             last = now
-            self._do_tick()
+            try:
+                self._do_tick()
+                self._check_devices()
+                broken = False
+            except Exception:
+                if not broken:  # once per run of failures, not 50 times a second
+                    log.exception("Local capture tick failed; continuing")
+                    self._mark_degraded()
+                broken = True
             self._ticks += 1
             if self._ticks % _STATS_EVERY_TICKS == 0:
                 self._log_capture_stats(final=False)
@@ -705,6 +759,25 @@ class LocalCaptureManager:
             log.info(msg, *args)
         else:
             log.debug(msg, *args)
+
+    def _write(self, writer: SegmentedWavWriter, pcm: bytes) -> Optional[Path]:
+        """Write to a track. A disk error doesn't end the session or skip the
+        other tracks: the writer keeps the audio and retries it next tick."""
+        try:
+            completed = writer.write(pcm)
+        except OSError as exc:
+            if not self._disk_failing:
+                self._disk_failing = True
+                log.error("Could not save local capture audio (%s); retrying", exc)
+                self._mark_degraded()
+            return None
+        if self._disk_failing and not any(
+            w.failing for w in (self._combined_writer, *self._writers.values())
+        ):
+            self._disk_failing = False
+            log.info("Saving local capture audio again")
+            self._clear_degraded()
+        return completed
 
     def _do_tick(self, flush: bool = False) -> None:
         """One tick: drain each FIFO, write per-track + mixed combined chunks.
@@ -743,7 +816,7 @@ class LocalCaptureManager:
             if len(samples) < wanted:
                 samples = np.concatenate([samples, np.zeros(wanted - len(samples), dtype="<i2")])
             track_samples[name] = samples
-            self._writers[name].write(samples.tobytes())
+            self._write(self._writers[name], samples.tobytes())
 
         with self._level_lock:
             for name in _TRACKS:
@@ -755,7 +828,7 @@ class LocalCaptureManager:
         for name in _TRACKS:
             mixed += track_samples[name].astype(np.int32)
         mixed_bytes = soft_limit(mixed).tobytes()
-        completed_path = self._combined_writer.write(mixed_bytes)
+        completed_path = self._write(self._combined_writer, mixed_bytes)
         if completed_path is not None:
             self._combined_segment_started_at = record_completed_wav_segment(
                 self._active_recording.id,
@@ -813,8 +886,14 @@ class LocalCaptureManager:
             try:
                 merged = concat_wav_segments(combined_dir, combined_out)
             except Exception:
-                log.warning("Failed to concatenate local capture combined segments", exc_info=True)
+                # Failed, not completed, so the page offers Recover: the
+                # segments are all still there.
+                log.error("Could not join the segments of recording %s", recording.id, exc_info=True)
                 merged = None
+                recording.status = "failed"
+                recording.ended_at = datetime.now(timezone.utc)
+                update_recording_status(recording.id, "failed", self._data_dir,
+                                        ended_at=recording.ended_at)
             if merged is not None:
                 # Store FLAC and verify it before deleting the WAV; on failure
                 # keep and register the WAV, so the capture still finishes.

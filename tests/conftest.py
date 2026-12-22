@@ -182,5 +182,5 @@ def _block_discord_network():
 
     with patch(
         "wisper_transcribe.web.discord_bot._unix_socket_source", _null_source
-    ):
+    ), patch("wisper_transcribe.web.discord_bot.sidecar_problem", return_value=None):
         yield
