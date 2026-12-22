@@ -459,7 +459,7 @@ def test_cli_campaigns_journal_folds_next(tmp_path, out_dir, monkeypatch):
     _seed.seed_transcript("s1", campaign="my-game", write_md=True, data_dir=tmp_path)
     _write_summary(out_dir, "s1")
 
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: FakeClient())
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: FakeClient())
 
     result = CliRunner().invoke(cli.main, ["campaigns", "journal", "my-game"])
     assert result.exit_code == 0, result.output
@@ -480,7 +480,7 @@ def test_cli_campaigns_journal_nothing_to_do(tmp_path, out_dir, monkeypatch):
         called["n"] += 1
         raise AssertionError("LLM client should not be created")
 
-    monkeypatch.setattr(cli, "_get_llm_client", _boom)
+    monkeypatch.setattr(cli._llm, "_get_llm_client", _boom)
     result = CliRunner().invoke(cli.main, ["campaigns", "journal", "my-game"])
     assert result.exit_code == 0, result.output
     assert "up to date" in result.output
@@ -506,7 +506,7 @@ def test_cli_campaigns_journal_rebuild_with_yes(tmp_path, out_dir, monkeypatch):
     _seed.seed_transcript("s1", campaign="my-game", write_md=True, data_dir=tmp_path)
     _write_transcript(out_dir, "s1")
 
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: FakeClient())
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: FakeClient())
 
     result = CliRunner().invoke(
         cli.main, ["campaigns", "journal", "my-game", "--rebuild", "--yes"]
@@ -525,7 +525,7 @@ def _cli_game(tmp_path, out_dir, monkeypatch, client):
     _seed.seed_transcript("s1", campaign="my-game", write_md=True, data_dir=tmp_path)
     _write_transcript(out_dir, "s1")
     _write_summary(out_dir, "s1", "KEEP ME")
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: client)
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: client)
     return cli
 
 
@@ -598,7 +598,7 @@ def test_cli_campaigns_journal_rebuild_prompts_without_yes(tmp_path, out_dir, mo
     create_campaign("My Game", data_dir=tmp_path)
     _seed.seed_transcript("s1", campaign="my-game", write_md=True, data_dir=tmp_path)
     _write_transcript(out_dir, "s1")
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: FakeClient())
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: FakeClient())
 
     # Decline the confirmation ("n") -- must abort before any LLM call.
     result = CliRunner().invoke(
@@ -763,7 +763,7 @@ def test_cli_rebuild_exits_nonzero_when_provider_unavailable(tmp_path, out_dir, 
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     jpath = _journal_with_one_fold(tmp_path, out_dir)
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: _UnavailableClient())
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: _UnavailableClient())
     res = CliRunner().invoke(cli.main, ["campaigns", "journal", "my-game", "--rebuild", "--yes"])
 
     assert res.exit_code != 0

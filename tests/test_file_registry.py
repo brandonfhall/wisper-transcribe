@@ -858,7 +858,7 @@ def test_refine_registers_its_backup(out):
     ts.register(out / "ep.md", origin="job")
     client = MagicMock(provider="mock", model="m1")
     client.complete_json.return_value = {"changes": [{"original": "Kira", "corrected": "Kyra"}]}
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=client):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(main, ["refine", str(md), "--apply", "--no-color"])
     assert result.exit_code == 0, result.output
@@ -877,7 +877,7 @@ def test_refine_backup_outside_the_roots_registers_nothing(out, tmp_path):
     client = MagicMock(provider="mock", model="m1")
     client.complete_json.return_value = {"changes": [{"original": "Kira", "corrected": "Kyra"}]}
     before = _count()
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=client):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(main, ["refine", str(md), "--apply", "--no-color"])
     assert result.exit_code == 0, result.output
@@ -1153,8 +1153,8 @@ _WRITE_SITES = [
     ("web/jobs.py", "_extract_speaker_excerpts", "add_if_owned"),
     ("web/jobs.py", "_do_llm_work", "add_if_owned"),
     ("web/jobs.py", "_run_live_job", "add_if_owned"),
-    ("cli.py", "refine", "add_if_owned"),
-    ("cli.py", "summarize", "add_if_owned"),
+    ("cli/llm_cmds.py", "refine", "add_if_owned"),
+    ("cli/llm_cmds.py", "summarize", "add_if_owned"),
     ("speaker_manager.py", "enroll_speaker", "add_if_owned"),
     ("journal.py", "sync_journal", "add_if_owned"),
     ("journal.py", "update_journal", "add_if_owned"),

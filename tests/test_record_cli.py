@@ -149,7 +149,7 @@ def test_record_start_falls_back_to_config_defaults(runner, server_json):
         cfg["discord_default_channel"] = "456"
         save_config(cfg)
 
-        with patch("wisper_transcribe.cli._record_request", return_value={"status": "ok"}) as mock_req:
+        with patch("wisper_transcribe.cli.record_cmds._record_request", return_value={"status": "ok"}) as mock_req:
             result = runner.invoke(main, ["record", "start"])
 
     assert result.exit_code == 0, result.output

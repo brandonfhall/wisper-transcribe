@@ -397,7 +397,7 @@ def test_cli_campaigns_summarize_writes_the_file(tmp_path, out_dir, monkeypatch)
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     _game(tmp_path, out_dir)
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: FakeClient())
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: FakeClient())
 
     result = CliRunner().invoke(cli.main, ["campaigns", "summarize", "my-game"])
     assert result.exit_code == 0, result.output
@@ -417,7 +417,7 @@ def test_cli_campaigns_summarize_refuses_without_summaries(tmp_path, out_dir, mo
         called["n"] += 1
         raise AssertionError("LLM client should not be created")
 
-    monkeypatch.setattr(cli, "_get_llm_client", _boom)
+    monkeypatch.setattr(cli._llm, "_get_llm_client", _boom)
     result = CliRunner().invoke(cli.main, ["campaigns", "summarize", "my-game"])
     assert result.exit_code != 0
     assert "no summarized sessions" in result.output
@@ -430,7 +430,7 @@ def test_cli_campaigns_recap_writes_the_newest(tmp_path, out_dir, monkeypatch):
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     _game(tmp_path, out_dir)
-    monkeypatch.setattr(cli, "_get_llm_client", lambda *a, **k: FakeClient())
+    monkeypatch.setattr(cli._llm, "_get_llm_client", lambda *a, **k: FakeClient())
 
     result = CliRunner().invoke(cli.main, ["campaigns", "recap", "my-game", "--sessions", "2"])
     assert result.exit_code == 0, result.output
