@@ -18,8 +18,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Callable
 
-from tqdm import tqdm
-
+from .. import progress
 from .cancel import current_cancel_event, raise_if_cancelled
 from .errors import LLMResponseError
 
@@ -60,7 +59,7 @@ class LLMClient(ABC):
         Reasoning models (Ollama, LM Studio) sometimes stream a ``thinking``
         field and no ``content``, which is indistinguishable from a model that
         returned nothing. Retry a couple of times — logging one line per retry
-        via ``tqdm.write`` so CLI and web job logs show it — then raise
+        via ``progress.log`` so CLI and web job logs show it — then raise
         ``LLMResponseError`` if it stays empty. Only empty content retries;
         a non-empty response is returned as-is (its caller parses JSON).
         """
@@ -72,7 +71,7 @@ class LLMClient(ABC):
                 return text
             if attempt == attempts:
                 break
-            tqdm.write(f"  LLM returned an empty response; retrying ({attempt}/{attempts - 1})…")
+            progress.log(f"  LLM returned an empty response; retrying ({attempt}/{attempts - 1})…")
             delay = _EMPTY_RETRY_DELAYS[attempt - 1]
             event = current_cancel_event()
             if event is not None:

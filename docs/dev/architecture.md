@@ -72,6 +72,7 @@ src/wisper_transcribe/
 ├── journal_files.py     Where a legacy journal is, the pending/adopted suffixes, and parse_journal()
 ├── journal.py           Rolling campaign journal; whole-campaign rebuild
 ├── campaign_digest.py   Campaign combined-summary and recap paths, session discovery, digest rows, staleness
+├── progress.py          Where status lines, tqdm bars, and LLM status go (terminal, web job, worker queue), and how a Stop reaches them (see "Progress and cancellation")
 ├── debug_log.py         Logger for --debug (file tee) and --verbose (console)
 ├── _noise_suppress.py   Third-party warning/logging suppression; safe to call in subprocesses
 ├── tailwind.py          Pinned Tailwind build (TAILWIND_VERSION, build_css()); `python -m wisper_transcribe.tailwind`
@@ -295,10 +296,10 @@ speechbrain 1.0's guard against lazy-loading optional integrations checks for `"
 `transcriber.load_model()` finds `cublas64_12.dll` in PyTorch's `nvidia-cublas` package or the CUDA Toolkit and adds it via `os.add_dll_directory()`; CTranslate2 can't load without it.
 
 ### UTF-8 stdio
-`cli/_root.py` (at import) and `web/app.py` reconfigure `sys.stdout`/`stderr` to UTF-8 with `errors="replace"`. Legacy Windows code pages can't encode the box-drawing and arrow characters written via `tqdm.write()`, which otherwise crashes a successful job. `app.py` repeats it because `uvicorn --reload` imports the app in a fresh subprocess that never runs `cli.py`.
+`cli/_root.py` (at import) and `web/app.py` reconfigure `sys.stdout`/`stderr` to UTF-8 with `errors="replace"`. Legacy Windows code pages can't encode the box-drawing and arrow characters written via `progress.log()`, which otherwise crashes a successful job. `app.py` repeats it because `uvicorn --reload` imports the app in a fresh subprocess that never runs `cli.py`.
 
 ### tqdm monitor thread
-`tqdm.monitor_interval = 0` is set in `app.py` and per job in `jobs.py` (`--reload` imports the app in a fresh subprocess). Otherwise tqdm's `TMonitor` daemon thread hangs Ctrl+C on Python 3.14.
+`tqdm.monitor_interval = 0` is set in `app.py`. Otherwise tqdm's `TMonitor` daemon thread hangs Ctrl+C on Python 3.14.
 
 ### Third-party warning suppression
 `_noise_suppress.suppress_third_party_noise()` must run before pyannote/Lightning are imported in any process. It is called at the top of `diarizer.py`, the top of `speaker_manager.py` (`wisper enroll` never imports `diarizer.py`), and as the first line of `_diarize_worker()` (fresh subprocess interpreters).
@@ -311,17 +312,17 @@ Silenced: the `lightning`/`pytorch_lightning` logger family and `torch`. Also se
 
 ### Logging (`--debug` / `--verbose`)
 `debug_log.Logger`, created once by `setup_logging(debug=, verbose=)`:
-- **`--debug`** (`transcribe`, `server`): sets `WISPER_DEBUG=1`, creates `./logs/wisper_<ts>.log`, tees `tqdm.write()` into it, and routes root-logger records through the same file handle via `_LoggingBridge` (two independent handles on one file interleave writes).
+- **`--debug`** (`transcribe`, `server`): sets `WISPER_DEBUG=1`, creates `./logs/wisper_<ts>.log`, tees `progress.log()` lines into it, and routes root-logger records through the same file handle via `_LoggingBridge` (two independent handles on one file interleave writes).
 - **`--verbose`** (`transcribe`): a console DEBUG handler on the root logger; no file, no `WISPER_DEBUG`.
 
-### tqdm patching is load-bearing in three layers
-`tqdm.write`/`tqdm.__init__` are process-global and patched in three unrelated places:
+### Progress and cancellation (`progress`)
+`progress.py` decides where output goes. Code calls `progress.log(line)`, draws an ordinary `tqdm` bar, or writes piecewise LLM status to `progress.status_stream()`. With no reporter these reach the terminal; `progress.set_tee()` copies status lines into the `--debug` log.
 
-1. **`debug_log.Logger._patch_tqdm`** — permanent tee into the `--debug` log. Idempotent: re-patching wraps the true original, so wrappers never stack.
-2. **`jobs._run_transcription_job`** — per-job capture into `job.log_lines` for SSE, restored afterwards. This is also where cancellation is checked, so **cancellation only fires when tqdm writes**; a job inside a long silent call can't be interrupted until the next write.
-3. **`pipeline._patch_tqdm_for_queue`** — per-subprocess redirect into the IPC queue, used both by `parallel_stages=True` and by the `ml_worker` child; never touches the parent's tqdm.
-
-They coexist only because of the one-job-at-a-time invariant: layer 2 wraps one job at a time and chains at most one level over layer 1. Check all three before changing any of them.
+- **A web job** runs inside `progress.reporting(_JobReporter(job))`. The reporter is thread-local, so a request thread's output never lands in the job. It fills `job.log_lines` and `job.progress`.
+- **A worker process** (`parallel_stages`, the `ml_worker` child) calls `progress.set_process_reporter(QueueReporter(queue, channel))`, which covers every thread because libraries draw bars from their own.
+- **Cancellation:** `_JobReporter.check()` raises `InterruptedError` when the job is cancelled. It runs before each status line and after each bar step, so **an in-process job stops at the next thing it reports**; a long silent call can't be interrupted until then. `ml_worker` and the LLM clients' `cancel_scope` cover the long calls.
+- **Library bars:** mlx-whisper and huggingface_hub draw their own `tqdm` bars, so `tqdm.__init__` and `tqdm.update` carry one hook each, installed once and never removed, that use the current reporter. With none the bar is unchanged. `Reporter.bar()` must not raise: tqdm calls it holding a process-wide lock it doesn't release on an exception, and the next job would hang on its first line. Nothing else in `tqdm` or `sys` is replaced.
+- A helper thread doesn't inherit the reporter: pass `progress.current()` to it, as the parallel drain thread does.
 
 ### Storage layers
 
@@ -363,19 +364,19 @@ With `parallel_stages=True` (default off), transcription and diarization run in 
 
 Progress reaches the web UI through IPC:
 1. A `multiprocessing.Manager().Queue()` is passed to each worker. A plain `multiprocessing.Queue` can't be pickled under macOS's spawn start method.
-2. Workers call `_patch_tqdm_for_queue(queue, channel)` before any ML import, sending `(channel, "log"|"bar", message)`.
-3. A drain thread in the parent sends `"log"` through `tqdm.write()` (so the debug tee and job capture see it) and writes `"bar"` frames to stderr, de-duplicated per channel.
+2. Workers set a `progress.QueueReporter(queue, channel)` before any ML import, sending `(channel, "log"|"bar", message)`.
+3. A drain thread in the parent sends `"log"` through `progress.log()` with the calling thread's reporter and writes `"bar"` frames to stderr, de-duplicated per channel.
 
 Worker functions are module-level so they pickle. With `--workers N`, total processes are N×2.
 
 ### Job cancellation / ML worker (`ml_worker`)
-Cancel only sets `job._cancel_event`, and the job thread can't notice until its next `tqdm.write` — a long model call keeps the GPU busy until the stage ends. With `ml_worker=true` (default) the web queue proxies the four GPU functions — `transcriber.transcribe`, `diarizer.diarize`, `word_alignment.align_words`, `speaker_manager.extract_embedding` — into one warm spawned child (`multiprocessing.get_context("spawn")`, same on every OS). Stop `terminate()`s the child, freeing the GPU at once; the next job respawns it and reloads the models.
+Cancel only sets `job._cancel_event`, and the job thread can't notice until it next reports progress — a long model call keeps the GPU busy until the stage ends. With `ml_worker=true` (default) the web queue proxies the four GPU functions — `transcriber.transcribe`, `diarizer.diarize`, `word_alignment.align_words`, `speaker_manager.extract_embedding` — into one warm spawned child (`multiprocessing.get_context("spawn")`, same on every OS). Stop `terminate()`s the child, freeing the GPU at once; the next job respawns it and reloads the models.
 
 - **What moves:** only those four functions. `pipeline.process_file`, `match_speakers`, enrollment, relabel, ffmpeg, and every DB/registry/transcript write stay in the server. The worker never opens `wisper.db` and never writes files. All four take and return picklable values.
 - **What doesn't:** the CLI never delegates (no `delegating()` block), live recording keeps its own in-process model, request threads and the worker child itself see `active() is None`. `ml_worker=off` runs everything in-process exactly as before.
 - **Which jobs:** transcription (`_run_transcription_job`), every enroll job (`_run_enroll_job` and its standalone/recording/wizard paths), and relabel (`_run_relabel_job`). LLM, journal, and live jobs never delegate (no GPU work), and the CLI never does.
 - **Delegation is thread-local.** The job runner wraps the call in `ml_worker.delegating(worker, cancel_event, on_log, on_bar)`, cleared in `finally`. Each guarded function starts with `delegated_call(...)`: active → send to the worker and return; else → run locally.
-- **Waiting stays in the job thread.** `MLWorker.call()` polls the result with a short timeout, drains the log/bar queue each pass, and checks `cancel_event` and the child's liveness. Logs go to `tqdm.write` so `jobs`' capture still records them; bars set `job.progress`. On cancel: `terminate()` → `join(timeout)` → `kill()` if alive → mark dead → `InterruptedError`, which the existing runner path turns into Cancelled. No helper/drain thread: `capturing_write` must run on the job's own thread, or it raises.
+- **Waiting stays in the job thread.** `MLWorker.call()` polls the result with a short timeout, drains the log/bar queue each pass, and checks `cancel_event` and the child's liveness. Logs go to `progress.log` so `jobs`' capture still records them; bars set `job.progress`. On cancel: `terminate()` → `join(timeout)` → `kill()` if alive → mark dead → `InterruptedError`, which the existing runner path turns into Cancelled. No helper/drain thread: `capturing_write` must run on the job's own thread, or it raises.
 - **Errors:** the child sends the exception's type name and message. The parent re-raises `RuntimeError`, `ValueError`, `FileNotFoundError`, `MemoryError`, and `ImportError` by name, and a plain `RuntimeError` for anything else (torch/pyannote exceptions often don't unpickle). A child that exits without replying raises `RuntimeError("ML worker exited unexpectedly")`; the next call respawns.
 - **Shutdown:** `JobQueue.stop()` cancels the worker task; the `asyncio.CancelledError` path in `_worker` sets `job._cancel_event` before `MLWorker.stop()`. The event lets an LLM job inside `cancel_scope` return on its own within ~1 s; job threads run in the default executor and are joined at interpreter exit, so an unstopped LLM stream blocks exit. `app.py`'s lifespan already calls `job_queue.stop()`, and `cli/server_cmd.py` passes `timeout_graceful_shutdown=3` to `uvicorn.run` so the open job-page SSE streams don't hold graceful shutdown open. The child never outlives the server.
 - **`parallel_stages` is ignored while delegating:** the worker runs the stages one after another, and its pool would start from the server (outside the warm worker) so Stop couldn't kill it. `_transcribe_and_diarize()` checks `ml_worker.active()` before choosing the parallel path.
@@ -483,7 +484,7 @@ Two bounded, whole-campaign artifacts built from the same per-session `.summary.
 - One `LLMClient` ABC (`complete()`, `complete_json(schema)`); provider JSON mechanics are internal.
 - SDKs are imported inside each client, so an Ollama-only install never hits an SDK import error; a missing SDK raises `LLMUnavailableError` with an install hint.
 - **Ollama streaming:** `httpx.stream()` with a connect/write timeout and a per-chunk read timeout (`_STREAM_IDLE_TIMEOUT`, 600 s); prints a `·` per 50 tokens to stderr. httpx applies the read timeout to each socket read, so a long response that keeps streaming never trips it, but a stream that stalls without sending bytes fails within 10 minutes with `LLMUnavailableError` ("No response from <model>…"). Errors are split into connect failure ("daemon running?"), 404 ("model not found — `ollama pull`"), read timeout, and other HTTP errors.
-- **Retry on empty content:** reasoning models (Ollama, LM Studio) can stream a `thinking` field and no `content`, which reads as an empty response. `LLMClient._retry_on_empty` retries the call twice more (after 5 s, then 10 s), logging one line per retry via `tqdm.write` (never `job.error`), and raises `LLMResponseError` if it stays empty. Only empty content retries; a non-empty response whose JSON does not parse fails at once. Both stream loops also read a chunk's `error` field and raise `LLMUnavailableError` with the provider's message immediately, with no retry.
+- **Retry on empty content:** reasoning models (Ollama, LM Studio) can stream a `thinking` field and no `content`, which reads as an empty response. `LLMClient._retry_on_empty` retries the call twice more (after 5 s, then 10 s), logging one line per retry via `progress.log` (never `job.error`), and raises `LLMResponseError` if it stays empty. Only empty content retries; a non-empty response whose JSON does not parse fails at once. Both stream loops also read a chunk's `error` field and raise `LLMUnavailableError` with the provider's message immediately, with no retry.
 - **Ollama Cloud:** either keep `llm_provider = "ollama"` and pick a `-cloud` model (the local daemon proxies with `ollama signin` credentials), or use `llm_provider = "ollama-cloud"` with `OLLAMA_API_KEY`, which calls `https://ollama.com/api/chat` directly.
 - **LM Studio:** OpenAI-compatible API on `:1234`, SSE streaming with the same `_STREAM_IDLE_TIMEOUT` read timeout on each chunk, `response_format: json_object`.
 - **Cancellation (`cancel.py`):**
@@ -1030,9 +1031,9 @@ Job types:
 
 **Errors.** `_set_job_error()` maps exceptions to generic strings — `InterruptedError` → `"Cancelled"`, `FileNotFoundError` → `"Input file not found"`, else a per-type "see server logs" message — and logs the real traceback. `job.error` renders into HTML, so exception text (which can contain paths) is never shown.
 
-**Progress.** Per-job `tqdm.write`/`tqdm.__init__` patches feed `job.log_lines`/`job.progress`. In parallel mode, `[progress:<channel>]` messages go to `job.progress_channels`. `GET /transcribe/jobs/{id}/stream` streams all of these plus status.
+**Progress.** `_JobReporter` (see "Progress and cancellation") feeds `job.log_lines`/`job.progress`. `GET /transcribe/jobs/{id}/stream` streams both plus status.
 
-**Cancel.** `POST /transcribe/jobs/{id}/cancel` fails a pending job immediately; for a running job it sets `_cancel_event`. A transcription job sees it on the next tqdm write (or `MLWorker.call()` poll); the LLM job runners enter a thread-local `cancel_scope(job._cancel_event)`, and the streaming clients poll it, so journal, digest, refine, and summarize jobs on Ollama or LM Studio stop within ~0.25 s even mid-stream. A Stop during a transcription's chained post-processing skips the LLM step and the job still completes.
+**Cancel.** `POST /transcribe/jobs/{id}/cancel` fails a pending job immediately; for a running job it sets `_cancel_event`. A transcription job sees it the next time it reports progress (or `MLWorker.call()` poll); the LLM job runners enter a thread-local `cancel_scope(job._cancel_event)`, and the streaming clients poll it, so journal, digest, refine, and summarize jobs on Ollama or LM Studio stop within ~0.25 s even mid-stream. A Stop during a transcription's chained post-processing skips the LLM step and the job still completes.
 
 **Web uploads.** Each upload lives in its own `wisper_upload_<job-id>/` folder, so the job can delete everything it made whatever the file is called.
 - `JobQueue.submit()` moves the `wisper_upload_*` temp file to `<folder>/<original_stem><suffix>` (`upload<suffix>` if the filesystem refuses the name), records `Job.upload_dir` and `Job.is_web_upload`, and freezes `needs_extraction` from the original suffix so the job page's Extract step is stable. It sets `output_stem` to `original_stem` and forwards `source_name`, so the transcript is named after the job and its frontmatter `source_file` is the original filename. It resolves `Job.transcript_id` from the output dir and `original_stem`. A non-upload input (a recording's combined track) is never moved or renamed.
@@ -1096,8 +1097,8 @@ CodeQL scans every PR. The patterns (see also CLAUDE.md):
 The job page shows step pills and one bar split into equal per-step slices:
 - Transcription: T → D (→ A) → F (→ R → S with post-processing). Refine: R. Summarize: S. Enroll: E. Journal: J.
 - **Align step:** shown when `Job.will_align` is true, which mirrors `process_file()` (diarization on, a HuggingFace token, `forced_alignment_enabled()` for the job's device). `JobQueue.submit()` freezes the `forced_alignment` setting into the job's kwargs so the pill and the run agree if the config changes while queued. The "Aligning" bar and the "Aligned words" log line drive it.
-- The active step is detected from log keywords; tqdm percentages fill its slice. Parallel mode fills T and D from their channels.
-- **The bar never moves backwards.** `setBar()` keeps a high-water mark, so a new bar starting at 0% (or interleaved parallel channels) can't pull it back.
+- The active step is detected from log keywords; tqdm percentages fill its slice.
+- **The bar never moves backwards.** `setBar()` keeps a high-water mark, so a new bar starting at 0% can't pull it back.
 - **Diarize has two stages.** pyannote 4.x reports progress only for segmentation and embeddings, and `diarizer._DiarizationProgressHook` gives each its own bar, labelled `Diarizing 1/2 · segmentation` / `Diarizing 2/2 · speaker embeddings`. The hook closes a bar only on a step change, because segmentation's `completed` overshoots `total` and then reports once more for the orphan last chunk. Embeddings progress counts batches of `embedding_batch_size` (32) (chunk, local speaker) pairs, so its unit is `batch`. Each stage logs `Diarize <stage>: N chunks|batches (Xs)` when done. On the page, `diarizeProgress()` maps segmentation to 0–10% of the Diarize slice and embeddings to 10–100%. That split comes from a 2.5 h CUDA job, where segmentation took ~5% of diarize time. Both stages scale linearly with audio length. The page matches the words "segmentation" and "embedding" in the bar text, so keep them in the labels.
 - `tests/test_web_routes.py` runs the page's script under Node (skipped without it) to check the bar through the diarize stages.
 - With no tqdm update for ≥5 s (LLM steps, enrollment), the bar creeps ~1 %/5 s up to 90 % of the slice. The ETA and rate clear when a step starts, so a finished step's `0:00` doesn't linger.

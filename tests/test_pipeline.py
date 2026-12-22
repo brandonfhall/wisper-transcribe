@@ -1171,84 +1171,27 @@ def test_drain_bar_deduplicates_identical_frames():
     assert stderr.count(same_frame) == 1, "Duplicate bar frames should not be written multiple times"
 
 
-def test_drain_log_goes_through_tqdm_write_not_stderr():
-    """Log-type messages must NOT appear in stderr — they go through tqdm.write()."""
+def test_drain_log_is_reported_not_written_to_stderr():
+    """Log-type messages must NOT appear in stderr — they go through progress.log()."""
     import io
     from unittest.mock import patch as _patch
 
-    tqdm_calls: list[str] = []
+    reported: list[str] = []
 
     def _capture_write(msg: str, *a, **kw) -> None:
-        tqdm_calls.append(msg)
+        reported.append(msg)
 
-    with _patch("wisper_transcribe.pipeline.tqdm.write", side_effect=_capture_write):
+    with _patch("wisper_transcribe.progress.log", side_effect=_capture_write):
         stderr = _run_drain_with_messages([
             ("transcribe", "log", "Using MLX-Whisper backend"),
         ])
 
-    assert any("Using MLX-Whisper backend" in c for c in tqdm_calls), (
-        "Log messages must be forwarded via tqdm.write()"
+    assert any("Using MLX-Whisper backend" in c for c in reported), (
+        "Log messages must be forwarded via progress.log()"
     )
     assert "Using MLX-Whisper backend" not in stderr, (
         "Log messages must not appear in stderr"
     )
-
-
-def test_patch_tqdm_for_queue_bar_tuple_format():
-    """_patch_tqdm_for_queue puts (channel, 'bar', text) tuples for tqdm bar renders."""
-    import queue as _queue_mod
-    from wisper_transcribe.pipeline import _patch_tqdm_for_queue
-    import tqdm as _tqdm_mod
-
-    orig_write = _tqdm_mod.tqdm.write
-    orig_init = _tqdm_mod.tqdm.__init__
-    try:
-        q: _queue_mod.SimpleQueue = _queue_mod.SimpleQueue()
-        _patch_tqdm_for_queue(q, "transcribe")
-
-        # Simulate what tqdm's internal rendering does: write a bar string to the file.
-        # _patch_tqdm_for_queue replaces tqdm.__init__ to inject _QueueFile as `file`.
-        # We call it directly by instantiating a bar with disable=True then poking its file.
-        bar = _tqdm_mod.tqdm(total=2, disable=False)
-        bar.fp.write("Transcribing:  50%|#####|")  # type: ignore[attr-defined]
-
-        items = []
-        while not q.empty():
-            items.append(q.get_nowait())
-
-        assert any(t[1] == "bar" for t in items), "Bar renders should produce msg_type='bar' tuples"
-        assert all(t[0] == "transcribe" for t in items), "Channel should be 'transcribe'"
-    finally:
-        _tqdm_mod.tqdm.write = orig_write
-        _tqdm_mod.tqdm.__init__ = orig_init
-
-
-def test_patch_tqdm_for_queue_log_tuple_format():
-    """_patch_tqdm_for_queue puts (channel, 'log', text) tuples for tqdm.write() calls."""
-    import queue as _queue_mod
-    from wisper_transcribe.pipeline import _patch_tqdm_for_queue
-    import tqdm as _tqdm_mod
-
-    orig_write = _tqdm_mod.tqdm.write
-    orig_init = _tqdm_mod.tqdm.__init__
-    try:
-        q: _queue_mod.SimpleQueue = _queue_mod.SimpleQueue()
-        _patch_tqdm_for_queue(q, "diarize")
-
-        _tqdm_mod.tqdm.write("Loaded pyannote pipeline")
-
-        items = []
-        while not q.empty():
-            items.append(q.get_nowait())
-
-        assert len(items) == 1
-        channel, msg_type, msg = items[0]
-        assert channel == "diarize"
-        assert msg_type == "log"
-        assert msg == "Loaded pyannote pipeline"
-    finally:
-        _tqdm_mod.tqdm.write = orig_write
-        _tqdm_mod.tqdm.__init__ = orig_init
 
 
 # ---------------------------------------------------------------------------

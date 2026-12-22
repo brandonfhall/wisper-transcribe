@@ -252,7 +252,7 @@ def test_load_pipeline_gated_model_names_terms_url():
 
 @pytest.fixture
 def fake_tqdm():
-    """Patch the diarizer's tqdm: record each bar's kwargs and every write()."""
+    """Patch the diarizer's tqdm: record each bar's kwargs and every status line."""
     bars, writes = [], []
 
     def make_bar(**kwargs):
@@ -261,8 +261,8 @@ def fake_tqdm():
         return bar
 
     fake = MagicMock(side_effect=make_bar)
-    fake.write.side_effect = writes.append
-    with patch("wisper_transcribe.diarizer.tqdm", fake):
+    with patch("wisper_transcribe.diarizer.tqdm", fake), \
+         patch("wisper_transcribe.progress.log", writes.append):
         yield bars, writes
 
 

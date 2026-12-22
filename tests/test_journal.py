@@ -650,7 +650,6 @@ def test_run_journal_job_folds_and_completes(tmp_path, out_dir, monkeypatch):
     _write_summary(out_dir, "s1")
 
     # The worker resolves get_client from config — hand it our FakeClient.
-    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
     import wisper_transcribe.llm as llm_mod
     monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: FakeClient())
 
@@ -673,7 +672,6 @@ def test_run_journal_job_rebuild_resummarizes_and_completes(tmp_path, out_dir, m
     _write_transcript(out_dir, "s1")
     _write_summary(out_dir, "s1", "STALE")
 
-    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
     import wisper_transcribe.llm as llm_mod
     monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: FakeClient(
         json_body={"summary": "Rebuilt via job."}
@@ -702,7 +700,6 @@ def test_run_journal_job_rebuild_refolds_existing_summaries(tmp_path, out_dir, m
     _write_summary(out_dir, "s1", "KEEP ME")
     client = FakeClient()
 
-    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
     import wisper_transcribe.llm as llm_mod
     monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: client)
 
@@ -723,7 +720,6 @@ def test_run_journal_job_rebuild_fails_when_provider_unavailable(tmp_path, out_d
     from wisper_transcribe.web import jobs as jobs_mod
 
     jpath = _journal_with_one_fold(tmp_path, out_dir)
-    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
     import wisper_transcribe.llm as llm_mod
     monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: _UnavailableClient())
 
@@ -744,7 +740,6 @@ def test_run_journal_job_rebuild_fails_when_nothing_folds(tmp_path, out_dir, mon
     from wisper_transcribe.web import jobs as jobs_mod
 
     _journal_with_one_fold(tmp_path, out_dir)
-    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
     import wisper_transcribe.llm as llm_mod
     monkeypatch.setattr(llm_mod, "get_client",
                         lambda *a, **k: FakeClient(json_error=LLMResponseError("bad")))
@@ -769,14 +764,6 @@ def test_cli_rebuild_exits_nonzero_when_provider_unavailable(tmp_path, out_dir, 
     assert res.exit_code != 0
     assert "401 Unauthorized" in res.output
     assert "Keep this." in jpath.read_text(encoding="utf-8")
-
-
-class _Devnull:
-    def write(self, *a, **k):
-        pass
-
-    def flush(self):
-        pass
 
 
 # ---------------------------------------------------------------------------

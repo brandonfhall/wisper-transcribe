@@ -148,15 +148,6 @@
       if (progressRate && rate) progressRate.textContent = rate;
     }
 
-    if (evt.type === 'channel_progress') {
-      const pct = parsePercent(evt.message), lo = evt.message.toLowerCase();
-      if (evt.channel === 'transcribe' && pct !== null) { const i = STEPS.indexOf('transcribe'); if (i>=0) setBar(stepPctToBar(i, pct)); }
-      if (evt.channel === 'diarize' && pct !== null) diarizeProgress(lo, pct, false);
-      const eta = parseETA(evt.message), rate = parseRate(evt.message);
-      if (progressEta  && eta)  progressEta.textContent  = 'ETA ' + eta;
-      if (progressRate && rate) progressRate.textContent = rate;
-    }
-
     if (evt.type === 'status') {
       const map = {
         pending:   '<span class="pill pill-dim">PENDING</span>',

@@ -17,7 +17,7 @@ def _ensure_utf8_stdio() -> None:
     """Reconfigure stdout/stderr to UTF-8 for every command.
 
     Legacy console code pages (cp1252, cp437) can't encode the box-drawing and
-    arrow characters written via tqdm.write(), which would crash a job that
+    arrow characters written via progress.log(), which would crash a job that
     otherwise succeeded. Streams that can't be reconfigured (e.g. test
     capture objects) are left alone.
     """

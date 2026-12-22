@@ -40,6 +40,7 @@ from tqdm import tqdm
 
 from pyannote.audio import Pipeline
 
+from . import progress
 from .config import DIARIZATION_MODEL
 
 from .models import DiarizationSegment
@@ -107,7 +108,7 @@ class _DiarizationProgressHook:
                 self._logged = True
                 label, unit = (stage[1], stage[2]) if stage else (step_name, "chunk")
                 plural = "batches" if unit == "batch" else f"{unit}s"
-                tqdm.write(
+                progress.log(
                     f"  Diarize {label}: {total} {plural} "
                     f"({time.monotonic() - self._started:.1f}s)"
                 )

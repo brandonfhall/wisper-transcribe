@@ -1,7 +1,7 @@
 """Warm subprocess for the four GPU functions (job cancellation support).
 
-Stop only sets ``job._cancel_event``; a job thread notices it on its next
-``tqdm.write``, so a long model call keeps the GPU busy until the stage ends.
+Stop only sets ``job._cancel_event``; a job thread notices it the next
+time it reports progress, so a long model call keeps the GPU busy until the stage ends.
 Proxying the four GPU functions — ``transcriber.transcribe``,
 ``diarizer.diarize``, ``word_alignment.align_words``, and
 ``speaker_manager.extract_embedding`` — into one spawned child lets Stop
@@ -52,14 +52,13 @@ def _child_loop(allow_list: dict, spec_q, log_q, result_q) -> None:
     """Child entry point.  Spawned by ``MLWorker``; never called directly.
 
     Third-party noise suppression runs first, before any ML import, then
-    ``pipeline._patch_tqdm_for_queue`` routes ``tqdm.write`` logs and progress
-    bars across ``log_q``.  The child never delegates: it is the worker.
+    a ``progress.QueueReporter`` sends status lines and bars across ``log_q``.  The child never delegates: it is the worker.
     """
     from ._noise_suppress import suppress_third_party_noise
     suppress_third_party_noise()
 
-    from .pipeline import _patch_tqdm_for_queue
-    _patch_tqdm_for_queue(log_q, "")
+    from . import progress
+    progress.set_process_reporter(progress.QueueReporter(log_q))
 
     import importlib
 
@@ -147,7 +146,7 @@ class MLWorker:
     """One warm spawned child that runs delegated GPU calls in a loop.
 
     ``call()`` runs in the job thread — never a helper/drain thread — so the
-    existing cancellation semantics (``tqdm.write`` raising ``InterruptedError``
+    cancellation rule (a ``progress`` call raising ``InterruptedError``
     in the job thread) hold and Stop can ``terminate()`` the child.
     """
 

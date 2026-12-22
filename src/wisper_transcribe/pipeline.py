@@ -9,6 +9,7 @@ from typing import Optional
 
 from tqdm import tqdm
 
+from . import progress
 from .audio_utils import SUPPORTED_EXTENSIONS, convert_to_wav, get_duration, validate_audio
 from .config import (
     DEFAULT_SIMILARITY_THRESHOLD,
@@ -73,56 +74,10 @@ def _play_excerpt(wav_path: Path, start: float, end: float) -> None:
 # _pipeline), so loading both models concurrently is safe.
 # ---------------------------------------------------------------------------
 
-def _patch_tqdm_for_queue(queue, channel: str) -> None:  # type: ignore[type-arg]
-    """Patch tqdm in a subprocess to forward output to a multiprocessing Queue.
-
-    Must be called before any ML library imports in the subprocess.
-
-    Queue tuple format: (channel, msg_type, message)
-      msg_type="log"  — tqdm.write() status messages; parent forwards via tqdm.write()
-                        so they reach the debug log file if active.
-      msg_type="bar"  — progress bar renders (last non-empty frame per update);
-                        parent writes these directly to sys.stderr so they give
-                        terminal progress without appearing in the log file.
-    """
-    import re as _re
-    import tqdm as _tqdm_mod
-
-    _ansi = _re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-    _orig_init = _tqdm_mod.tqdm.__init__
-
-    def _write(msg: str, *a, **kw) -> None:
-        if msg.strip():
-            queue.put((channel, "log", msg.strip()))
-
-    class _QueueFile:
-        """Captures bar renders and forwards the last non-empty frame per update."""
-        def write(self, s: str) -> None:
-            clean = _ansi.sub('', s)
-            # Each tqdm update may contain multiple \r-separated frames; take the last.
-            parts = [p.strip() for p in clean.split('\r') if p.strip()]
-            if parts:
-                final_msg = parts[-1]
-                # Strip trailing numeric/whitespace residue (e.g., "###5" -> "###")
-                final_msg = _re.sub(r'[\s\d]+$', '', final_msg)
-                queue.put((channel, "bar", final_msg))
-        def flush(self) -> None:
-            pass
-
-    def _init(self, *a, **kw) -> None:  # type: ignore[misc]
-        kw["file"] = _QueueFile()
-        kw["dynamic_ncols"] = False
-        kw["ncols"] = 80
-        _orig_init(self, *a, **kw)
-
-    _tqdm_mod.tqdm.write = _write  # type: ignore[method-assign]
-    _tqdm_mod.tqdm.__init__ = _init  # type: ignore[method-assign]
-
-
 def _transcribe_worker(wav_path: Path, _progress_queue=None, **kwargs) -> list[TranscriptionSegment]:
     """Subprocess entry point for transcription (parallel_stages mode)."""
     if _progress_queue is not None:
-        _patch_tqdm_for_queue(_progress_queue, "transcribe")
+        progress.set_process_reporter(progress.QueueReporter(_progress_queue, "transcribe"))
     from .transcriber import transcribe as _transcribe
     return _transcribe(wav_path, **kwargs)
 
@@ -134,7 +89,7 @@ def _diarize_worker(wav_path: Path, _progress_queue=None, **kwargs) -> list:
     from ._noise_suppress import suppress_third_party_noise
     suppress_third_party_noise()
     if _progress_queue is not None:
-        _patch_tqdm_for_queue(_progress_queue, "diarize")
+        progress.set_process_reporter(progress.QueueReporter(_progress_queue, "diarize"))
     from .diarizer import diarize as _diarize
     return _diarize(wav_path, **kwargs)
 
@@ -149,8 +104,7 @@ def _run_parallel_transcribe_diarize(
     Each subprocess gets its own copy of the module-level model globals
     (_model, _pipeline), so there are no thread-safety concerns. Progress
     from each subprocess is forwarded to the parent via a multiprocessing
-    Queue and drained by a background thread that calls tqdm.write() with
-    channel-prefixed messages so jobs._run_job captures them.
+    Queue, and a background thread reports it to this thread's reporter.
 
     Returns (transcription_segments, diarization_segments).
     """
@@ -158,7 +112,7 @@ def _run_parallel_transcribe_diarize(
     import queue as _queue_mod
     import threading
 
-    tqdm.write("  Running transcription and diarization concurrently")
+    progress.log("  Running transcription and diarization concurrently")
 
     # On macOS (spawn start method) a plain multiprocessing.Queue cannot be
     # pickled and passed via ProcessPoolExecutor.submit().  A Manager-backed
@@ -170,7 +124,13 @@ def _run_parallel_transcribe_diarize(
         # Track the last bar render per channel to suppress duplicate frames.
         _last_bar: dict[str, str] = {}
 
+        reporter = progress.current()
+
         def _drain() -> None:
+            with progress.reporting(reporter):
+                _forward()
+
+        def _forward() -> None:
             import sys
             while not _stop.is_set() or not mp_queue.empty():
                 try:
@@ -180,12 +140,10 @@ def _run_parallel_transcribe_diarize(
                 except Exception:
                     break
                 if msg_type == "log":
-                    # Goes through tqdm.write → captured by debug log tee if active.
-                    tqdm.write(msg)
+                    progress.log(msg)
                 else:
                     # Bar render: write directly to stderr with \r so it updates
-                    # in-place like a real tqdm bar.  Bypasses tqdm.write so it
-                    # is NOT captured by the debug log tee (stays out of the file).
+                    # in-place like a real tqdm bar and stays out of the debug log.
                     # Deduplicate to avoid redundant redraws.
                     if _last_bar.get(channel) != msg:
                         _last_bar[channel] = msg
@@ -460,7 +418,7 @@ def _resolve_settings(
     from .vocabulary import hotwords_for
     hotwords = hotwords_for(campaign, extra=hotwords, config=config) or None
     if hotwords:
-        tqdm.write(f"  Vocabulary: {len(hotwords)} term(s)")
+        progress.log(f"  Vocabulary: {len(hotwords)} term(s)")
     if (
         not no_diarize
         and num_speakers is None
@@ -496,16 +454,16 @@ def _log_run_header(path: Path, out_path: Path, settings: _RunSettings) -> None:
     from .transcriber import _is_mlx_available
 
     resolved_ct = resolve_compute_type(settings.compute_type, settings.device)
-    tqdm.write("")
-    tqdm.write("─" * 60)
-    tqdm.write(f"  Input  : {path}")
-    tqdm.write(f"  Output : {out_path}")
+    progress.log("")
+    progress.log("─" * 60)
+    progress.log(f"  Input  : {path}")
+    progress.log(f"  Output : {out_path}")
     # Show MLX backend label when it will be used; otherwise show CTranslate2 compute type.
     if settings.device == "mps" and settings.use_mlx != "false" and _is_mlx_available():
-        tqdm.write(f"  Model  : {settings.model_size} (mps, mlx)")
+        progress.log(f"  Model  : {settings.model_size} (mps, mlx)")
     else:
-        tqdm.write(f"  Model  : {settings.model_size} ({settings.device}, {resolved_ct})")
-    tqdm.write("─" * 60)
+        progress.log(f"  Model  : {settings.model_size} ({settings.device}, {resolved_ct})")
+    progress.log("─" * 60)
 
 
 def _transcribe_and_diarize(
@@ -548,13 +506,13 @@ def _match_enrolled_speakers(
     if campaign:
         from .campaign_manager import get_campaign_profile_keys
         profile_filter = get_campaign_profile_keys(campaign)
-        tqdm.write(f"  Campaign filter: {campaign} ({len(profile_filter)} member(s))")
+        progress.log(f"  Campaign filter: {campaign} ({len(profile_filter)} member(s))")
     stale = stale_profile_keys({
         k: p for k, p in load_profiles().items()
         if profile_filter is None or k in profile_filter
     })
     if stale:
-        tqdm.write(
+        progress.log(
             f"  Skipped {len(stale)} voice profile(s) from an older speaker model "
             f"({', '.join(stale)}); re-enroll them to match again."
         )
@@ -580,9 +538,9 @@ def _match_enrolled_speakers(
         return ({s: s for s in unique_speakers},
                 [{"name": label, "role": ""} for label in unique_speakers])
 
-    tqdm.write("  Speaker matches:")
+    progress.log("  Speaker matches:")
     for label, name in sorted(matches.items()):
-        tqdm.write(f"    {label} → {name}{_score_note(name, match_scores.get(label))}")
+        progress.log(f"    {label} → {name}{_score_note(name, match_scores.get(label))}")
     # Several labels can match one person: list each name once, in order.
     return matches, [{"name": name, "role": ""} for name in dict.fromkeys(matches.values())]
 
@@ -650,12 +608,12 @@ def _write_and_register(
     if out_path.exists() and not overwrite:
         raise TranscriptExistsError(out_path.stem)  # appeared while we worked
     atomic_write_text(out_path, content)
-    tqdm.write(f"  Wrote {out_path.name}")
+    progress.log(f"  Wrote {out_path.name}")
 
     if dir_campaign(out_path.parent)[0]:
         register(out_path, origin="job")
     elif campaign:
-        tqdm.write(
+        progress.log(
             f"  Note: {out_path.parent} isn't the transcripts folder; "
             "the transcript isn't tracked."
         )
@@ -753,7 +711,7 @@ def process_file(
         from .transcript_store import TranscriptExistsError
         if not skip_existing:
             raise TranscriptExistsError(out_path.stem)
-        tqdm.write(f"  Skipping {path.name} — already processed{_campaign_note(out_path)} "
+        progress.log(f"  Skipping {path.name} — already processed{_campaign_note(out_path)} "
                    "(use --overwrite to re-run)")
         return out_path
 
@@ -857,7 +815,7 @@ def process_folder(
     if effective_device == "auto":
         effective_device = get_device()
     if workers > 1 and effective_device != "cpu":
-        tqdm.write(
+        progress.log(
             f"  WARNING: --workers={workers} is only supported on CPU. "
             f"GPU processing requires a single worker. Clamping to 1."
         )
@@ -865,7 +823,7 @@ def process_folder(
 
     # Interactive enrollment requires a TTY — incompatible with subprocesses
     if workers > 1 and kwargs.get("enroll_speakers", False):
-        tqdm.write(
+        progress.log(
             "  WARNING: --enroll-speakers requires interactive input and cannot "
             "run in parallel workers. Clamping to 1."
         )
@@ -882,7 +840,7 @@ def process_folder(
             to_process.append(f)
 
     for f in skipped:
-        tqdm.write(f"  Skipping {f.name} — already processed (use --overwrite to re-run)")
+        progress.log(f"  Skipping {f.name} — already processed (use --overwrite to re-run)")
 
     successes: list[Path] = []
     errors: list[str] = []
@@ -891,7 +849,7 @@ def process_folder(
         return successes, skipped, errors
 
     if workers > 1:
-        progress = tqdm(
+        folder_bar = tqdm(
             total=len(to_process),
             desc="Folder Progress",
             unit="file",
@@ -907,17 +865,17 @@ def process_folder(
             }
             for future in as_completed(future_to_file):
                 f = future_to_file[future]
-                progress.set_description(f"Finished {f.name}")
-                progress.update(1)
+                folder_bar.set_description(f"Finished {f.name}")
+                folder_bar.update(1)
                 try:
                     result = future.result()
                     successes.append(result)
                 except Exception as exc:
                     errors.append(f"{f.name}: {exc}")
-                    tqdm.write(f"  ERROR {f.name}: {exc}")
-        progress.close()
+                    progress.log(f"  ERROR {f.name}: {exc}")
+        folder_bar.close()
     else:
-        progress = tqdm(
+        folder_bar = tqdm(
             to_process,
             desc="Folder Progress",
             unit="file",
@@ -927,13 +885,13 @@ def process_folder(
             dynamic_ncols=True,
         )
 
-        for f in progress:
-            progress.set_description(f"Processing {f.name}")
+        for f in folder_bar:
+            folder_bar.set_description(f"Processing {f.name}")
             try:
                 result = process_file(f, output_dir=output_dir, **kwargs)
                 successes.append(result)
             except Exception as exc:
                 errors.append(f"{f.name}: {exc}")
-                tqdm.write(f"  ERROR {f.name}: {exc}")
+                progress.log(f"  ERROR {f.name}: {exc}")
 
     return successes, skipped, errors

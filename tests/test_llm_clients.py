@@ -376,7 +376,7 @@ def test_ollama_complete_empty_exhausts_retries():
     empties = [_fake_stream_context(_ollama_chunks("")) for _ in range(3)]
     with patch("httpx.stream", side_effect=empties) as mock_stream, \
          patch("time.sleep") as mock_sleep, \
-         patch("tqdm.tqdm.write") as mock_write:
+         patch("wisper_transcribe.progress.log") as mock_write:
         with pytest.raises(LLMResponseError, match="empty response"):
             client.complete("sys", "user")
 
