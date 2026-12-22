@@ -30,7 +30,8 @@ from wisper_transcribe import file_registry
 from wisper_transcribe.config import load_config
 from wisper_transcribe.llm.cancel import cancel_scope, raise_if_cancelled
 from wisper_transcribe.pipeline import process_file
-from wisper_transcribe.transcript_store import atomic_write_text, save_summary, save_transcript
+from wisper_transcribe.atomic_files import atomic_write_text
+from wisper_transcribe.transcript_store import save_summary, save_transcript
 
 log = logging.getLogger(__name__)
 
@@ -204,7 +205,7 @@ class _StderrCapture:
 
 
 def _write_enrollment_sidecar(job: "Job", output_path: "Path") -> bool:  # type: ignore[name-defined]
-    """Store the job's diarization data with ``transcript_store.write_sidecar``:
+    """Store the job's diarization data with ``transcript_sidecar.write_sidecar``:
     speakers and the audio path in the database, segments in ``<stem>_diar.json``.
 
     Lets the enrollment wizard work after a restart. Failures are swallowed:
@@ -238,7 +239,7 @@ def _write_enrollment_sidecar(job: "Job", output_path: "Path") -> bool:  # type:
             from wisper_transcribe.speaker_registry import embeddings_to_sidecar
             sidecar.update(embeddings_to_sidecar(job.speaker_embeddings))
         # Speakers + audio path to the DB, segments to <stem>_diar.json.
-        from wisper_transcribe.transcript_store import write_sidecar
+        from wisper_transcribe.transcript_sidecar import write_sidecar
         write_sidecar(out, sidecar)
         return True
     except Exception:
@@ -258,7 +259,7 @@ def _keep_audio(job: "Job", output_path: "Path") -> None:  # type: ignore[name-d
     """
     from pathlib import Path as _Path
 
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations, transcript_store
     from wisper_transcribe.audio_utils import encode_flac
     from wisper_transcribe.config import get_output_root
 
@@ -268,7 +269,7 @@ def _keep_audio(job: "Job", output_path: "Path") -> None:  # type: ignore[name-d
     wav = _Path(job.input_path)
     target = transcript_store.audio_target(md_path, output_dir=output)
 
-    owner = file_registry.Owner.for_path(md_path)
+    owner = transcript_locations.owner_for_path(md_path)
     previous = (file_registry.file_for(owner, "audio", output_dir=output)
                 if owner is not None else None)
     previous_path = previous.path if previous is not None and previous.path.is_file() else None
@@ -474,7 +475,7 @@ def _extract_speaker_excerpts(job: "Job", output_path: "Path",  # type: ignore[n
     # Two labels that sanitise to one name wrote one file; the second add updates its row.
     from wisper_transcribe import db
     from wisper_transcribe.config import get_output_root
-    from wisper_transcribe.transcript_store import locate_path as _locate_path
+    from wisper_transcribe.transcript_locations import locate_path as _locate_path
     try:
         with db.transaction() as conn:
             loc = _locate_path(_Path(output_path), conn=conn)
@@ -776,7 +777,7 @@ class JobQueue:
         # the busy guard and job history even before the file exists.
         output_dir = kwargs.get("output_dir")
         if output_dir:
-            from wisper_transcribe.transcript_store import locate_path
+            from wisper_transcribe.transcript_locations import locate_path
             loc = locate_path(Path(output_dir) / f"{original_stem}.md")
             if loc is not None:
                 job.transcript_id = loc.id
@@ -1848,8 +1849,8 @@ class JobQueue:
             for s in diar.get("diarization_segments", [])
         ]
         # The transcript's current campaign, not the one it was transcribed for.
-        from wisper_transcribe.campaign_manager import get_campaign_for_transcript
-        from wisper_transcribe.transcript_store import locate_path
+        from wisper_transcribe.transcript_locations import get_campaign_for_transcript
+        from wisper_transcribe.transcript_locations import locate_path
         _loc = locate_path(md_path)
         campaign_slug = get_campaign_for_transcript(_loc.id) if _loc is not None else None
 
@@ -2020,11 +2021,12 @@ class JobQueue:
                     raise
                 refined_md, edits = md, []
             if edits and refined_md != md:
+                from wisper_transcribe import transcript_locations
                 from wisper_transcribe.transcript_store import backup_target
                 backup = backup_target(transcript_path)
                 atomic_write_text(backup, md)
                 file_registry.add_if_owned(
-                    backup, kind="backup", owner=file_registry.Owner.for_path(transcript_path))
+                    backup, kind="backup", owner=transcript_locations.owner_for_path(transcript_path))
                 save_transcript(transcript_path, refined_md)
                 job.append_log(
                     f"Applied {len(edits)} edit(s). Backup: {backup.name}"

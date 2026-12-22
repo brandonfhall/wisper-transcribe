@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from . import _seed
-from wisper_transcribe import campaign_folders as cf
+from wisper_transcribe import campaign_folders as cf, campaign_paths, campaign_rename
 from wisper_transcribe import db
 from wisper_transcribe.config import get_output_root
 
@@ -38,33 +38,33 @@ NAMES = [
 
 @pytest.mark.parametrize("raw,expected", NAMES)
 def test_folder_name(raw, expected):
-    assert cf.folder_name(raw) == expected
+    assert campaign_paths.folder_name(raw) == expected
     assert db._v11_folder_name(raw) == expected
 
 
 def test_folder_name_normalizes_to_nfc():
     nfd = unicodedata.normalize("NFD", "café")
-    assert cf.folder_name(nfd) == "café"
+    assert campaign_paths.folder_name(nfd) == "café"
 
 
 def test_folder_name_is_cut_to_80_characters():
-    assert cf.folder_name("x" * 85) == "x" * 80
-    assert cf.folder_name("x" * 85, room=76) == "x" * 76
+    assert campaign_paths.folder_name("x" * 85) == "x" * 80
+    assert campaign_paths.folder_name("x" * 85, room=76) == "x" * 76
 
 
 def test_folder_name_is_cut_to_200_bytes():
-    name = cf.folder_name("\U0001f600" * 80)
+    name = campaign_paths.folder_name("\U0001f600" * 80)
     assert name == "\U0001f600" * 50 and len(name.encode()) == 200
 
 
 def test_folder_name_retrims_after_the_cut():
-    assert cf.folder_name("a" * 79 + " b") == "a" * 79
+    assert campaign_paths.folder_name("a" * 79 + " b") == "a" * 79
 
 
 def test_the_migration_and_the_app_sanitizer_agree():
     for raw, _ in NAMES:
         for room, byte_room in ((80, 200), (76, 196)):
-            assert cf.folder_name(raw, room, byte_room) == db._v11_folder_name(raw, room, byte_room)
+            assert campaign_paths.folder_name(raw, room, byte_room) == db._v11_folder_name(raw, room, byte_room)
 
 
 @pytest.mark.parametrize("name,reserved", [
@@ -72,11 +72,11 @@ def test_the_migration_and_the_app_sanitizer_agree():
     ("CONIN$", True), ("console", False), ("Game", False), ("COM10", False),
 ])
 def test_is_reserved(name, reserved):
-    assert cf.is_reserved(name) is reserved
+    assert campaign_paths.is_reserved(name) is reserved
 
 
 def test_journal_name():
-    assert cf.journal_name("Hanataz") == "Hanataz Journal.md"
+    assert campaign_paths.journal_name("Hanataz") == "Hanataz Journal.md"
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +251,7 @@ def test_ensure_folder_refuses_a_users_note_named_like_the_journal():
     folder = get_output_root() / "Game"
     folder.mkdir()
     (folder / "Game Journal.md").write_text("my own notes\n")
-    with pytest.raises(cf.FolderTakenError):
+    with pytest.raises(campaign_paths.FolderTakenError):
         cf.ensure_folder(cid)
     assert not cf.is_claimed(cid)
 
@@ -261,7 +261,7 @@ def test_ensure_folder_refuses_a_folder_with_a_users_note_and_writes_nothing():
     folder = get_output_root() / "Game"
     folder.mkdir()
     (folder / "notes.md").write_text("mine\n")
-    with pytest.raises(cf.FolderTakenError):
+    with pytest.raises(campaign_paths.FolderTakenError):
         cf.ensure_folder(cid)
     assert sorted(os.listdir(folder)) == ["notes.md"]
     assert not cf.is_claimed(cid)
@@ -270,7 +270,7 @@ def test_ensure_folder_refuses_a_folder_with_a_users_note_and_writes_nothing():
 def test_ensure_folder_refuses_when_a_file_has_the_folders_name():
     cid = _seed.seed_campaign("Game")
     (get_output_root() / "Game").write_text("a file\n")
-    with pytest.raises(cf.FolderTakenError):
+    with pytest.raises(campaign_paths.FolderTakenError):
         cf.ensure_folder(cid)
 
 
@@ -283,7 +283,7 @@ def test_ensure_folder_on_a_claimed_folder_runs_no_content_checks():
 def test_ensure_folder_never_recreates_a_claimed_folder_that_vanished():
     cid = _seed.seed_campaign("Game", claimed=True)
     (get_output_root() / "Game").rmdir()
-    with pytest.raises(cf.FolderMissingError):
+    with pytest.raises(campaign_paths.FolderMissingError):
         cf.ensure_folder(cid)
     assert not (get_output_root() / "Game").exists()
 
@@ -302,10 +302,10 @@ def test_ensure_folder_refuses_during_a_stuck_pending_rename():
     (get_output_root() / "Next").mkdir()  # both names present: the rename is stuck
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Next' WHERE id = ?", (cid,))
-    with pytest.raises(cf.FolderPendingError):
+    with pytest.raises(campaign_paths.FolderPendingError):
         cf.ensure_folder(cid)
-    assert issubclass(cf.FolderPendingError, cf.FolderTakenError)
-    assert issubclass(cf.FolderMissingError, cf.FolderTakenError)
+    assert issubclass(campaign_paths.FolderPendingError, campaign_paths.FolderTakenError)
+    assert issubclass(campaign_paths.FolderMissingError, campaign_paths.FolderTakenError)
 
 
 def test_ensure_folder_unknown_campaign():
@@ -326,7 +326,7 @@ def test_a_rename_committed_before_the_claim_leaves_the_stale_name_unclaimed(mon
         return ok
 
     monkeypatch.setattr(cf, "_claimable", rename_after_the_disk_check)
-    with pytest.raises(cf.FolderPendingError):
+    with pytest.raises(campaign_paths.FolderPendingError):
         cf.ensure_folder(cid)
     assert _row(cid)[2] == 0
 
@@ -355,7 +355,7 @@ def test_recreate_folder_makes_a_claimed_folder_again_and_refuses_otherwise():
     assert cf.recreate_folder(cid) == get_output_root() / "Game"
     assert (get_output_root() / "Game").is_dir()
     other = _seed.seed_campaign("Other")
-    with pytest.raises(cf.FolderTakenError):
+    with pytest.raises(campaign_paths.FolderTakenError):
         cf.recreate_folder(other)
 
 
@@ -369,15 +369,15 @@ def test_claim_folder_claims_a_non_empty_folder():
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Next' WHERE id = ?", (cid,))
         conn.execute("UPDATE campaigns SET folder_claimed = 0 WHERE id = ?", (cid,))
-        with pytest.raises(cf.FolderPendingError):
+        with pytest.raises(campaign_paths.FolderPendingError):
             cf.claim_folder(cid, conn)
 
 
 def test_is_clutter():
     for name in (".DS_Store", "._x.md", "thumbs.db", "Desktop.ini", ".wisper-tmp-x.1-2"):
-        assert cf.is_clutter(name), name
+        assert campaign_paths.is_clutter(name), name
     for name in ("x.md", "DS_Store", "notes.txt"):
-        assert not cf.is_clutter(name), name
+        assert not campaign_paths.is_clutter(name), name
 
 
 def test_ensure_folder_reports_an_unmakeable_folder_as_taken(monkeypatch):
@@ -389,7 +389,7 @@ def test_ensure_folder_reports_an_unmakeable_folder_as_taken(monkeypatch):
         raise OSError(errno.ENAMETOOLONG, "File name too long")
 
     monkeypatch.setattr(Path, "mkdir", too_long)
-    with pytest.raises(cf.FolderTakenError):
+    with pytest.raises(campaign_paths.FolderTakenError):
         cf.ensure_folder(cid)
 
 
@@ -421,7 +421,7 @@ def test_rename_campaign_moves_the_folder_and_rewrites_rows():
     (folder / "Hanataz Journal.md").write_text("---\ntype: campaign-journal\n---\n\nbody\n")
     file_registry.sync(get_output_root())
 
-    outcome = cf.rename_campaign("hanataz", "Hanataz: Act I?")
+    outcome = campaign_rename.rename_campaign("hanataz", "Hanataz: Act I?")
     assert outcome.status == "renamed" and outcome.new_slug == "hanataz-act-i"
     assert not folder.exists()
     new = get_output_root() / "Hanataz Act I"
@@ -444,13 +444,13 @@ def test_rename_campaign_rewrites_prefixes_with_glob_characters():
     file_registry.add(folder / name, kind="transcript",
                       owner=file_registry.Owner("transcript", tid), output_dir=get_output_root())
 
-    assert cf.rename_campaign("hanataz", "Act II").status == "renamed"
+    assert campaign_rename.rename_campaign("hanataz", "Act II").status == "renamed"
     assert _renamed_files() == [f"Act II/{name}"]
 
 
 def test_rename_campaign_case_only_rename_commits_and_is_not_pending():
     _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
-    outcome = cf.rename_campaign("hanataz", "HANATAZ")
+    outcome = campaign_rename.rename_campaign("hanataz", "HANATAZ")
     assert outcome.status == "renamed"
     with db.connection() as conn:
         row = conn.execute("SELECT folder, folder_pending FROM campaigns").fetchone()
@@ -468,7 +468,7 @@ def test_rename_campaign_with_a_prefix_spelled_differently_on_disk():
     with db.transaction() as conn:
         conn.execute("INSERT INTO files (kind, root, rel_path, transcript_id) "
                      "VALUES ('transcript', 'output', 'hanataz/S1.md', ?)", (tid,))
-    assert cf.rename_campaign("hanataz", "Act II").status == "renamed"
+    assert campaign_rename.rename_campaign("hanataz", "Act II").status == "renamed"
     assert _renamed_files() == ["Act II/S1.md"]
 
 
@@ -479,13 +479,13 @@ def test_rename_campaign_rewrites_an_nfd_prefix():
     with db.transaction() as conn:
         conn.execute("INSERT INTO files (kind, root, rel_path, transcript_id) "
                      "VALUES ('transcript', 'output', ?, ?)", (f"{nfd_campaign}/S2.md", tid))
-    assert cf.rename_campaign("ete", "After").status == "renamed"
+    assert campaign_rename.rename_campaign("ete", "After").status == "renamed"
     assert _renamed_files() == ["After/S2.md"]
 
 
 def test_rename_campaign_leftover_old_journal_registers_no_new_session(monkeypatch):
     """A journal left under its old name after a failed post-commit rename."""
-    from wisper_transcribe import file_registry, transcript_store as ts
+    from wisper_transcribe import file_registry, transcript_reconcile
 
     cid = _seed.seed_campaign("Game", "game", claimed=True)
     (get_output_root() / "Game" / "Game Journal.md").write_text(
@@ -500,10 +500,10 @@ def test_rename_campaign_leftover_old_journal_registers_no_new_session(monkeypat
         return real_move(row, new_path, **kwargs)
 
     monkeypatch.setattr(file_registry, "move", no_journal_rename)
-    assert cf.rename_campaign("game", "Renamed").status == "renamed"
+    assert campaign_rename.rename_campaign("game", "Renamed").status == "renamed"
     out = get_output_root()
     assert (out / "Renamed" / "Game Journal.md").exists()  # kept its old name
-    assert ts.reconcile(out, sync="never")["added"] == 0
+    assert transcript_reconcile.reconcile(out, sync="never")["added"] == 0
 
 
 def test_rename_campaign_registers_and_renames_an_unregistered_journal():
@@ -513,7 +513,7 @@ def test_rename_campaign_registers_and_renames_an_unregistered_journal():
     _seed.seed_campaign("Game", "game", claimed=True)
     (get_output_root() / "Game" / "Game Journal.md").write_text(
         "---\ntype: campaign-journal\n---\n\nbody\n")
-    assert cf.rename_campaign("game", "Renamed").status == "renamed"
+    assert campaign_rename.rename_campaign("game", "Renamed").status == "renamed"
     path = journal.journal_path("renamed")
     assert path == get_output_root() / "Renamed" / "Renamed Journal.md"
     assert path.read_text().endswith("body\n")
@@ -522,36 +522,36 @@ def test_rename_campaign_registers_and_renames_an_unregistered_journal():
 def test_rename_campaign_refusals(tmp_path):
     _seed.seed_campaign("Alpha", "alpha", claimed=True)
     _seed.seed_campaign("Beta", "beta", claimed=True)
-    assert cf.rename_campaign("alpha", "Beta").status == "slug_taken"
-    assert cf.rename_campaign("alpha", "   ").status == "invalid"
+    assert campaign_rename.rename_campaign("alpha", "Beta").status == "slug_taken"
+    assert campaign_rename.rename_campaign("alpha", "   ").status == "invalid"
 
     with pytest.raises(KeyError):
-        cf.rename_campaign("nope", "X")
+        campaign_rename.rename_campaign("nope", "X")
 
 
 def test_rename_campaign_taken_when_another_campaign_holds_the_folder():
     """The slug differs, but the sanitized folder collides with another campaign's."""
     _seed.seed_campaign("Foo Bar", "b")
     _seed.seed_campaign("Alpha", "alpha", claimed=True)
-    assert cf.rename_campaign("alpha", "Foo Bar").status == "taken"
+    assert campaign_rename.rename_campaign("alpha", "Foo Bar").status == "taken"
 
 
 def test_rename_campaign_slug_taken_by_a_sibling():
     # A campaign whose slug is ``beta`` but whose folder is ``Bee``.
     _seed.seed_campaign("Bee", "beta")
     _seed.seed_campaign("Alpha", "alpha")
-    assert cf.rename_campaign("alpha", "Beta").status == "slug_taken"
+    assert campaign_rename.rename_campaign("alpha", "Beta").status == "slug_taken"
 
 
 def test_rename_campaign_refuses_a_session_named_like_the_journal():
     cid = _seed.seed_campaign("Y", "y", claimed=True)
     _seed.seed_transcript("X Journal", campaign="y")
-    assert cf.rename_campaign("y", "X").status == "reserved"
+    assert campaign_rename.rename_campaign("y", "X").status == "reserved"
 
 
 def test_rename_campaign_unclaimed_changes_only_the_database():
     cid = _seed.seed_campaign("Game", "game")  # no folder, folder_claimed default 0
-    outcome = cf.rename_campaign("game", "Renamed")
+    outcome = campaign_rename.rename_campaign("game", "Renamed")
     assert outcome.status == "renamed"
     assert _campaign_row(cid) == ("renamed", "Renamed", None, 0)
     assert not (get_output_root() / "Renamed").exists()
@@ -564,7 +564,7 @@ def test_rename_campaign_busy_with_a_pending_job():
             "INSERT INTO jobs (id, type, status, created_at, started_at, campaign_id, params_json) "
             "VALUES ('00000000-0000-0000-0000-0000000000a1', 'campaign_journal', 'running', "
             "'now', 'now', ?, '{}')", (cid,))
-    outcome = cf.rename_campaign("game", "Renamed")
+    outcome = campaign_rename.rename_campaign("game", "Renamed")
     assert outcome.status == "busy"
     assert _campaign_row(cid) == ("game", "Game", None, 1)
 
@@ -576,7 +576,7 @@ def test_rename_campaign_busy_with_a_pending_upload_into_the_campaign():
             "INSERT INTO jobs (id, type, status, created_at, params_json) "
             "VALUES ('00000000-0000-0000-0000-0000000000d4', 'transcription', 'pending', 'now', "
             "'{\"campaign\": \"game\"}')")
-    assert cf.rename_campaign("game", "Renamed").status == "busy"
+    assert campaign_rename.rename_campaign("game", "Renamed").status == "busy"
 
 
 def test_rename_campaign_locked_folder_is_pending_then_finishes(monkeypatch):
@@ -591,7 +591,7 @@ def test_rename_campaign_locked_folder_is_pending_then_finishes(monkeypatch):
         raise PermissionError(32, "in use")
 
     monkeypatch.setattr(os, "rename", locked)
-    outcome = cf.rename_campaign("game", "Renamed")
+    outcome = campaign_rename.rename_campaign("game", "Renamed")
     assert outcome.status == "pending"
     assert _campaign_row(cid) == ("renamed", "Game", "Renamed", 1)
     assert (get_output_root() / "Game").is_dir()
@@ -662,9 +662,10 @@ def test_finish_without_folder_finishes_normally_when_the_old_folder_exists():
 
 
 def test_folder_renames_and_transcript_moves_share_one_lock():
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import campaign_roots, transcript_moves, transcript_reconcile
 
-    assert transcript_store._LOCATION_LOCK is cf._LOCATION_LOCK
+    for module in (cf, campaign_roots, transcript_moves, transcript_reconcile):
+        assert module.LOCATION_LOCK is campaign_paths.LOCATION_LOCK
 
 
 def test_finish_folder_rename_foreign_target_folder_is_left_alone():
@@ -697,7 +698,7 @@ def test_finish_pending_renames_output_root_absent_stays_pending(monkeypatch, tm
         conn.execute("UPDATE campaigns SET folder_pending = 'Renamed' WHERE id = ?", (cid,))
     gone = tmp_path / "gone"
     monkeypatch.setenv("WISPER_OUTPUT_DIR", str(gone))
-    cf.finish_pending_renames()  # startup catches and logs; never raises
+    campaign_rename.finish_pending_renames()  # startup catches and logs; never raises
     assert _campaign_row(cid) == ("game", "Game", "Renamed", 1)
 
 
@@ -783,8 +784,8 @@ def test_finish_pending_renames_logs_and_leaves_a_failing_one_pending(monkeypatc
     def boom(campaign_id, **kwargs):
         raise PermissionError("locked")
 
-    monkeypatch.setattr(cf, "finish_folder_rename", boom)
-    cf.finish_pending_renames()  # never raises
+    monkeypatch.setattr(campaign_rename, "finish_folder_rename", boom)
+    campaign_rename.finish_pending_renames()  # never raises
     assert _campaign_row(cid) == ("game", "Game", "Renamed", 1)
 
 
@@ -800,7 +801,7 @@ def test_finish_pending_renames_completes_a_crash(monkeypatch):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Renamed' WHERE id = ?", (cid,))
 
-    assert cf.finish_pending_renames() is None
+    assert campaign_rename.finish_pending_renames() is None
     assert _campaign_row(cid) == ("game", "Renamed", None, 1)
     assert _renamed_files() == ["Renamed/S1.md"]
 
@@ -816,7 +817,7 @@ def test_ensure_folder_finishes_a_pending_rename_before_writing():
 
 
 def test_rename_campaign_legacy_journal_directory_follows_the_slug():
-    from wisper_transcribe.campaign_manager import get_campaigns_dir
+    from wisper_transcribe.journal_files import get_campaigns_dir
 
     cid = _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
     # The campaign's folder holds a different journal, so adoption keeps the old one.
@@ -825,7 +826,7 @@ def test_rename_campaign_legacy_journal_directory_follows_the_slug():
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "journal.md").write_text("old text", encoding="utf-8")
 
-    outcome = cf.rename_campaign("hanataz", "Hanataz Act II")
+    outcome = campaign_rename.rename_campaign("hanataz", "Hanataz Act II")
     assert outcome.status == "renamed"
     assert not legacy_dir.exists()
     assert (get_campaigns_dir() / "hanataz-act-ii" / "journal.md").read_text(
@@ -833,7 +834,7 @@ def test_rename_campaign_legacy_journal_directory_follows_the_slug():
 
 
 def test_rename_campaign_legacy_journal_target_taken_is_refused():
-    from wisper_transcribe.campaign_manager import get_campaigns_dir
+    from wisper_transcribe.journal_files import get_campaigns_dir
 
     _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
     (get_output_root() / "Hanataz" / "Hanataz Journal.md").write_text("different", encoding="utf-8")
@@ -842,7 +843,7 @@ def test_rename_campaign_legacy_journal_target_taken_is_refused():
     (legacy_dir / "journal.md").write_text("old", encoding="utf-8")
     (get_campaigns_dir() / "hanataz-act-ii").mkdir(parents=True)
 
-    outcome = cf.rename_campaign("hanataz", "Hanataz Act II")
+    outcome = campaign_rename.rename_campaign("hanataz", "Hanataz Act II")
     assert outcome.status == "legacy_journal"
     assert (legacy_dir / "journal.md").is_file()
     with db.connection() as conn:
@@ -861,7 +862,7 @@ def test_rename_campaign_finishes_an_earlier_pending_one_first():
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Renamed' WHERE id = ?", (cid,))
 
-    outcome = cf.rename_campaign("game", "Final")
+    outcome = campaign_rename.rename_campaign("game", "Final")
     assert outcome.status == "renamed" and outcome.new_slug == "final"
     assert _campaign_row(cid) == ("final", "Final", None, 1)
     assert (get_output_root() / "Final").is_dir()
@@ -875,11 +876,11 @@ def test_rename_campaign_second_rename_while_pending_returns_pending(monkeypatch
         raise PermissionError(32, "in use")
 
     monkeypatch.setattr(os, "rename", locked)
-    assert cf.rename_campaign("game", "Renamed").status == "pending"
+    assert campaign_rename.rename_campaign("game", "Renamed").status == "pending"
     assert _campaign_row(cid) == ("renamed", "Game", "Renamed", 1)
 
     # A second rename must not overwrite the pending target.
-    outcome = cf.rename_campaign("renamed", "Other")
+    outcome = campaign_rename.rename_campaign("renamed", "Other")
     assert outcome.status == "pending"
     assert _campaign_row(cid) == ("renamed", "Game", "Renamed", 1)
 

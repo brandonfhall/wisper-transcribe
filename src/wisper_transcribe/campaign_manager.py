@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
 
-from . import campaign_folders, db
-from .config import get_data_dir, get_output_root
+from . import campaign_folders, campaign_paths, db
+from .config import get_output_root
 from .models import Campaign, CampaignMember
 from .path_utils import validate_path_component
 
@@ -44,16 +44,6 @@ class DeleteOutcome:
 
     status: Literal["deleted", "busy", "kept", "delete_incomplete"]
     kept: list[str] = field(default_factory=list)
-
-
-# ---------------------------------------------------------------------------
-# Path helpers
-# ---------------------------------------------------------------------------
-
-def get_campaigns_dir(data_dir: Optional[Path] = None) -> Path:
-    """Parent of the per-campaign ``<slug>/`` folders (journals)."""
-    base = Path(data_dir) if data_dir else get_data_dir()
-    return base / "campaigns"
 
 
 # ---------------------------------------------------------------------------
@@ -103,36 +93,6 @@ def _transcript_id(conn: sqlite3.Connection, campaign_id: int, stem: str) -> int
     if row is None:
         raise KeyError(f"Transcript {stem!r} is not in the campaign")
     return row[0]
-
-
-def _assign(conn: sqlite3.Connection, tid: int, campaign_id: Optional[int],
-            position: Optional[int], stem: Optional[str] = None) -> None:
-    """Set a session's campaign slot, and its stem when ``stem`` is given.
-
-    The one primitive that writes a session's assignment; only
-    ``transcript_store.move_transcript`` moves a session between campaigns. A
-    name already taken in the target (a campaign, or the root) violates a
-    partial unique index; that is reported as a ValueError. The ``stem`` column
-    is written only when it changes, so a plain assignment doesn't re-fire the
-    title trigger.
-    """
-    row = conn.execute("SELECT stem FROM transcripts WHERE id = ?", (tid,)).fetchone()
-    if row is None:
-        raise KeyError(f"No transcript with id {tid}")
-    new_stem = row[0] if stem is None else stem
-    try:
-        if new_stem != row[0]:
-            conn.execute(
-                "UPDATE transcripts SET campaign_id = ?, position = ?, stem = ? WHERE id = ?",
-                (campaign_id, position, new_stem, tid),
-            )
-        else:
-            conn.execute(
-                "UPDATE transcripts SET campaign_id = ?, position = ? WHERE id = ?",
-                (campaign_id, position, tid),
-            )
-    except sqlite3.IntegrityError:
-        raise ValueError(f"a session named {new_stem!r} is already there") from None
 
 
 def _write_order(conn: sqlite3.Connection, campaign_id: int, transcript_ids: list[int]) -> None:
@@ -234,7 +194,7 @@ def create_campaign(display_name: str, data_dir: Optional[Path] = None, *,
         raise CampaignError("invalid", f"Cannot derive a valid slug from name: {display_name!r}")
 
     output = Path(output_dir) if output_dir is not None else get_output_root()
-    folder = campaign_folders.folder_name(display_name)
+    folder = campaign_paths.folder_name(display_name)
     # The folder_exists disk check can't be atomic; a folder appearing in between
     # is caught by ensure_folder. The database check runs inside the transaction.
     code = campaign_folders.check_available(folder, output_dir=output)
@@ -257,7 +217,7 @@ def create_campaign(display_name: str, data_dir: Optional[Path] = None, *,
         raise CampaignError(_integrity_code(exc), str(exc)) from None
     try:
         campaign_folders.ensure_folder(cid, data_dir=data_dir, output_dir=output)
-    except (campaign_folders.FolderTakenError, OSError):
+    except (campaign_paths.FolderTakenError, OSError):
         pass  # claimed on first write
     return Campaign(slug=slug, display_name=display_name, created=created[:10], members={},
                     id=cid, folder=folder)
@@ -319,7 +279,7 @@ def delete_campaign(slug: str, *, delete_transcripts: bool = False,
         if kept:
             return DeleteOutcome("kept", kept)
     else:
-        from .transcript_store import move_transcript
+        from .transcript_moves import move_transcript
 
         kept = []
         for tid in ids:
@@ -351,7 +311,7 @@ def delete_campaign(slug: str, *, delete_transcripts: bool = False,
         campaign_folders.rmdir_if_empty(folder, output_dir=output,
                                         root_path=root_path, subfolder=subfolder)
     # A later campaign with this slug must not adopt this one's journal.
-    from .journal import ADOPTED_SUFFIX, _pending_path, legacy_journal_path
+    from .journal_files import ADOPTED_SUFFIX, _pending_path, legacy_journal_path
 
     legacy = legacy_journal_path(slug, data_dir)
     for path in (legacy, _pending_path(legacy), legacy.with_name(legacy.name + ADOPTED_SUFFIX)):
@@ -545,7 +505,7 @@ def set_campaign_transcript_order(
 
     ``order`` must be exactly a permutation of the campaign's current
     transcripts (same set, no additions/removals) — a session joins or leaves a
-    campaign only through ``transcript_store.move_transcript``. Bulk
+    campaign only through ``transcript_moves.move_transcript``. Bulk
     counterpart to ``reorder_campaign_transcript``'s single-step move, for
     fixing a badly-out-of-order campaign (e.g. from the CLI) without many
     individual up/down calls.
@@ -564,17 +524,6 @@ def set_campaign_transcript_order(
                 f"(got {sorted(order)!r}, expected {sorted(current)!r})"
             )
         _write_order(conn, cid, [_transcript_id(conn, cid, s) for s in order])
-
-
-def get_campaign_for_transcript(transcript_id: int, data_dir: Optional[Path] = None) -> Optional[str]:
-    """Return the slug of the campaign that owns this transcript id, or None."""
-    with db.connection(data_dir) as conn:
-        row = conn.execute(
-            "SELECT c.slug FROM transcripts t JOIN campaigns c ON c.id = t.campaign_id "
-            "WHERE t.id = ?",
-            (transcript_id,),
-        ).fetchone()
-    return row[0] if row else None
 
 
 def get_transcripts_for_campaign(slug: str, data_dir: Optional[Path] = None) -> list[str]:

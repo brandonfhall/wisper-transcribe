@@ -7,7 +7,9 @@ from typing import Optional
 import click
 
 from .. import file_registry
-from ..transcript_store import atomic_write_text, save_summary, save_transcript
+from .. import transcript_locations
+from ..atomic_files import atomic_write_text
+from ..transcript_store import save_summary, save_transcript
 from . import _llm
 from ._root import main
 
@@ -110,7 +112,7 @@ def refine(transcript: Path, tasks_raw: str, provider: Optional[str],
     backup = backup_target(transcript)
     atomic_write_text(backup, original)
     file_registry.add_if_owned(
-        backup, kind="backup", owner=file_registry.Owner.for_path(transcript))
+        backup, kind="backup", owner=transcript_locations.owner_for_path(transcript))
     save_transcript(transcript, refined_md)
     click.echo(f"\nWrote {transcript}. Backup at {backup}.")
 
@@ -200,7 +202,7 @@ def summarize(transcript: Path, provider: Optional[str], model: Optional[str],
             backup = backup_target(transcript)
             atomic_write_text(backup, current_md)
             file_registry.add_if_owned(
-                backup, kind="backup", owner=file_registry.Owner.for_path(transcript))
+                backup, kind="backup", owner=transcript_locations.owner_for_path(transcript))
             save_transcript(transcript, refined_md)
             click.echo(f"Refine applied {len(applied_edits)} edit(s). "
                        f"Backup: {backup}")

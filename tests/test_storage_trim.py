@@ -10,7 +10,17 @@ import numpy as np
 import pytest
 
 from tests._seed import seed_recording, seed_sidecar
-from wisper_transcribe import db, file_registry, recording_manager, storage_trim, transcript_store
+from wisper_transcribe import (
+    atomic_files,
+    db,
+    file_registry,
+    recording_manager,
+    storage_trim,
+    transcript_locations,
+    transcript_reconcile,
+    transcript_sidecar,
+    transcript_store,
+)
 from wisper_transcribe.config import EMBEDDING_SPACE
 
 
@@ -77,7 +87,7 @@ def _transcript(out: Path, stem: str, audio_name: str, *, embedded: bool = True,
 
 
 def _audio_row(md: Path):
-    loc = transcript_store.locate_path(md)
+    loc = transcript_locations.locate_path(md)
     owner = file_registry.Owner("transcript", loc.id)
     return file_registry.file_for(owner, "audio")
 
@@ -109,7 +119,7 @@ def test_embeddings_are_stored_before_conversion(out, encode, probe):
         storage_trim.apply()
     names = [c[0] for c in parent.mock_calls]
     assert names.index("backfill") < names.index("encode")
-    diar = transcript_store.read_sidecar(md)
+    diar = transcript_sidecar.read_sidecar(md)
     assert "SPEAKER_00" in diar["speaker_embeddings"]
 
 
@@ -137,10 +147,10 @@ def test_wrong_format_flac_is_converted_in_place_through_a_temp(out, encode):
         report = storage_trim.apply()
     assert report.converted == ["S"]
     (src, dst), _ = encode.call_args
-    assert Path(dst).name.startswith(transcript_store.TEMP_PREFIX)
+    assert Path(dst).name.startswith(atomic_files.TEMP_PREFIX)
     assert (out / "S.flac").read_bytes() == b"flac"
     assert _audio_row(md).path.name == "S.flac"
-    assert not [p for p in out.iterdir() if p.name.startswith(transcript_store.TEMP_PREFIX)]
+    assert not [p for p in out.iterdir() if p.name.startswith(atomic_files.TEMP_PREFIX)]
 
 
 def test_probe_failure_converts(out, encode):
@@ -173,7 +183,7 @@ def test_foreign_flac_is_never_overwritten(out, encode, probe):
 def test_recording_linked_copy_is_dropped(out, encode, probe):
     rec = seed_recording(as_flac=True)
     md = _transcript(out, "Rec", f"{rec.id}.wav")
-    tid = transcript_store.locate_path(md).id
+    tid = transcript_locations.locate_path(md).id
     recording_manager.link_transcript(rec.id, tid)
     report = storage_trim.apply()
     assert not (out / f"{rec.id}.wav").exists()
@@ -199,7 +209,7 @@ def test_orphans_only_unreferenced_recording_wavs(out, encode, probe):
     for p in keep.values():
         p.write_bytes(b"k")
     # ep1.md is registered with a CLI-style transcript: no audio row.
-    transcript_store.reconcile(out)
+    transcript_reconcile.reconcile(out)
     report = storage_trim.apply()
     assert not orphan.exists()
     assert report.orphans == [orphan.name]
@@ -370,7 +380,7 @@ def test_plan_changes_nothing(out, encode, probe):
     rec = seed_recording()
     _transcript(out, "A", "A.mp4", embedded=False)
     md = _transcript(out, "B", f"{rec.id}.wav")
-    recording_manager.link_transcript(rec.id, transcript_store.locate_path(md).id)
+    recording_manager.link_transcript(rec.id, transcript_locations.locate_path(md).id)
     (out / f"{uuid.uuid4()}.wav").write_bytes(b"w")
     (out / "stray.flac").write_bytes(b"s")
     (out / "ghost.summary.md").write_text("g", encoding="utf-8")
@@ -385,7 +395,7 @@ def test_second_run_is_a_noop(out, encode, probe):
     rec = seed_recording()
     _transcript(out, "A", "A.mp4")
     md = _transcript(out, "B", f"{rec.id}.wav")
-    recording_manager.link_transcript(rec.id, transcript_store.locate_path(md).id)
+    recording_manager.link_transcript(rec.id, transcript_locations.locate_path(md).id)
     (out / f"{uuid.uuid4()}.wav").write_bytes(b"w")
     storage_trim.apply()
     assert storage_trim.plan().actions == []
@@ -437,7 +447,7 @@ def test_apply_moves_every_file_into_the_folder_and_a_rerun_plans_nothing(out, e
     assert (out / folder / "Stray_diar.json").is_file()
     assert (out / folder / "Stray.flac").is_file()
     assert not (out / "Stray.md").exists()
-    assert transcript_store.locate(tid).misplaced is False
+    assert transcript_locations.locate(tid).misplaced is False
     assert not [a for a in storage_trim.plan().actions if a.kind == storage_trim.ORGANIZE]
 
 
@@ -453,10 +463,10 @@ def test_organize_clash_is_reported_and_skipped(out, encode, probe):
 
 def test_organize_moves_a_legacy_journal(out, encode, probe):
     from tests._seed import seed_campaign
-    from wisper_transcribe import journal
+    from wisper_transcribe import journal_files
 
     seed_campaign("Game", slug="game")   # unclaimed: adoption claims the folder
-    legacy = journal.legacy_journal_path("game")
+    legacy = journal_files.legacy_journal_path("game")
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_text("---\ntitle: Game\n---\n## Story So Far\n", encoding="utf-8")
 
@@ -489,7 +499,7 @@ def test_organize_runs_before_convert_so_the_flac_lands_in_the_folder(out, encod
     assert (out / folder / "Session 1.flac").is_file()
     assert not (out / folder / "Session 1.mp4").exists()
     assert not (out / "Session 1.mp4").exists() and not (out / "Session 1.flac").exists()
-    assert transcript_store.locate(tid).misplaced is False
+    assert transcript_locations.locate(tid).misplaced is False
 
 
 def test_blocked_campaign_is_reported_not_planned_on_every_run(out):

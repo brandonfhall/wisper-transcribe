@@ -109,9 +109,9 @@ def _key(text: str, fold: bool) -> str:
 
 def _fold(directory: Path) -> bool:
     """Whether names differing only in case collide in ``directory``."""
-    from .transcript_store import _is_case_insensitive
+    from .atomic_files import is_case_insensitive
     try:
-        return _is_case_insensitive(directory)
+        return is_case_insensitive(directory)
     except OSError:
         return False
 
@@ -307,16 +307,6 @@ class Owner:
 
     kind: OwnerKind
     id: int | str
-
-    @classmethod
-    def for_path(cls, md_path: Path, conn: Optional[sqlite3.Connection] = None, *,
-                 data_dir: Optional[Path] = None,
-                 output_dir: Optional[Path] = None) -> Optional["Owner"]:
-        """The transcript owner of the ``.md`` at ``md_path``, or None."""
-        from .transcript_store import locate_path
-
-        loc = locate_path(Path(md_path), conn=conn, data_dir=data_dir, output_dir=output_dir)
-        return cls("transcript", loc.id) if loc else None
 
     @classmethod
     def for_profile_key(cls, key: str, conn: Optional[sqlite3.Connection] = None, *,
@@ -680,7 +670,7 @@ def copy_verified(src: Path, dst: Path) -> None:
     """Copy ``src`` to ``dst`` through a temp file beside ``dst``, fsynced and
     checked (size and SHA-256) before it takes the name. ``src`` is left in
     place. Raises ``OSError`` on any failure, leaving ``dst`` untouched."""
-    from .transcript_store import TEMP_PREFIX, _replace
+    from .atomic_files import TEMP_PREFIX, replace_file
 
     src, dst = Path(src), Path(dst)
     tmp = dst.with_name(f"{TEMP_PREFIX}{dst.name}.copy-{os.getpid()}")
@@ -692,7 +682,7 @@ def copy_verified(src: Path, dst: Path) -> None:
         shutil.copystat(src, tmp)
         if os.path.getsize(tmp) != os.path.getsize(src) or _sha256(tmp) != _sha256(src):
             raise OSError(f"copy of {src.name} did not verify")
-        if not _replace(tmp, dst):
+        if not replace_file(tmp, dst):
             raise OSError(f"{dst.name} is locked by another program")
     finally:
         try:
@@ -711,10 +701,10 @@ def move_file(src: Path, dst: Path) -> bool:
     After a verified copy the original is deleted; if that fails the new copy
     still stands and the original is left for Needs attention.
     """
-    from .transcript_store import _replace
+    from .atomic_files import replace_file
 
     try:
-        return _replace(src, dst)
+        return replace_file(src, dst)
     except OSError as exc:
         if not _is_cross_device(exc) or os.path.isdir(src):
             raise
@@ -874,7 +864,7 @@ def _output_candidates(name: str) -> list[tuple[str, str, Optional[str]]]:
 def _digest_candidate(name: str, folder: str) -> Optional[tuple[str, Optional[str]]]:
     """``(kind, label)`` when ``name`` is this campaign's combined summary or a
     recap, else None."""
-    from .campaign_folders import combined_summary_name, recap_name
+    from .campaign_paths import combined_summary_name
 
     # combined_summary_name/recap_name take the folder, so match the fixed tail.
     if _key(name, True) == _key(combined_summary_name(folder), True):
@@ -898,7 +888,7 @@ def _scan_output(directory: Path, owner_by_stem: dict[str, Owner],
     campaign's folder name, which its documents are named after (a folder
     outside the output root is named ``<subfolder>``, not ``<folder>``).
     """
-    from .transcript_store import TEMP_PREFIX
+    from .atomic_files import TEMP_PREFIX
     found = []
     try:
         entries = sorted(os.scandir(directory), key=lambda e: e.name)
@@ -971,7 +961,7 @@ def _scan_data(data: Path, in_output, recordings: dict[str, str],
         for clip in listing(clips):
             if clip.suffix == ".mp3" and clip.is_file():
                 found.append(_Found("reference_clip", clip, "data", profiles.get(_nfc(clip.stem))))
-    from .transcript_store import TEMP_PREFIX
+    from .atomic_files import TEMP_PREFIX
 
     files = data / TRANSCRIPT_FILES_DIR
     if not in_output(files):
@@ -994,7 +984,7 @@ def _scan_journals(folders: list[tuple[int, Path, str]]) -> list[_Found]:
     """A claimed campaign's journal, if the file is there: ``(campaign id, its
     folder, the folder name the journal is named after)``. Unclaimed folders
     and folders mid-rename are not wisper's to read."""
-    from .campaign_folders import journal_name
+    from .campaign_paths import journal_name
 
     found = []
     for cid, directory, folder in folders:
@@ -1074,10 +1064,10 @@ def _sync(report: SyncReport, data: Path, output: Path, data_dir_arg: Optional[P
         for r in c.execute(
                 "SELECT transcript_id, root, rel_path FROM files WHERE kind = 'transcript'"):
             md_dirs[r["transcript_id"]] = r_.path(r["root"], r["rel_path"]).parent
-        from .transcript_store import transcript_dirs
+        from .campaign_paths import transcript_dirs
         dirs = transcript_dirs(conn=c, output_dir=output)
 
-    from .campaign_folders import journal_name
+    from .campaign_paths import journal_name
     rows = [_file_row(r, r_) for r in db_rows]
     by_path = {(r.root, _key(r.rel_path, r_.fold(r.root, r.rel_path))): r for r in rows}
     taken = {(r.owner, r.kind, r.label or "") for r in rows}

@@ -305,7 +305,7 @@ def test_sidecar_speakers_import_and_file_is_slimmed(data_dir):
     import json
 
     from wisper_transcribe.path_utils import get_output_dir
-    from wisper_transcribe.transcript_store import read_sidecar
+    from wisper_transcribe.transcript_sidecar import read_sidecar
 
     out = get_output_dir()
     _output_md("s1")
@@ -328,7 +328,7 @@ def test_sidecar_speakers_import_and_file_is_slimmed(data_dir):
 
 def test_sidecar_without_provenance_derives_it(data_dir):
     from wisper_transcribe.path_utils import get_output_dir
-    from wisper_transcribe.transcript_store import read_sidecar
+    from wisper_transcribe.transcript_sidecar import read_sidecar
 
     out = get_output_dir()
     _output_md("s1")
@@ -339,7 +339,7 @@ def test_sidecar_without_provenance_derives_it(data_dir):
 
 def test_sidecar_audio_outside_output_root_imports_as_none(data_dir, tmp_path):
     from wisper_transcribe.path_utils import get_output_dir
-    from wisper_transcribe.transcript_store import read_sidecar
+    from wisper_transcribe.transcript_sidecar import read_sidecar
 
     out = get_output_dir()
     _output_md("s1")
@@ -358,7 +358,7 @@ def test_sidecar_audio_from_a_moved_data_folder_links_by_name(data_dir, old_path
     # A data folder copied into Docker or to another machine keeps the old
     # absolute path; the audio next to the transcript is still found.
     from wisper_transcribe.path_utils import get_output_dir
-    from wisper_transcribe.transcript_store import read_sidecar
+    from wisper_transcribe.transcript_sidecar import read_sidecar
 
     out = get_output_dir()
     _output_md("s1")

@@ -52,22 +52,26 @@ from typing import Callable, Optional
 
 import yaml
 
-from . import campaign_folders, db, file_registry
+from . import campaign_folders, campaign_paths, db, file_registry
+from .atomic_files import TEMP_PREFIX, atomic_write_text
 from .campaign_manager import (
     _validate_campaign_slug,
-    get_campaigns_dir,
     get_transcripts_for_campaign,
     load_campaigns,
 )
+from .config import get_output_root
+from .journal_files import (
+    ADOPTED_SUFFIX,
+    _pending_path,
+    legacy_journal_path,
+    parse_journal,
+)
 from .llm import LLMClient
 from .models import SpeakerProfile
-from .config import get_output_root
-from .transcript_store import TEMP_PREFIX, atomic_write_text, find_by_stem
+from .transcript_locations import find_by_stem
 
 log = logging.getLogger(__name__)
 
-PENDING_SUFFIX = ".wisper-pending"
-ADOPTED_SUFFIX = ".v11-adopted"
 
 # Strip a wrapping markdown code fence with any (or no) language tag — e.g.
 # ```markdown … ``` or ``` … ```. The prompt tells the model not to use one,
@@ -79,6 +83,7 @@ def _strip_code_fence(text: str) -> str:
     text = text.strip()
     m = _FENCE_RE.match(text)
     return m.group(1).strip() if m else text
+
 
 _SYSTEM_PROMPT = (
     "You are the campaign archivist for an ongoing tabletop RPG actual-play. "
@@ -155,20 +160,15 @@ def journal_path(slug: str, data_dir: Optional[Path] = None, *,
         if registered is not None:
             return registered.path
         if row["folder_claimed"]:
-            return (campaign_folders.folder_path(output, row["folder"], row["root_path"],
+            return (campaign_paths.folder_path(output, row["folder"], row["root_path"],
                                                  row["subfolder"])
-                    / campaign_folders.journal_name(row["folder"]))
+                    / campaign_paths.journal_name(row["folder"]))
         return None
 
     if conn is not None:
         return lookup(conn)
     with db.connection(data_dir) as c:
         return lookup(c)
-
-
-def legacy_journal_path(slug: str, data_dir: Optional[Path] = None) -> Path:
-    """Where an older install kept the journal, in the data dir."""
-    return get_campaigns_dir(data_dir) / slug / "journal.md"
 
 
 def _summary_path(campaign_id: int, stem: str, data_dir: Optional[Path] = None) -> Optional[Path]:
@@ -183,23 +183,6 @@ def _transcript_path(campaign_id: int, stem: str, data_dir: Optional[Path] = Non
     """The ``<stem>.md`` path of a campaign's session, or None."""
     found = find_by_stem(stem, campaign_id=campaign_id, data_dir=data_dir)
     return found[0].md if found else None
-
-
-# ---------------------------------------------------------------------------
-# Frontmatter
-# ---------------------------------------------------------------------------
-
-def parse_journal(text: str) -> tuple[dict, str]:
-    """Split YAML frontmatter from the journal body. Returns (metadata, body)."""
-    if text.startswith("---"):
-        parts = text.split("---", 2)
-        if len(parts) >= 3:
-            try:
-                meta = yaml.safe_load(parts[1]) or {}
-                return meta, parts[2].strip()
-            except Exception:
-                pass
-    return {}, text.strip()
 
 
 def render_journal(slug: str, body: str, provider: str, model: str,
@@ -226,9 +209,6 @@ def render_journal(slug: str, body: str, provider: str, model: str,
 # ---------------------------------------------------------------------------
 # Journal file ↔ database consistency
 # ---------------------------------------------------------------------------
-
-def _pending_path(jpath: Path) -> Path:
-    return jpath.with_name(jpath.name + PENDING_SUFFIX)
 
 
 def _sha256(path: Path) -> str:
@@ -293,11 +273,11 @@ def adopt_legacy_journal(slug: str, data_dir: Optional[Path] = None,
     output = Path(output_dir) if output_dir is not None else get_output_root()
     try:
         folder = campaign_folders.ensure_folder(row["id"], data_dir=data_dir, output_dir=output)
-    except campaign_folders.FolderTakenError:
+    except campaign_paths.FolderTakenError:
         return "folder_taken"
     except FileNotFoundError:
         return "unavailable"
-    target = folder / campaign_folders.journal_name(row["folder"])
+    target = folder / campaign_paths.journal_name(row["folder"])
     if target.exists():
         existing = _sha256(target)
         if existing != _sha256(source) and existing != row["journal_sha256"]:
@@ -367,8 +347,8 @@ def sync_journal(slug: str, data_dir: Optional[Path] = None) -> None:
             return
         if pending.exists():
             if row["journal_sha256"] and _sha256(pending) == row["journal_sha256"]:
-                from .transcript_store import _replace
-                if not _replace(pending, jpath):
+                from .atomic_files import replace_file
+                if not replace_file(pending, jpath):
                     jpath.write_bytes(pending.read_bytes())
                     pending.unlink(missing_ok=True)
                 file_registry.add_if_owned(
@@ -577,7 +557,7 @@ def update_journal(slug: str, client: LLMClient,
         cid = conn.execute("SELECT id FROM campaigns WHERE slug = ?", (safe,)).fetchone()["id"]
     try:
         campaign_folders.ensure_folder(cid, data_dir=data_dir, output_dir=output)
-    except campaign_folders.FolderTakenError:
+    except campaign_paths.FolderTakenError:
         raise JournalLocationError("journal_folder_taken") from None
     except FileNotFoundError:
         raise JournalLocationError("journal_output_unavailable") from None
@@ -615,7 +595,7 @@ def update_journal(slug: str, client: LLMClient,
     rendered = render_journal(safe, new_body,
                               getattr(client, "provider", ""),
                               getattr(client, "model", ""))
-    from .transcript_store import _replace, atomic_write_text, nfc
+    from .atomic_files import nfc, replace_file
     jpath.parent.mkdir(parents=True, exist_ok=True)
     pending_file = _pending_path(jpath)
     atomic_write_text(pending_file, rendered)
@@ -657,7 +637,7 @@ def update_journal(slug: str, client: LLMClient,
         pending_file.unlink(missing_ok=True)
         raise
 
-    if not _replace(pending_file, jpath):
+    if not replace_file(pending_file, jpath):
         # Windows: the journal is held open (e.g. by Obsidian) past every retry.
         log.warning("%s is locked by another program; writing it in place", jpath.name)
         jpath.write_bytes(pending_file.read_bytes())

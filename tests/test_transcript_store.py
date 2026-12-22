@@ -9,7 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from wisper_transcribe import db, file_registry, transcript_store as ts
+from wisper_transcribe import (
+    atomic_files,
+    campaign_paths,
+    db,
+    file_registry,
+    transcript_attention,
+    transcript_locations,
+    transcript_moves,
+    transcript_reconcile,
+    transcript_sidecar,
+    transcript_store as ts,
+)
 from wisper_transcribe.campaign_manager import (
     create_campaign,
     get_transcripts_for_campaign,
@@ -50,8 +61,8 @@ def _tid(stem: str) -> int:
 
 def test_atomic_write_creates_and_replaces(tmp_path):
     target = tmp_path / "a.md"
-    ts.atomic_write_text(target, "one")
-    ts.atomic_write_text(target, "two — ünïcode")
+    atomic_files.atomic_write_text(target, "one")
+    atomic_files.atomic_write_text(target, "two — ünïcode")
     assert target.read_text(encoding="utf-8") == "two — ünïcode"
     assert [p.name for p in tmp_path.iterdir()] == ["a.md"]
 
@@ -65,7 +76,7 @@ def test_atomic_write_failure_keeps_old_file_and_no_temp(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ts.os, "replace", boom)
     with pytest.raises(OSError):
-        ts.atomic_write_text(target, "new")
+        atomic_files.atomic_write_text(target, "new")
     assert target.read_text(encoding="utf-8") == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["a.md"]
 
@@ -77,8 +88,8 @@ def _sharing_violation(code: int = 32) -> PermissionError:
 
 
 def test_windows_replace_retries_sharing_violations(tmp_path, monkeypatch):
-    monkeypatch.setattr(ts, "_IS_WINDOWS", True)
-    monkeypatch.setattr(ts.time, "sleep", lambda s: None)
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", True)
+    monkeypatch.setattr(atomic_files.time, "sleep", lambda s: None)
     real_replace = os.replace
     calls = []
 
@@ -90,15 +101,15 @@ def test_windows_replace_retries_sharing_violations(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ts.os, "replace", flaky)
     target = tmp_path / "a.md"
-    ts.atomic_write_text(target, "new")
+    atomic_files.atomic_write_text(target, "new")
     assert target.read_text(encoding="utf-8") == "new"
     assert len(calls) == 3
 
 
 def test_windows_replace_falls_back_to_in_place_write(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(ts, "_IS_WINDOWS", True)
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", True)
     sleeps = []
-    monkeypatch.setattr(ts.time, "sleep", sleeps.append)
+    monkeypatch.setattr(atomic_files.time, "sleep", sleeps.append)
 
     def locked(src, dst):
         raise _sharing_violation(5)
@@ -106,23 +117,23 @@ def test_windows_replace_falls_back_to_in_place_write(tmp_path, monkeypatch, cap
     monkeypatch.setattr(ts.os, "replace", locked)
     target = tmp_path / "a.md"
     target.write_text("old", encoding="utf-8")
-    ts.atomic_write_text(target, "new")
+    atomic_files.atomic_write_text(target, "new")
     assert target.read_text(encoding="utf-8") == "new"
     assert [p.name for p in tmp_path.iterdir()] == ["a.md"]
     assert "locked by another program" in caplog.text
-    assert len(sleeps) == ts._REPLACE_ATTEMPTS - 1
+    assert len(sleeps) == atomic_files._REPLACE_ATTEMPTS - 1
     assert sum(sleeps) <= 1.5
 
 
 def test_windows_other_permission_errors_are_not_retried(tmp_path, monkeypatch):
-    monkeypatch.setattr(ts, "_IS_WINDOWS", True)
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", True)
 
     def denied(src, dst):
         raise _sharing_violation(1224)  # not a sharing violation
 
     monkeypatch.setattr(ts.os, "replace", denied)
     with pytest.raises(PermissionError):
-        ts.atomic_write_text(tmp_path / "a.md", "new")
+        atomic_files.atomic_write_text(tmp_path / "a.md", "new")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="real Windows file locking")
@@ -130,7 +141,7 @@ def test_windows_write_while_another_handle_holds_the_target(tmp_path):
     target = tmp_path / "a.md"
     target.write_text("old", encoding="utf-8")
     with open(target, encoding="utf-8"):  # opened without FILE_SHARE_DELETE
-        ts.atomic_write_text(target, "new")
+        atomic_files.atomic_write_text(target, "new")
     assert target.read_text(encoding="utf-8") == "new"
     assert [p.name for p in tmp_path.iterdir()] == ["a.md"]
 
@@ -193,7 +204,7 @@ def test_register_a_misplaced_sessions_root_md_keeps_its_campaign_row(out):
     assert ts.register(md, origin="job") == tid
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM transcripts").fetchone()[0] == 1
-    assert ts.locate(tid).misplaced is True
+    assert transcript_locations.locate(tid).misplaced is True
 
 
 def test_register_a_file_in_an_unrelated_folder_returns_none(out):
@@ -216,7 +227,7 @@ def test_register_a_newcomer_folder_file_does_not_take_a_misplaced_row(out):
     # The folder file is a newcomer: register creates a second row for B rather than
     # stealing the misplaced row's registration... but B already holds S, so it is refused.
     assert ts.register(newcomer, origin="job") is None
-    assert ts.locate(tid).md == root_md
+    assert transcript_locations.locate(tid).md == root_md
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM transcripts").fetchone()[0] == 1
 
@@ -378,7 +389,7 @@ def test_file_writes_are_atomic():
         if ".write_text(" in line
         and not any(rel == f and s in line for f, s in _WRITE_TEXT_ALLOWED)
     ]
-    assert offenders == [], "use transcript_store.atomic_write_text():\n" + "\n".join(offenders)
+    assert offenders == [], "use atomic_files.atomic_write_text():\n" + "\n".join(offenders)
 
 
 def test_only_transcript_store_deletes_transcripts():
@@ -399,13 +410,13 @@ def test_only_transcript_store_deletes_transcripts():
 
 @pytest.fixture
 def case_sensitive(monkeypatch):
-    monkeypatch.setattr(ts, "_is_case_insensitive", lambda d: False)
+    monkeypatch.setattr(atomic_files, "is_case_insensitive", lambda d: False)
 
 
 def test_reconcile_registers_new_files(out, case_sensitive):
     _md(out, "s01")
     (out / "s01.summary.md").write_text("x", encoding="utf-8")  # not a transcript
-    assert ts.reconcile(out)["added"] == 1
+    assert transcript_reconcile.reconcile(out)["added"] == 1
     assert _rows() == {"s01": False}
 
 
@@ -419,25 +430,25 @@ def test_reconcile_flags_missing_keeps_order_and_restores(out, case_sensitive):
     companion.write_text("x", encoding="utf-8")
 
     (out / "s02.md").unlink()   # deleted in Finder / sync hiccup
-    ts.reconcile(out, sweep=True)
+    transcript_reconcile.reconcile(out, sweep=True)
     assert _rows() == {"s01": False, "s02": True, "s03": False}
     assert get_transcripts_for_campaign("game") == ["s01", "s02", "s03"]
     assert companion.exists()  # kept: the row still exists
 
     _md(out, "s02")             # it comes back
-    assert ts.reconcile(out)["restored"] == 1
+    assert transcript_reconcile.reconcile(out)["restored"] == 1
     assert _rows()["s02"] is False
 
 
 def test_reconcile_case_only_rename_keeps_row(out, monkeypatch):
-    monkeypatch.setattr(ts, "_is_case_insensitive", lambda d: True)
+    monkeypatch.setattr(atomic_files, "is_case_insensitive", lambda d: True)
     create_campaign("Game")
     md = _md(out, "session one")
     tid = ts.register(md, origin="job")
     _seed.move_to_campaign("session one", "game")
 
     (out / "session one.md").rename(out / "Session One.md")
-    counts = ts.reconcile(out)
+    counts = transcript_reconcile.reconcile(out)
     assert counts["renamed"] == 1 and counts["added"] == 0
     assert _rows() == {"Session One": False}
     assert get_transcripts_for_campaign("game") == ["Session One"]
@@ -449,7 +460,7 @@ def test_reconcile_maps_nfd_filenames_to_nfc_rows(out, case_sensitive):
     nfc_name = unicodedata.normalize("NFC", "Café")
     ts.register(out / f"{nfc_name}.md", origin="job")
     _md(out, unicodedata.normalize("NFD", "Café"))
-    counts = ts.reconcile(out)
+    counts = transcript_reconcile.reconcile(out)
     assert counts["added"] == 0
     assert _rows() == {nfc_name: False}
 
@@ -463,27 +474,27 @@ def test_reconcile_sweeps_old_temps_but_never_a_companion(out, case_sensitive):
                   "gone.summary.md", "gone.md.bak", "gone.flac", "random-audio.wav"]
     for name in companions:
         (out / name).write_text("x", encoding="utf-8")
-    old_temp = out / f"{ts.TEMP_PREFIX}kept.md.1-1"
-    new_temp = out / f"{ts.TEMP_PREFIX}kept.md.2-2"
+    old_temp = out / f"{atomic_files.TEMP_PREFIX}kept.md.1-1"
+    new_temp = out / f"{atomic_files.TEMP_PREFIX}kept.md.2-2"
     old_temp.write_text("x", encoding="utf-8")
     new_temp.write_text("x", encoding="utf-8")
-    stale = _time.time() - ts._TEMP_MAX_AGE_S - 60
+    stale = _time.time() - transcript_reconcile._TEMP_MAX_AGE_S - 60
     os.utime(old_temp, (stale, stale))
 
-    ts.reconcile(out)                     # list pages: no sweep
+    transcript_reconcile.reconcile(out)                     # list pages: no sweep
     assert old_temp.exists()
-    ts.reconcile(out, sweep=True)         # startup
+    transcript_reconcile.reconcile(out, sweep=True)         # startup
     assert all((out / n).exists() for n in companions)
     assert not old_temp.exists() and new_temp.exists()
-    orphans = {p.name for p in ts.needs_attention(out).unclaimed}
+    orphans = {p.name for p in transcript_attention.needs_attention(out).unclaimed}
     assert orphans == {"gone_diar.json", "gone_excerpt_SPEAKER_00.mp3", "gone.summary.md",
                        "gone.md.bak", "gone.flac"}
 
 
 def test_case_probe_leaves_no_file(out):
-    ts._case_insensitive.clear()
-    ts._is_case_insensitive(out)
-    assert not list(out.glob(f"{ts.TEMP_PREFIX}*"))
+    atomic_files._case_insensitive.clear()
+    atomic_files.is_case_insensitive(out)
+    assert not list(out.glob(f"{atomic_files.TEMP_PREFIX}*"))
 
 
 # ---------------------------------------------------------------------------
@@ -498,21 +509,21 @@ def _missing_entry(out):
     (out / "old name.md").rename(out / "new name.md")
     # A new mtime, so reconcile can't prove the rename and lists it for relink.
     os.utime(out / "new name.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-    ts.reconcile(out)  # old flagged missing, new registered
+    transcript_reconcile.reconcile(out)  # old flagged missing, new registered
     return tid
 
 
 def test_relink_moves_identity_to_new_file(out, case_sensitive):
     old_id = _missing_entry(out)
-    assert [c.stem for c in ts.relink_candidates()] == ["new name"]
+    assert [c.stem for c in transcript_moves.relink_candidates()] == ["new name"]
 
-    ts.relink(old_id, out / "new name.md")
+    transcript_moves.relink(old_id, out / "new name.md")
 
     with db.connection() as conn:
         rows = [tuple(r) for r in conn.execute("SELECT id, stem, missing_since FROM transcripts")]
     assert rows == [(old_id, "new name", None)]
     assert get_transcripts_for_campaign("game") == ["new name"]
-    assert ts.relink_candidates() == []
+    assert transcript_moves.relink_candidates() == []
 
 
 def test_relink_refuses_present_source_and_linked_target(out, case_sensitive):
@@ -520,11 +531,11 @@ def test_relink_refuses_present_source_and_linked_target(out, case_sensitive):
     present = _md(out, "present")
     present_id = ts.register(present, origin="job")
     with pytest.raises(ValueError):
-        ts.relink(present_id, out / "new name.md")   # not missing
+        transcript_moves.relink(present_id, out / "new name.md")   # not missing
     _seed.move_to_campaign("new name", "game")
     with pytest.raises(ValueError):
-        ts.relink(old_id, out / "new name.md")       # target already in a campaign    with pytest.raises(KeyError):
-        ts.relink(old_id, out / "no such file.md")
+        transcript_moves.relink(old_id, out / "new name.md")       # target already in a campaign    with pytest.raises(KeyError):
+        transcript_moves.relink(old_id, out / "no such file.md")
 
 
 # ---------------------------------------------------------------------------
@@ -563,26 +574,26 @@ def _rename_provably_different(out: Path, old: str, new: str) -> None:
 def test_relink_carries_every_companion(out, case_sensitive):
     tid = _session(out, "Session 5")
     _rename_provably_different(out, "Session 5", "Hanataz 05")
-    ts.reconcile(out, sweep=True)
+    transcript_reconcile.reconcile(out, sweep=True)
     assert _rows()["Session 5"] is True
 
-    assert ts.relink(tid, out / "Hanataz 05.md") == []
+    assert transcript_moves.relink(tid, out / "Hanataz 05.md") == []
 
     expected = {"Hanataz 05.md"} | {f"Hanataz 05{s}" for s in _COMPANION_SUFFIXES}
     assert {p.name for p in out.iterdir()} == expected
     assert _registered_names(tid) == expected
-    ts.reconcile(out, sweep=True)                         # the sweep deletes nothing
+    transcript_reconcile.reconcile(out, sweep=True)                         # the sweep deletes nothing
     assert {p.name for p in out.iterdir()} == expected
-    assert ts.needs_attention(out).total == 0
+    assert transcript_attention.needs_attention(out).total == 0
 
 
 def test_relink_conflict_keeps_both_files(out, case_sensitive):
     tid = _session(out, "Session 5")
     _rename_provably_different(out, "Session 5", "Hanataz 05")
     (out / "Hanataz 05.summary.md").write_text("someone else's", encoding="utf-8")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
 
-    kept = ts.relink(tid, out / "Hanataz 05.md")
+    kept = transcript_moves.relink(tid, out / "Hanataz 05.md")
 
     assert kept == [out / "Session 5.summary.md"]
     assert (out / "Session 5.summary.md").read_text(encoding="utf-8") == ".summary.md"
@@ -596,8 +607,8 @@ def test_rename_registers_an_unregistered_companion_first(out, case_sensitive):
     (out / "Session 5_excerpt_SPEAKER_02.txt").write_text("late", encoding="utf-8")
     assert "Session 5_excerpt_SPEAKER_02.txt" not in _registered_names(tid)
     _rename_provably_different(out, "Session 5", "Hanataz 05")
-    ts.reconcile(out)
-    ts.relink(tid, out / "Hanataz 05.md")
+    transcript_reconcile.reconcile(out)
+    transcript_moves.relink(tid, out / "Hanataz 05.md")
     assert (out / "Hanataz 05_excerpt_SPEAKER_02.txt").is_file()
     assert "Hanataz 05_excerpt_SPEAKER_02.txt" in _registered_names(tid)
 
@@ -605,7 +616,7 @@ def test_rename_registers_an_unregistered_companion_first(out, case_sensitive):
 def test_rename_does_not_touch_another_transcripts_files(out, case_sensitive):
     tid = _session(out, "Session 5")
     other = _session(out, "Session 5 B")
-    ts.rename_companions(tid, "Session 5", "Hanataz 05", src_dir=out)
+    transcript_moves.rename_companions(tid, "Session 5", "Hanataz 05", src_dir=out)
     assert (out / "Session 5 B.summary.md").is_file()
     assert "Session 5 B.summary.md" in _registered_names(other)
     assert (out / "Hanataz 05.summary.md").is_file()
@@ -617,21 +628,21 @@ def test_automatic_match_renames_the_transcript_and_its_files(out, case_sensitiv
         sid = _session(out, stem)
         _seed.move_to_campaign(stem, "game")
     tid = _tid("Session 5")
-    ts.write_sidecar(out / "Session 5.md", {"diarization_segments": _SEGS,
+    transcript_sidecar.write_sidecar(out / "Session 5.md", {"diarization_segments": _SEGS,
                                             "speaker_map": {"SPEAKER_00": "Alice"},
                                             "input_path": str(out / "Session 5.flac")})
 
     os.replace(out / "Session 5.md", out / "Hanataz 05.md")   # keeps the mtime
-    counts = ts.reconcile(out, sweep=True)
+    counts = transcript_reconcile.reconcile(out, sweep=True)
 
     assert counts["renamed"] == 1 and counts["added"] == 0 and counts["missing"] == 0
     assert _rows() == {"s01": False, "Hanataz 05": False, "s03": False}
     assert get_transcripts_for_campaign("game") == ["s01", "Hanataz 05", "s03"]
-    assert ts.read_sidecar(out / "Hanataz 05.md")["speaker_map"] == {"SPEAKER_00": "Alice"}
+    assert transcript_sidecar.read_sidecar(out / "Hanataz 05.md")["speaker_map"] == {"SPEAKER_00": "Alice"}
     expected = {"Hanataz 05.md"} | {f"Hanataz 05{s}" for s in _COMPANION_SUFFIXES}
     assert _registered_names(tid) == expected
     assert not list(out.glob("Session 5*"))
-    found = ts.needs_attention(out)
+    found = transcript_attention.needs_attention(out)
     assert not found.missing_transcripts and not found.unclaimed and not found.missing_files
     # The three campaign sessions still sit in the root, so all three are misplaced.
     assert {loc.stem for loc in found.misplaced} == {"s01", "Hanataz 05", "s03"}
@@ -644,7 +655,7 @@ def test_automatic_match_needs_one_missing_row_and_one_new_file(out, case_sensit
         ts.register(md, origin="job")
     os.replace(out / "a.md", out / "c.md")
     (out / "b.md").unlink()                    # two missing rows share c.md's size and mtime
-    counts = ts.reconcile(out)
+    counts = transcript_reconcile.reconcile(out)
     assert counts["renamed"] == 0 and counts["added"] == 1
     assert _rows() == {"a": True, "b": True, "c": False}
 
@@ -656,17 +667,17 @@ def test_automatic_match_refuses_two_new_files_with_one_stat(out, case_sensitive
     ts.register(md, origin="job")
     os.replace(out / "a.md", out / "c.md")
     shutil.copy2(out / "c.md", out / "d.md")   # same size and mtime
-    counts = ts.reconcile(out)
+    counts = transcript_reconcile.reconcile(out)
     assert counts["renamed"] == 0 and counts["added"] == 2
     assert _rows() == {"a": True, "c": False, "d": False}
 
 
 def test_case_only_rename_on_a_case_insensitive_filesystem_moves_companions(out, monkeypatch):
-    monkeypatch.setattr(ts, "_is_case_insensitive", lambda d: True)
+    monkeypatch.setattr(atomic_files, "is_case_insensitive", lambda d: True)
     tid = _session(out, "session one")
 
     (out / "session one.md").rename(out / "Session One.md")
-    counts = ts.reconcile(out)
+    counts = transcript_reconcile.reconcile(out)
 
     assert counts["renamed"] == 1
     names = {p.name for p in out.iterdir()}
@@ -681,7 +692,7 @@ def test_a_locked_companion_stays_put_and_is_reported(out, case_sensitive, monke
         raise PermissionError(32, "in use")
 
     monkeypatch.setattr(ts.os, "replace", locked)
-    kept = ts.rename_companions(tid, "s", "t", src_dir=out)
+    kept = transcript_moves.rename_companions(tid, "s", "t", src_dir=out)
 
     assert {p.name for p in kept} == {f"s{s}" for s in _COMPANION_SUFFIXES}
     assert all((out / f"s{s}").is_file() for s in _COMPANION_SUFFIXES)
@@ -690,7 +701,7 @@ def test_a_locked_companion_stays_put_and_is_reported(out, case_sensitive, monke
 
 def test_rename_companions_ignores_an_unchanged_stem(out, case_sensitive):
     tid = _session(out, "s")
-    assert ts.rename_companions(tid, "s", "s", src_dir=out) == []
+    assert transcript_moves.rename_companions(tid, "s", "s", src_dir=out) == []
     assert (out / "s.summary.md").is_file()
 
 
@@ -704,7 +715,7 @@ def test_rename_companions_moves_registered_leftovers_to_dst(out, case_sensitive
     dst = out / "Camp"
     dst.mkdir()
 
-    kept = ts.rename_companions(tid, "Session 5", "Session 5", src_dir=out, dst_dir=dst)
+    kept = transcript_moves.rename_companions(tid, "Session 5", "Session 5", src_dir=out, dst_dir=dst)
 
     assert kept == []
     assert (dst / "Old name_diar.json").is_file()
@@ -723,9 +734,9 @@ def test_needs_attention_lists_orphans_and_vanished_files(out, case_sensitive):
     (out / "lost.md").unlink()
     (out / "ghost.summary.md").write_text("orphan", encoding="utf-8")
     (out / "kept.summary.md").unlink()
-    ts.reconcile(out, sweep=True)
+    transcript_reconcile.reconcile(out, sweep=True)
 
-    found = ts.needs_attention(out)
+    found = transcript_attention.needs_attention(out)
 
     assert [(m.stem, m.campaign) for m in found.missing_transcripts] == [("lost", "Game")]
     assert [r.path.name for r in found.missing_files] == ["kept.summary.md"]
@@ -737,7 +748,7 @@ def test_needs_attention_lists_orphans_and_vanished_files(out, case_sensitive):
 def test_needs_attention_syncs_when_no_report_exists(out, case_sensitive):
     (out / "ghost_diar.json").write_text("{}", encoding="utf-8")
     file_registry.reset_state()
-    assert [p.name for p in ts.needs_attention(out).unclaimed] == ["ghost_diar.json"]
+    assert [p.name for p in transcript_attention.needs_attention(out).unclaimed] == ["ghost_diar.json"]
 
 
 def test_delete_unowned_file_deletes_only_what_nothing_owns(out, case_sensitive, tmp_path):
@@ -747,13 +758,13 @@ def test_delete_unowned_file_deletes_only_what_nothing_owns(out, case_sensitive,
     outside.write_text("x", encoding="utf-8")
     (out / "sub").mkdir()
 
-    assert ts.delete_unowned_file(out / "s.summary.md") is False      # registered
-    assert ts.delete_unowned_file(out / "s.md") is False              # the transcript itself
-    assert ts.delete_unowned_file(outside) is False                   # outside the root
-    assert ts.delete_unowned_file(out / "sub") is False               # not a file
-    assert ts.delete_unowned_file(out / "sub" / ".." / "s.summary.md") is False
-    assert ts.delete_unowned_file(out / "missing.summary.md") is False
-    assert ts.delete_unowned_file(out / "ghost.summary.md") is True
+    assert transcript_attention.delete_unowned_file(out / "s.summary.md") is False      # registered
+    assert transcript_attention.delete_unowned_file(out / "s.md") is False              # the transcript itself
+    assert transcript_attention.delete_unowned_file(outside) is False                   # outside the root
+    assert transcript_attention.delete_unowned_file(out / "sub") is False               # not a file
+    assert transcript_attention.delete_unowned_file(out / "sub" / ".." / "s.summary.md") is False
+    assert transcript_attention.delete_unowned_file(out / "missing.summary.md") is False
+    assert transcript_attention.delete_unowned_file(out / "ghost.summary.md") is True
     assert not (out / "ghost.summary.md").exists() and (out / "s.summary.md").exists()
     assert outside.exists()
 
@@ -765,11 +776,11 @@ def test_delete_unowned_file_never_leaves_a_scanned_directory(out, case_sensitiv
     rel_escape = out / ".." / victim.name             # resolves beside the root
     (out.parent / victim.name).write_text("keep", encoding="utf-8")
 
-    assert ts.delete_unowned_file(victim) is False                   # absolute, outside
-    assert ts.delete_unowned_file(rel_escape) is False               # ".." out of the root
-    assert ts.delete_unowned_file(out / ".." / ".." / victim.name) is False
-    assert ts.delete_unowned_file(out) is False                      # the root, no name
-    assert ts.delete_unowned_file(Path(str(out) + os.sep)) is False
+    assert transcript_attention.delete_unowned_file(victim) is False                   # absolute, outside
+    assert transcript_attention.delete_unowned_file(rel_escape) is False               # ".." out of the root
+    assert transcript_attention.delete_unowned_file(out / ".." / ".." / victim.name) is False
+    assert transcript_attention.delete_unowned_file(out) is False                      # the root, no name
+    assert transcript_attention.delete_unowned_file(Path(str(out) + os.sep)) is False
     assert victim.exists() and (out.parent / victim.name).exists()
 
 
@@ -786,18 +797,18 @@ def test_delete_unowned_file_refuses_a_symlink(out, case_sensitive, tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks need privileges here")
 
-    assert ts.delete_unowned_file(out / "out-link.summary.md") is False
-    assert ts.delete_unowned_file(out / "in-link.summary.md") is False
+    assert transcript_attention.delete_unowned_file(out / "out-link.summary.md") is False
+    assert transcript_attention.delete_unowned_file(out / "in-link.summary.md") is False
     assert outside.exists() and inside.exists()
     assert os.path.islink(out / "out-link.summary.md")
 
 
 def test_companion_stem_recognises_backups_and_audio():
-    assert ts._companion_stem("a b.md.bak") == "a b"
-    assert ts._companion_stem("a b.flac") == "a b"
-    assert ts._companion_stem("a b.FLAC") == "a b"
-    assert ts._companion_stem("a b.md") is None
-    assert ts._companion_stem("a b.wav") is None
+    assert transcript_attention._companion_stem("a b.md.bak") == "a b"
+    assert transcript_attention._companion_stem("a b.flac") == "a b"
+    assert transcript_attention._companion_stem("a b.FLAC") == "a b"
+    assert transcript_attention._companion_stem("a b.md") is None
+    assert transcript_attention._companion_stem("a b.wav") is None
 
 
 # ---------------------------------------------------------------------------
@@ -827,25 +838,25 @@ def test_sidecar_round_trip(out):
     md = _md(out, "s01")
     audio = out / "s01_1.wav"
     audio.write_bytes(b"a")
-    ts.write_sidecar(md, _full_diar(audio))
+    transcript_sidecar.write_sidecar(md, _full_diar(audio))
 
     assert json.loads((out / "s01_diar.json").read_text(encoding="utf-8")) == {"diarization_segments": _SEGS}
-    diar = ts.read_sidecar(md)
+    diar = transcript_sidecar.read_sidecar(md)
     assert diar["speaker_map"] == {"SPEAKER_00": "Alice", "SPEAKER_01": "Unknown Speaker 1"}
     assert diar["speaker_map_source"] == {"SPEAKER_00": "manual", "SPEAKER_01": "auto"}
     assert diar["embedding_space"] == EMBEDDING_SPACE
     np.testing.assert_allclose(diar["speaker_embeddings"]["SPEAKER_00"], [0.6, 0.8], rtol=1e-6)
     assert os.path.realpath(diar["input_path"]) == os.path.realpath(audio)
     with db.connection() as conn:
-        owner = file_registry.Owner("transcript", ts.locate_path(md, conn=conn).id)
+        owner = file_registry.Owner("transcript", transcript_locations.locate_path(md, conn=conn).id)
         assert file_registry.file_for(owner, "audio", conn=conn).rel_path == "s01_1.wav"
 
 
 def test_missing_provenance_is_derived_like_is_relabelable(out):
     md = _md(out, "s01")
-    ts.write_sidecar(md, {"diarization_segments": _SEGS,
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": _SEGS,
                           "speaker_map": {"SPEAKER_00": "Alice", "SPEAKER_01": "SPEAKER_01"}})
-    assert ts.read_sidecar(md)["speaker_map_source"] == {"SPEAKER_00": "manual", "SPEAKER_01": "auto"}
+    assert transcript_sidecar.read_sidecar(md)["speaker_map_source"] == {"SPEAKER_00": "manual", "SPEAKER_01": "auto"}
 
 
 def test_legacy_sidecar_fields_used_until_db_has_data(out):
@@ -853,12 +864,12 @@ def test_legacy_sidecar_fields_used_until_db_has_data(out):
     (out / "s01_diar.json").write_text(json.dumps({
         "diarization_segments": _SEGS, "speaker_map": {"SPEAKER_00": "Bob"},
         "input_path": "/somewhere/else.mp3"}), encoding="utf-8")
-    diar = ts.read_sidecar(md)
+    diar = transcript_sidecar.read_sidecar(md)
     assert diar["speaker_map"] == {"SPEAKER_00": "Bob"}
-    ts.write_sidecar(md, diar)          # the next write moves them into the DB
+    transcript_sidecar.write_sidecar(md, diar)          # the next write moves them into the DB
     raw = json.loads((out / "s01_diar.json").read_text(encoding="utf-8"))
     assert set(raw) == {"diarization_segments"}
-    assert ts.read_sidecar(md)["speaker_map"] == {"SPEAKER_00": "Bob"}
+    assert transcript_sidecar.read_sidecar(md)["speaker_map"] == {"SPEAKER_00": "Bob"}
 
 
 def test_rewrite_with_new_audio_deletes_the_old_copy(out):
@@ -866,8 +877,8 @@ def test_rewrite_with_new_audio_deletes_the_old_copy(out):
     old_audio, new_audio = out / "s01.wav", out / "s01_1.wav"
     old_audio.write_bytes(b"a")
     new_audio.write_bytes(b"b")
-    ts.write_sidecar(md, _full_diar(old_audio))
-    ts.write_sidecar(md, _full_diar(new_audio))
+    transcript_sidecar.write_sidecar(md, _full_diar(old_audio))
+    transcript_sidecar.write_sidecar(md, _full_diar(new_audio))
     assert not old_audio.exists() and new_audio.exists()
 
 
@@ -876,7 +887,7 @@ def test_delete_uses_stored_audio_path(out):
     tid = ts.register(md, origin="job")
     audio = out / "s01_1.wav"
     audio.write_bytes(b"a")
-    ts.write_sidecar(md, _full_diar(audio))
+    transcript_sidecar.write_sidecar(md, _full_diar(audio))
     ts.delete_transcript(tid)
     assert not audio.exists()
     with db.connection() as conn:
@@ -915,7 +926,7 @@ def test_read_sidecar_input_path_for_a_recording_without_speaker_rows(out):
     link_transcript(rec.id, rec_tid)
     (out / "rec_diar.json").write_text(json.dumps({"diarization_segments": []}), encoding="utf-8")
 
-    diar = ts.read_sidecar(md)
+    diar = transcript_sidecar.read_sidecar(md)
 
     assert diar is not None and diar["input_path"] == str(rec.combined_path)
     assert diar["input_path"] == str(ts.audio_path(md))
@@ -981,7 +992,7 @@ def test_recording_transcript_in_the_data_dir_has_no_audio_row_and_keeps_combine
 
     assert job.status == "completed"
     md = data / f"{rec.id}.md"
-    owner = file_registry.Owner("transcript", ts.locate_path(md).id)
+    owner = file_registry.Owner("transcript", transcript_locations.locate_path(md).id)
     assert file_registry.file_for(owner, "audio") is None
     link_transcript(rec.id, owner.id)
     assert ts.audio_path(md) == combined
@@ -994,9 +1005,9 @@ def test_recording_transcript_in_the_data_dir_has_no_audio_row_and_keeps_combine
 
 def test_overwrite_clears_stale_speakers_and_segments(out):
     md = _md(out, "s01")
-    ts.write_sidecar(md, _full_diar(out / "none.wav"))
+    transcript_sidecar.write_sidecar(md, _full_diar(out / "none.wav"))
     ts.register(md, origin="job")      # e.g. `wisper transcribe --overwrite`
-    assert ts.read_sidecar(md) is None
+    assert transcript_sidecar.read_sidecar(md) is None
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM transcript_speakers").fetchone()[0] == 0
 
@@ -1005,7 +1016,7 @@ def test_speaker_schema_constraints(out):
     import sqlite3
 
     md = _md(out, "s01")
-    ts.write_sidecar(md, _full_diar(out / "none.wav"))
+    transcript_sidecar.write_sidecar(md, _full_diar(out / "none.wav"))
     for sql in ("UPDATE transcript_speakers SET source = 'guess'",
                 "UPDATE transcript_speakers SET embedding_space = NULL",
                 "UPDATE transcript_speakers SET embedding = x'0102'"):
@@ -1028,23 +1039,23 @@ def _speaker_rows(stem: str) -> dict:
 
 def test_set_speaker_names_keeps_embeddings_and_segments(out):
     md = _md(out, "s01")
-    ts.write_sidecar(md, {"diarization_segments": [{"start": 0, "end": 1, "speaker": "SPEAKER_00"}],
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [{"start": 0, "end": 1, "speaker": "SPEAKER_00"}],
                           "speaker_map": {"SPEAKER_00": "Unknown Speaker 1"},
                           "speaker_map_source": {"SPEAKER_00": "auto"},
                           "embedding_space": "x", "speaker_embeddings": {"SPEAKER_00": [1.0, 0.0]}})
     sidecar = out / "s01_diar.json"
     before = sidecar.read_bytes(), sidecar.stat().st_mtime_ns
-    ts.set_speaker_names(md, {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}, {"SPEAKER_00": "manual"})
+    transcript_sidecar.set_speaker_names(md, {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}, {"SPEAKER_00": "manual"})
     assert _speaker_rows("s01") == {"SPEAKER_00": ("Alice", "manual", True),
                                     "SPEAKER_01": ("Bob", "manual", False)}
     assert (sidecar.read_bytes(), sidecar.stat().st_mtime_ns) == before
-    assert ts.read_sidecar(md)["speaker_embeddings"]["SPEAKER_00"] == [1.0, 0.0]
+    assert transcript_sidecar.read_sidecar(md)["speaker_embeddings"]["SPEAKER_00"] == [1.0, 0.0]
 
 
 def test_set_speaker_embeddings_keeps_names(out):
     md = _md(out, "s01")
-    ts.set_speaker_names(md, {"SPEAKER_00": "Alice"}, {"SPEAKER_00": "manual"})
-    ts.set_speaker_embeddings(md, {"SPEAKER_00": [0.5, 0.5], "SPEAKER_03": [1.0, 0.0]}, "space-a")
+    transcript_sidecar.set_speaker_names(md, {"SPEAKER_00": "Alice"}, {"SPEAKER_00": "manual"})
+    transcript_sidecar.set_speaker_embeddings(md, {"SPEAKER_00": [0.5, 0.5], "SPEAKER_03": [1.0, 0.0]}, "space-a")
     assert _speaker_rows("s01") == {"SPEAKER_00": ("Alice", "manual", True),
                                     "SPEAKER_03": ("SPEAKER_03", "auto", True)}
 
@@ -1058,10 +1069,10 @@ def test_existing_form_falls_back_to_nfd(monkeypatch, tmp_path):
     nfc_path = str(tmp_path / unicodedata.normalize("NFC", "Café.md"))
     nfd_path = str(tmp_path / unicodedata.normalize("NFD", "Café.md"))
     monkeypatch.setattr(os.path, "exists", lambda p: p == nfd_path)  # ext4-like
-    assert ts.existing_form(nfc_path) == nfd_path
+    assert atomic_files.existing_form(nfc_path) == nfd_path
     monkeypatch.setattr(os.path, "exists", lambda p: False)  # neither: write NFC
-    assert ts.existing_form(nfc_path) == nfc_path
-    assert ts.existing_form(str(tmp_path / "plain.md")) == str(tmp_path / "plain.md")
+    assert atomic_files.existing_form(nfc_path) == nfc_path
+    assert atomic_files.existing_form(str(tmp_path / "plain.md")) == str(tmp_path / "plain.md")
 
 
 def test_nfd_file_is_found_indexed_and_deleted(out):
@@ -1071,7 +1082,7 @@ def test_nfd_file_is_found_indexed_and_deleted(out):
     from wisper_transcribe import search_index
     nfd = unicodedata.normalize("NFD", "Café night")
     (out / f"{nfd}.md").write_text("**A** *(00:01)*: croissants for everyone\n", encoding="utf-8")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert search_index.run_backfill() == 1
     assert search_index.progress() == (1, 1)
     assert [g.stem for g in search_index.search("croissants").groups] == [
@@ -1128,18 +1139,18 @@ def test_locate_root_and_campaign_sessions(out):
     camp_tid = _seed.seed_transcript("Camp Session", campaign=slug)
     md = _place(out, out / folder, "Camp Session", camp_tid)
 
-    root = ts.locate(root_tid)
+    root = transcript_locations.locate(root_tid)
     assert root.stem == "Root Session" and root.campaign_id is None
     assert root.expected_dir == out and root.dir == out
     assert root.md == out / "Root Session.md"
     assert root.missing is False and root.misplaced is False
 
-    camp = ts.locate(camp_tid)
+    camp = transcript_locations.locate(camp_tid)
     assert camp.campaign_id == cid and camp.stem == "Camp Session"
     assert camp.expected_dir == out / folder and camp.dir == out / folder and camp.md == md
     assert camp.misplaced is False
 
-    assert ts.locate(999999) is None
+    assert transcript_locations.locate(999999) is None
 
 
 def test_misplaced_is_true_when_a_campaign_session_stays_in_the_root(out):
@@ -1147,17 +1158,17 @@ def test_misplaced_is_true_when_a_campaign_session_stays_in_the_root(out):
     tid = _seed.seed_transcript("Stray", campaign=slug)
     _place(out, out, "Stray", tid)  # registered in the root though it belongs to Game
 
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.expected_dir == out / folder and loc.dir == out
     assert loc.misplaced is True
 
 
 def test_misplaced_is_false_for_a_case_only_difference_on_a_case_insensitive_filesystem():
-    same = ts.Located(id=1, stem="s", campaign_id=None,
+    same = transcript_locations.Located(id=1, stem="s", campaign_id=None,
                       expected_dir=Path("/tmp/Out"), md=Path("/tmp/out/s.md"),
                       missing=False, companions={}, target_blocked=False, fold=True)
     assert same.misplaced is False
-    other = ts.Located(id=1, stem="s", campaign_id=None,
+    other = transcript_locations.Located(id=1, stem="s", campaign_id=None,
                        expected_dir=Path("/tmp/Out"), md=Path("/tmp/out/s.md"),
                        missing=False, companions={}, target_blocked=False, fold=False)
     assert other.misplaced is True
@@ -1170,23 +1181,23 @@ def test_misplaced_is_false_when_the_target_folder_is_blocked(out):
     tid = _seed.seed_transcript("S", campaign="game")
     _place(out, out, "S", tid)
 
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.target_blocked is True and loc.misplaced is False
 
 
 def test_expected_dir(out):
     cid, slug, folder = _claimed_campaign("Game")
-    assert ts.expected_dir(None) == out
-    assert ts.expected_dir(cid) == out / folder
+    assert transcript_locations.expected_dir(None) == out
+    assert transcript_locations.expected_dir(cid) == out / folder
 
 
 def test_locate_path_by_registered_path_and_by_folder_stem(out):
     cid, slug, folder = _claimed_campaign("Game")
     root_tid = _seed.seed_transcript("Root", write_md=True)
-    assert ts.locate_path(out / "Root.md").id == root_tid
+    assert transcript_locations.locate_path(out / "Root.md").id == root_tid
 
     camp_tid = _seed.seed_transcript("Camp", campaign=slug)  # no files row yet
-    loc = ts.locate_path(out / folder / "Camp.md")
+    loc = transcript_locations.locate_path(out / folder / "Camp.md")
     assert loc is not None and loc.id == camp_tid and loc.dir == out / folder
 
 
@@ -1194,10 +1205,10 @@ def test_locate_path_matches_nfd_and_case(out, monkeypatch):
     import unicodedata
     tid = _seed.seed_transcript("Café night", write_md=True)
     nfd = unicodedata.normalize("NFD", "Café night")
-    assert ts.locate_path(out / f"{nfd}.md").id == tid
+    assert transcript_locations.locate_path(out / f"{nfd}.md").id == tid
 
     monkeypatch.setattr(file_registry, "_fold", lambda d: True)
-    assert ts.locate_path(out / "café night.md").id == tid
+    assert transcript_locations.locate_path(out / "café night.md").id == tid
 
 
 def test_locate_path_of_a_folder_file_that_is_a_newcomer(out):
@@ -1205,23 +1216,23 @@ def test_locate_path_of_a_folder_file_that_is_a_newcomer(out):
     tid = _seed.seed_transcript("S", campaign=slug)
     _place(out, out, "S", tid)  # S's registered .md is in the root
 
-    assert ts.locate_path(out / folder / "S.md") is None
+    assert transcript_locations.locate_path(out / folder / "S.md") is None
 
 
 def test_dir_campaign(out):
-    assert ts.dir_campaign(out) == (True, None)
+    assert transcript_locations.dir_campaign(out) == (True, None)
     cid, slug, folder = _claimed_campaign("Game")
-    assert ts.dir_campaign(out / folder) == (True, cid)
+    assert transcript_locations.dir_campaign(out / folder) == (True, cid)
 
     other = _seed.seed_campaign("Other")  # unclaimed
     with db.connection() as conn:
         other_folder = conn.execute(
             "SELECT folder FROM campaigns WHERE id = ?", (other,)).fetchone()[0]
     (out / other_folder).mkdir(exist_ok=True)
-    assert ts.dir_campaign(out / other_folder) == (False, None)
+    assert transcript_locations.dir_campaign(out / other_folder) == (False, None)
 
-    assert ts.dir_campaign(out / "unrelated") == (False, None)
-    assert ts.dir_campaign(out.parent) == (False, None)
+    assert transcript_locations.dir_campaign(out / "unrelated") == (False, None)
+    assert transcript_locations.dir_campaign(out.parent) == (False, None)
 
 
 def test_dir_campaign_pending_folder(out):
@@ -1229,10 +1240,10 @@ def test_dir_campaign_pending_folder(out):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Renamed' WHERE id = ?", (cid,))
 
-    assert ts.dir_campaign(out / folder) == (True, cid)     # old folder still there
-    assert ts.dir_campaign(out / "Renamed") == (False, None)
+    assert transcript_locations.dir_campaign(out / folder) == (True, cid)     # old folder still there
+    assert transcript_locations.dir_campaign(out / "Renamed") == (False, None)
     (out / folder).rmdir()
-    assert ts.dir_campaign(out / "Renamed") == (True, cid)  # old gone: pending matches
+    assert transcript_locations.dir_campaign(out / "Renamed") == (True, cid)  # old gone: pending matches
 
 
 def test_find_by_stem_two_campaigns_share_a_stem(out):
@@ -1246,11 +1257,11 @@ def test_find_by_stem_two_campaigns_share_a_stem(out):
     with db.transaction() as conn:
         conn.execute("UPDATE transcripts SET missing_since = ? WHERE id = ?", (db.now_utc(), tm))
 
-    assert {loc.id for loc in ts.find_by_stem("S")} == {ta, tb, tm}
-    assert {loc.id for loc in ts.find_by_stem("S", present_only=True)} == {ta, tb}
-    assert [loc.id for loc in ts.find_by_stem("S", campaign_id=ca)] == [ta]
-    assert [loc.id for loc in ts.find_by_stem("S", campaign_id=None)] == [tm]
-    assert ts.find_by_stem("no such stem") == []
+    assert {loc.id for loc in transcript_locations.find_by_stem("S")} == {ta, tb, tm}
+    assert {loc.id for loc in transcript_locations.find_by_stem("S", present_only=True)} == {ta, tb}
+    assert [loc.id for loc in transcript_locations.find_by_stem("S", campaign_id=ca)] == [ta]
+    assert [loc.id for loc in transcript_locations.find_by_stem("S", campaign_id=None)] == [tm]
+    assert transcript_locations.find_by_stem("no such stem") == []
 
 
 # ---------------------------------------------------------------------------
@@ -1303,18 +1314,18 @@ def test_check_move_to_a_campaign_is_ok_and_creates_nothing(out):
     cid, slug, folder = _claimed_campaign("Game")
     tid = _seed.seed_transcript("S", write_md=True)
 
-    check = ts.check_move(tid, slug)
+    check = transcript_moves.check_move(tid, slug)
     assert check.status == "ok" and check.dst_dir == out / folder and check.stem == "S"
     assert check.files_move is True and check.existing_id is None
     # Pure: no mkdir, and no write.
     before = {p.name for p in out.iterdir()}
-    ts.check_move(tid, slug)
+    transcript_moves.check_move(tid, slug)
     assert {p.name for p in out.iterdir()} == before
 
 
 def test_check_move_unchanged_when_campaign_and_stem_match(out):
     tid = _seed.seed_transcript("S", write_md=True)
-    check = ts.check_move(tid, None)
+    check = transcript_moves.check_move(tid, None)
     assert check.status == "unchanged" and check.files_move is False
 
 
@@ -1322,7 +1333,7 @@ def test_check_move_invalid_name_returns_invalid_without_disk_access(out):
     cid, slug, folder = _claimed_campaign("Game")
     tid = _seed.seed_transcript("S", write_md=True)
     for name in ("../x", "a/b", ".hidden", "COM1", "x" * 101):
-        check = ts.check_move(tid, slug, new_stem=name)
+        check = transcript_moves.check_move(tid, slug, new_stem=name)
         assert check.status == "invalid", name
 
     # An invalid name never reaches the disk: an unclaimed folder stays absent.
@@ -1330,7 +1341,7 @@ def test_check_move_invalid_name_returns_invalid_without_disk_access(out):
     with db.connection() as conn:
         other_slug = conn.execute(
             "SELECT slug FROM campaigns WHERE id = ?", (other,)).fetchone()[0]
-    check = ts.check_move(tid, other_slug, new_stem="../x")
+    check = transcript_moves.check_move(tid, other_slug, new_stem="../x")
     assert check.status == "invalid"
 
 
@@ -1345,7 +1356,7 @@ def test_check_move_clash_names_the_existing_transcript(out):
     with db.transaction() as conn:
         conn.execute("UPDATE transcripts SET missing_since = NULL WHERE id = ?", (other,))
 
-    check = ts.check_move(moved, slug)
+    check = transcript_moves.check_move(moved, slug)
     assert check.status == "clash" and check.existing_id == other
     assert check.overwrite_allowed is True and check.clash_modified
 
@@ -1363,14 +1374,14 @@ def test_check_move_clash_ignores_case_on_a_case_insensitive_filesystem(out, mon
         conn.execute("UPDATE transcripts SET missing_since = NULL WHERE id = ?", (other,))
 
     monkeypatch.setattr(file_registry, "_fold", lambda d: True)
-    check = ts.check_move(mover, slug, new_stem="other")
+    check = transcript_moves.check_move(mover, slug, new_stem="other")
     assert check.status == "clash" and check.existing_id == other
 
 
 def test_check_move_reserved_when_the_name_is_the_journal(out):
     cid, slug, folder = _claimed_campaign("Game")
     tid = _seed.seed_transcript("S", write_md=True)
-    check = ts.check_move(tid, slug, new_stem=f"{folder} Journal")
+    check = transcript_moves.check_move(tid, slug, new_stem=f"{folder} Journal")
     assert check.status == "reserved"
 
 
@@ -1382,7 +1393,7 @@ def test_check_move_reserves_the_campaign_digest_names(out, name):
     be overwritten when that digest is generated."""
     cid, slug, folder = _claimed_campaign("Game")
     tid = _seed.seed_transcript("S", write_md=True)
-    assert ts.check_move(tid, slug, new_stem=name.format(folder=folder)).status == "reserved"
+    assert transcript_moves.check_move(tid, slug, new_stem=name.format(folder=folder)).status == "reserved"
 
 def test_check_move_busy_when_a_job_targets_the_campaign(out):
     from wisper_transcribe.web.jobs import JobQueue
@@ -1393,7 +1404,7 @@ def test_check_move_busy_when_a_job_targets_the_campaign(out):
     q = JobQueue()
     job = q.submit(str(out / "s.mp3"), original_stem="S", campaign=slug,
                    output_dir=str(out / folder))
-    assert ts.check_move(tid, slug).status == "busy"
+    assert transcript_moves.check_move(tid, slug).status == "busy"
 
     job.status = "failed"
     from datetime import datetime
@@ -1401,7 +1412,7 @@ def test_check_move_busy_when_a_job_targets_the_campaign(out):
     job.error = "x"
     from wisper_transcribe import job_history
     job_history.record(job)
-    assert ts.check_move(tid, slug).status == "ok"
+    assert transcript_moves.check_move(tid, slug).status == "ok"
 
 
 def test_check_move_missing_session_moves_as_a_database_change_only(out):
@@ -1409,7 +1420,7 @@ def test_check_move_missing_session_moves_as_a_database_change_only(out):
     tid = _insert_session("Gone", campaign_id=cid, position=0)
     with db.transaction() as conn:
         conn.execute("UPDATE transcripts SET missing_since = ? WHERE id = ?", (db.now_utc(), tid))
-    check = ts.check_move(tid, None)
+    check = transcript_moves.check_move(tid, None)
     assert check.status == "ok" and check.files_move is False
 
 
@@ -1419,14 +1430,14 @@ def test_check_move_misplaced_session_is_not_its_own_clash(out):
     moves nothing on disk."""
     cid, slug, folder = _claimed_campaign("Game")
     tid = _seed.seed_transcript("S", campaign=slug, write_md=True)  # .md in the root
-    check = ts.check_move(tid, None)
+    check = transcript_moves.check_move(tid, None)
     assert check.status == "ok" and check.files_move is False
 
 
 def test_check_move_case_only_rename_on_a_case_insensitive_filesystem(out, monkeypatch):
     monkeypatch.setattr(file_registry, "_fold", lambda d: True)
     tid = _seed.seed_transcript("Session", write_md=True)
-    check = ts.check_move(tid, None, new_stem="SESSION")
+    check = transcript_moves.check_move(tid, None, new_stem="SESSION")
     assert check.status == "ok" and check.files_move is True
 
 
@@ -1439,7 +1450,7 @@ def test_list_transcripts_present_only_newest_first(out):
     os.utime(out / "Older.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     os.utime(out / "Newer.md", ns=(1_700_000_100_000_000_000, 1_700_000_100_000_000_000))
     gone = _seed.seed_transcript("Gone")  # no file: flagged missing
-    ts.reconcile(out, sync="never")
+    transcript_reconcile.reconcile(out, sync="never")
 
     all_ids = [loc.id for loc in ts.list_transcripts()]
     assert all_ids.index(newer) < all_ids.index(older)
@@ -1457,7 +1468,7 @@ def test_companion_prefers_the_registered_path(out):
     audio.write_bytes(b"a")
     ts.set_audio(out / "s01.md", audio)
 
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.companion(".flac") == audio                    # registered row, any suffix
     assert loc.companion(".summary.md") == out / "s01.summary.md"  # derived name
 
@@ -1471,7 +1482,7 @@ def test_registry_paths_for_a_session_seeded_in_a_folder(out):
     audio = out / folder / "S.flac"
     audio.write_bytes(b"a")
     ts.set_audio(md, audio)
-    ts.write_sidecar(md, {"diarization_segments": []})
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": []})
 
     with db.connection() as conn:
         paths = [r[0] for r in conn.execute(
@@ -1482,10 +1493,10 @@ def test_registry_paths_for_a_session_seeded_in_a_folder(out):
 def test_set_speaker_names_on_an_existing_session_keeps_other_speakers(out):
     """No second transaction: the rename doesn't clear the session's other speakers."""
     md = _md(out, "s01")
-    ts.write_sidecar(md, {"diarization_segments": [],
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [],
                           "speaker_map": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"},
                           "speaker_map_source": {"SPEAKER_00": "auto", "SPEAKER_01": "auto"}})
-    ts.set_speaker_names(md, {"SPEAKER_00": "Zanthor"}, {"SPEAKER_00": "manual"})
+    transcript_sidecar.set_speaker_names(md, {"SPEAKER_00": "Zanthor"}, {"SPEAKER_00": "manual"})
     assert _speaker_rows("s01") == {"SPEAKER_00": ("Zanthor", "manual", False),
                                     "SPEAKER_01": ("Bob", "auto", False)}
 
@@ -1503,9 +1514,9 @@ def test_register_same_stem_in_root_and_folder_leaves_the_root_sidecar(out):
     md = _place(out, out / folder, "S", camp_tid)
     ts.register(md, origin="job")
 
-    loc = ts.locate(root_tid)
+    loc = transcript_locations.locate(root_tid)
     assert loc.companions[("sidecar", "")] == root_sidecar
-    assert ts.locate(camp_tid).id == camp_tid
+    assert transcript_locations.locate(camp_tid).id == camp_tid
 
 
 def test_register_job_in_a_folder_does_not_delete_a_root_sessions_sidecar(out):
@@ -1529,7 +1540,7 @@ def test_register_job_in_a_folder_does_not_delete_a_root_sessions_sidecar(out):
 
     assert root_sidecar.exists()
     assert not folder_sidecar.exists()
-    loc = ts.locate(root_tid)
+    loc = transcript_locations.locate(root_tid)
     assert loc.companions[("sidecar", "")] == root_sidecar
 
 
@@ -1556,7 +1567,7 @@ def test_a_md_copied_into_a_campaign_folder_becomes_that_campaigns_transcript(ou
     md = out / folder / "Session 1.md"
     md.write_text("# s\n", encoding="utf-8")
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
     assert counts["added"] == 1
     assert _sessions() == {"Session 1": (slug, 0)}
@@ -1573,7 +1584,7 @@ def test_drag_between_campaigns_moves_the_transcript_and_its_companions(out):
     audio.write_text("x", encoding="utf-8")
     file_registry.add(audio, kind="audio", owner=file_registry.Owner("transcript", tid),
                       output_dir=out)
-    ts.write_sidecar(md, {"diarization_segments": _SEGS,
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": _SEGS,
                           "speaker_map": {"SPEAKER_00": "Alice"},
                           "input_path": str(audio)})
     # It is folded into A's journal; the move must un-journal it.
@@ -1584,7 +1595,7 @@ def test_drag_between_campaigns_moves_the_transcript_and_its_companions(out):
     # A drag in Obsidian: os.replace keeps the mtime.
     for name in list((out / fold_a).iterdir()):
         os.replace(name, out / fold_b / name.name)
-    ts.reconcile(out, sweep=True)
+    transcript_reconcile.reconcile(out, sweep=True)
 
     assert _sessions()["Session 1"][0] == slug_b
     for suffix in (".md", ".summary.md", "_diar.json", ".flac", "_excerpt_SPEAKER_00.mp3"):
@@ -1602,9 +1613,9 @@ def test_drag_into_the_root_unassigns_the_transcript(out):
     md = _place(out, out / folder, "Session 1", tid)
 
     os.replace(md, out / "Session 1.md")
-    ts.reconcile(out, sweep=True)
+    transcript_reconcile.reconcile(out, sweep=True)
 
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id is None and loc.dir == out
 
 
@@ -1620,9 +1631,9 @@ def test_two_campaigns_share_a_stem_and_keeps_each_folders_companions(out):
                 "INSERT INTO transcripts (stem, campaign_id, position, created_at) "
                 "VALUES ('Session 1', ?, 0, ?)", (cid, db.now_utc()))
 
-    ts.reconcile(out, sync="always")
+    transcript_reconcile.reconcile(out, sync="always")
 
-    rows = ts.find_by_stem("Session 1")
+    rows = transcript_locations.find_by_stem("Session 1")
     assert len(rows) == 2 and {r.campaign_id for r in rows} == {ca, cb}
     for r in rows:
         assert r.companions[("summary", "")].parent == r.dir
@@ -1632,7 +1643,7 @@ def test_a_campaign_folders_journal_is_never_a_transcript(out):
     cid, slug, folder = _claimed_campaign("Game")
     (out / folder / "Game Journal.md").write_text("---\ntype: campaign-journal\n---\n\nx\n",
                                                   encoding="utf-8")
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
     assert counts["added"] == 0 and _sessions() == {}
 
 
@@ -1643,7 +1654,7 @@ def test_unrelated_and_unclaimed_folders_are_ignored(out):
     (out / "random").mkdir()
     (out / "random" / "other.md").write_text("# other\n", encoding="utf-8")
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
     assert counts["added"] == 0 and _sessions() == {}
 
@@ -1655,7 +1666,7 @@ def test_a_pending_renames_foreign_target_is_not_scanned(out):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Elsewhere' WHERE id = ?", (cid,))
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
     assert counts["added"] == 0 and _sessions() == {}
 
 
@@ -1675,11 +1686,11 @@ def test_drag_into_a_misplaced_rows_campaign_is_unclaimed(out):
                       output_dir=out)
 
     os.replace(md_a, out / fold_b / "Session 1.md")
-    ts.reconcile(out, sync="never")
+    transcript_reconcile.reconcile(out, sync="never")
 
     # The file is unclaimed: B's row still points at the root file, A's row keeps A/.
-    assert ts.locate(tid_b).md == out / "Session 1.md"
-    assert ts.locate(tid_a).md == out / fold_a / "Session 1.md"  # row unchanged (file gone)
+    assert transcript_locations.locate(tid_b).md == out / "Session 1.md"
+    assert transcript_locations.locate(tid_a).md == out / fold_a / "Session 1.md"  # row unchanged (file gone)
     assert (out / fold_b / "Session 1.md").is_file()
 
 
@@ -1688,7 +1699,7 @@ def test_a_rows_registered_md_basename_that_differs_sets_its_stem(out):
     tid = _seed.seed_transcript("Old name", campaign=slug)
     _place(out, out / folder, "New name", tid)  # the .md disagrees with the stem
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
     assert counts["renamed"] == 1
     with db.connection() as conn:
@@ -1707,9 +1718,9 @@ def test_drag_a_misplaced_session_home_keeps_id_and_position(out):
                               (tid,)).fetchone()[0]
 
     os.replace(out / "Session 1.md", out / folder / "Session 1.md")
-    ts.reconcile(out, sync="never")
+    transcript_reconcile.reconcile(out, sync="never")
 
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id == cid and loc.dir == out / folder and not loc.misplaced
     with db.connection() as conn:
         assert conn.execute("SELECT position FROM transcripts WHERE id = ?",
@@ -1725,9 +1736,9 @@ def test_drag_a_misplaced_session_home_after_editing_it_keeps_its_row(out):
 
     os.replace(out / "Session 1.md", out / folder / "Session 1.md")
     (out / folder / "Session 1.md").write_text("edited in Obsidian", encoding="utf-8")
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.md == out / folder / "Session 1.md" and not loc.missing and not loc.misplaced
     assert counts["added"] == 0
     with db.connection() as conn:
@@ -1742,7 +1753,7 @@ def test_rename_in_place_keeps_its_position_in_the_order(out):
     _place(out, out / folder, "B", tid_b)
 
     os.replace(out / folder / "B.md", out / folder / "Prologue.md")
-    ts.reconcile(out, sync="never")
+    transcript_reconcile.reconcile(out, sync="never")
 
     with db.connection() as conn:
         rows = [r[0] for r in conn.execute(
@@ -1763,7 +1774,7 @@ def test_drag_with_companions_repoints_the_audio_row(out):
     # Both files dragged together: the audio row is repointed, not forgotten.
     os.replace(out / fold_a / "Session 1.md", out / fold_b / "Session 1.md")
     os.replace(audio, out / fold_b / "Session 1.flac")
-    ts.reconcile(out, sweep=True)
+    transcript_reconcile.reconcile(out, sweep=True)
 
     row = file_registry.file_for(file_registry.Owner("transcript", tid), "audio")
     assert row is not None and row.path == out / fold_b / "Session 1.flac"
@@ -1776,10 +1787,10 @@ def test_mid_rename_campaign_skips_scanning_and_missing(out):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Renamed' WHERE id = ?", (cid,))
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
     assert counts == {"added": 0, "missing": 0, "restored": 0, "renamed": 0, "swept": 0}
-    assert ts.locate(tid).missing is False
+    assert transcript_locations.locate(tid).missing is False
 
 
 def test_no_companion_moves_when_the_transaction_rolls_back(out, monkeypatch):
@@ -1797,11 +1808,11 @@ def test_no_companion_moves_when_the_transaction_rolls_back(out, monkeypatch):
 
     monkeypatch.setattr(file_registry, "repoint", boom)
     with pytest.raises(RuntimeError):
-        ts.reconcile(out, sync="never")
+        transcript_reconcile.reconcile(out, sync="never")
 
     # The move rolled back: nothing moved and the row still names A/.
     assert summary.is_file()
-    assert ts.locate(tid).campaign_id == ca
+    assert transcript_locations.locate(tid).campaign_id == ca
 
 
 def test_registered_campaign_files_are_not_sessions(out):
@@ -1811,7 +1822,7 @@ def test_registered_campaign_files_are_not_sessions(out):
     old.write_text("x", encoding="utf-8")
     file_registry.add(old, kind="journal", owner=owner, output_dir=out)
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
     assert counts["added"] == 0 and _sessions() == {}
 
@@ -1823,10 +1834,10 @@ def test_a_pending_campaigns_misplaced_root_file_isnt_duplicated(out):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Renamed' WHERE id = ?", (cid,))
 
-    counts = ts.reconcile(out, sync="never")
+    counts = transcript_reconcile.reconcile(out, sync="never")
 
     assert counts["added"] == 0
-    assert len(ts.find_by_stem("Session 1")) == 1
+    assert len(transcript_locations.find_by_stem("Session 1")) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1834,7 +1845,7 @@ def test_a_pending_campaigns_misplaced_root_file_isnt_duplicated(out):
 # ---------------------------------------------------------------------------
 
 def test_reconcile_holds_the_location_lock(out):
-    """reconcile takes ``_LOCATION_LOCK`` around its scan and write.
+    """reconcile takes ``LOCATION_LOCK`` around its scan and write.
 
     A second thread that wants the lock blocks until the reconcile finishes.
     """
@@ -1844,7 +1855,7 @@ def test_reconcile_holds_the_location_lock(out):
     acquired = threading.Event()
 
     def holder():
-        with ts._LOCATION_LOCK:
+        with campaign_paths.LOCATION_LOCK:
             started.set()
             release.wait(timeout=5)
 
@@ -1853,7 +1864,7 @@ def test_reconcile_holds_the_location_lock(out):
     assert started.wait(timeout=5)
 
     def contender():
-        with ts._LOCATION_LOCK:
+        with campaign_paths.LOCATION_LOCK:
             acquired.set()
 
     c = threading.Thread(target=contender)
@@ -1873,7 +1884,7 @@ def test_page_load_reconcile_skips_while_the_lock_is_held(out):
     release = threading.Event()
 
     def holder():
-        with ts._LOCATION_LOCK:
+        with campaign_paths.LOCATION_LOCK:
             held.set()
             release.wait(timeout=5)
 
@@ -1881,7 +1892,7 @@ def test_page_load_reconcile_skips_while_the_lock_is_held(out):
     t.start()
     assert held.wait(timeout=5)
     try:
-        counts = ts.reconcile(out, sync="never", blocking=False)
+        counts = transcript_reconcile.reconcile(out, sync="never", blocking=False)
     finally:
         release.set()
         t.join(timeout=5)
@@ -1895,7 +1906,7 @@ def test_a_campaign_renamed_between_the_scan_and_the_write_is_skipped(out, monke
     _place(out, out / folder, "Session 1", tid)
 
     from wisper_transcribe import db as _db
-    real = ts._transcript_files
+    real = transcript_reconcile._transcript_files
 
     def scan_then_rename(*a, **k):
         found = real(*a, **k)
@@ -1903,16 +1914,16 @@ def test_a_campaign_renamed_between_the_scan_and_the_write_is_skipped(out, monke
             c.execute("UPDATE campaigns SET folder = 'Renamed' WHERE id = ?", (cid,))
         return found
 
-    monkeypatch.setattr(ts, "_transcript_files", scan_then_rename)
-    counts = ts.reconcile(out, sync="never")
+    monkeypatch.setattr(transcript_reconcile, "_transcript_files", scan_then_rename)
+    counts = transcript_reconcile.reconcile(out, sync="never")
     assert counts == {"added": 0, "missing": 0, "restored": 0, "renamed": 0, "swept": 0}
-    assert ts.locate(tid).missing is False
+    assert transcript_locations.locate(tid).missing is False
 
 
 def test_misplaced_listing_for_a_campaign_transcript_whose_files_are_in_the_root(out):
     cid, slug, folder = _claimed_campaign("Game")
     tid = _seed.seed_transcript("Stray", campaign=slug, write_md=True)  # .md in the root
-    found = ts.needs_attention(out)
+    found = transcript_attention.needs_attention(out)
     assert [loc.stem for loc in found.misplaced] == ["Stray"]
 
 
@@ -1926,7 +1937,7 @@ def test_folder_taken_and_missing_folder_and_pending_are_listed(out):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET folder_pending = 'Pend (2)' WHERE id = ?", (pend,))
 
-    found = ts.needs_attention(out)
+    found = transcript_attention.needs_attention(out)
 
     assert {cid for cid, _n, _f in found.folder_taken} == {taken}
     assert {cid for cid, _n, _f in found.missing_folders} == {gone}
@@ -1939,7 +1950,7 @@ def test_delete_unowned_file_accepts_one_folder_level(out):
     orphan = out / folder / "ghost.summary.md"
     orphan.write_text("x", encoding="utf-8")
 
-    assert ts.delete_unowned_file(orphan, out) is True
+    assert transcript_attention.delete_unowned_file(orphan, out) is True
     assert not orphan.exists()
 
 
@@ -1952,8 +1963,8 @@ def test_delete_unowned_file_refuses_a_folder_that_isnt_a_campaign(out):
     nested.mkdir(parents=True)
     (nested / "ghost.summary.md").write_text("x", encoding="utf-8")
 
-    assert ts.delete_unowned_file(orphan, out) is False
-    assert ts.delete_unowned_file(nested / "ghost.summary.md", out) is False
+    assert transcript_attention.delete_unowned_file(orphan, out) is False
+    assert transcript_attention.delete_unowned_file(nested / "ghost.summary.md", out) is False
     assert orphan.exists()
 
 
@@ -1976,13 +1987,13 @@ def test_move_carries_every_registered_file(out, tmp_path):
     add_companion(tid, md, "_diar.json", "{}")
     add_companion(tid, md, ".flac", "x")
 
-    outcome = ts.move_transcript(tid, slug)
+    outcome = transcript_moves.move_transcript(tid, slug)
     assert outcome.status == "moved" and outcome.new_stem == "S"
     assert not md.exists()
     assert sorted(p.name for p in (out / folder).iterdir()) == [
         "S.flac", "S.md", "S.summary.md", "S_diar.json"]
     assert all(rel.startswith(f"{folder}/") for rel in _files_root_rel(tid))
-    assert ts.locate(tid).misplaced is False
+    assert transcript_locations.locate(tid).misplaced is False
 
 
 def test_move_to_the_root(out, tmp_path):
@@ -1991,10 +2002,10 @@ def test_move_to_the_root(out, tmp_path):
     cid, slug, folder = claimed_campaign("Game")
     tid, md = placed_session("S", campaign=slug, directory=out / folder)
 
-    outcome = ts.move_transcript(tid, None)
+    outcome = transcript_moves.move_transcript(tid, None)
     assert outcome.status == "moved"
     assert (out / "S.md").exists() and not md.exists()
-    assert ts.locate(tid).campaign_id is None
+    assert transcript_locations.locate(tid).campaign_id is None
 
 
 def test_move_ask_on_a_clash_changes_nothing(out, tmp_path):
@@ -2005,11 +2016,11 @@ def test_move_ask_on_a_clash_changes_nothing(out, tmp_path):
     mover, md = placed_session("S")
 
     before = _files_root_rel(mover)
-    outcome = ts.move_transcript(mover, slug)
+    outcome = transcript_moves.move_transcript(mover, slug)
     assert outcome.status == "clash" and outcome.overwrite_allowed is True
     assert md.exists() and other_md.exists()
     assert _files_root_rel(mover) == before
-    assert ts.locate(mover).campaign_id is None
+    assert transcript_locations.locate(mover).campaign_id is None
 
 
 def test_move_keep_both_picks_the_next_free_name(out, tmp_path):
@@ -2019,7 +2030,7 @@ def test_move_keep_both_picks_the_next_free_name(out, tmp_path):
     other, other_md = placed_session("S", campaign=slug, directory=out / folder)
     mover, md = placed_session("S")
 
-    outcome = ts.move_transcript(mover, slug, clash="keep_both")
+    outcome = transcript_moves.move_transcript(mover, slug, clash="keep_both")
     assert outcome.status == "moved" and outcome.new_stem == "S (2)"
     assert (out / folder / "S (2).md").exists() and other_md.exists()
 
@@ -2031,10 +2042,10 @@ def test_move_overwrite_deletes_the_target(out, tmp_path):
     other, other_md = placed_session("S", campaign=slug, directory=out / folder)
     mover, md = placed_session("S")
 
-    outcome = ts.move_transcript(mover, slug, clash="overwrite")
+    outcome = transcript_moves.move_transcript(mover, slug, clash="overwrite")
     assert outcome.status == "moved"
     assert other_md.exists()  # the moved file took the overwritten session's place
-    assert ts.locate(other) is None  # the overwritten session is gone
+    assert transcript_locations.locate(other) is None  # the overwritten session is gone
     assert not md.exists()
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM transcripts").fetchone()[0] == 1
@@ -2047,7 +2058,7 @@ def test_move_overwrite_refuses_an_unregistered_md(out, tmp_path):
     (out / folder / "S.md").write_text("mine", encoding="utf-8")  # no row
     mover, md = placed_session("S")
 
-    outcome = ts.move_transcript(mover, slug, clash="overwrite")
+    outcome = transcript_moves.move_transcript(mover, slug, clash="overwrite")
     assert outcome.status == "clash" and outcome.overwrite_allowed is False
     assert (out / folder / "S.md").read_text(encoding="utf-8") == "mine"
     assert md.exists()
@@ -2061,11 +2072,11 @@ def test_move_locked_md_returns_locked_and_leaves_the_row_home(out, monkeypatch)
     add_companion(tid, md, ".summary.md")
     lock_os_replace(monkeypatch, {"S.md"})
 
-    outcome = ts.move_transcript(tid, slug)
+    outcome = transcript_moves.move_transcript(tid, slug)
     assert outcome.status == "locked" and md in outcome.kept
     assert md.exists() and (out / "S.summary.md").exists()
     assert not (out / folder).exists() or not list((out / folder).iterdir())
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id is None and loc.dir == out and loc.misplaced is False
 
 
@@ -2077,18 +2088,18 @@ def test_move_locked_flac_is_partial_and_move_files_home_finishes(out, monkeypat
     flac = add_companion(tid, md, ".flac")
     state = lock_os_replace(monkeypatch, {"S.flac"})
 
-    outcome = ts.move_transcript(tid, slug)
+    outcome = transcript_moves.move_transcript(tid, slug)
     assert outcome.status == "partial" and flac in outcome.kept
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id == cid and loc.md == out / folder / "S.md"
     assert loc.misplaced is True  # the .flac stayed in the root
     assert flac.exists()
 
     state["lock"] = False  # "close the file" without undoing any fixture
-    done = ts.move_files_home(tid)
+    done = transcript_moves.move_files_home(tid)
     assert done.status == "moved"
     assert (out / folder / "S.flac").exists() and not flac.exists()
-    assert ts.locate(tid).misplaced is False
+    assert transcript_locations.locate(tid).misplaced is False
 
 
 def test_move_locked_md_with_keep_both_reverts_the_whole_assignment(out, monkeypatch):
@@ -2099,10 +2110,10 @@ def test_move_locked_md_with_keep_both_reverts_the_whole_assignment(out, monkeyp
     tid, md = placed_session("S")
     lock_os_replace(monkeypatch, {"S.md"})
 
-    outcome = ts.move_transcript(tid, slug, clash="keep_both")
+    outcome = transcript_moves.move_transcript(tid, slug, clash="keep_both")
     assert outcome.status == "locked" and md in outcome.kept
     assert other_md.exists()
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id is None and loc.stem == "S"   # its old name, back home
     assert loc.dir == out and loc.misplaced is False
 
@@ -2130,9 +2141,9 @@ def test_move_keep_both_revert_blocked_by_a_new_source_name_is_partial(out, monk
     monkeypatch.setattr(os, "replace", guarded)
     monkeypatch.setattr(os, "rename", guarded)
 
-    outcome = ts.move_transcript(tid, slug, clash="keep_both")
+    outcome = transcript_moves.move_transcript(tid, slug, clash="keep_both")
     assert outcome.status == "partial"
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.stem == "S (2)" and loc.campaign_id == cid  # left as step 5 wrote it
 
 
@@ -2156,10 +2167,10 @@ def test_move_overwrite_locked_target_returns_locked_and_changes_nothing(out, mo
     state = lock_os_replace(monkeypatch, set())  # arms the toggle, locks nothing yet
     monkeypatch.setattr(Path, "unlink", guarded_unlink)
 
-    outcome = ts.move_transcript(mover, slug, clash="overwrite")
+    outcome = transcript_moves.move_transcript(mover, slug, clash="overwrite")
     assert outcome.status == "locked"
     assert other_md.exists() and md.exists()
-    assert ts.locate(other).stem == "S" and ts.locate(mover).campaign_id is None
+    assert transcript_locations.locate(other).stem == "S" and transcript_locations.locate(mover).campaign_id is None
 
 
 def test_move_overwrite_locked_mover_keeps_the_deleted_target(out, monkeypatch):
@@ -2181,11 +2192,11 @@ def test_move_overwrite_locked_mover_keeps_the_deleted_target(out, monkeypatch):
     monkeypatch.setattr(os, "replace", guarded)
     monkeypatch.setattr(os, "rename", guarded)
 
-    outcome = ts.move_transcript(mover, slug, clash="overwrite")
+    outcome = transcript_moves.move_transcript(mover, slug, clash="overwrite")
     assert outcome.status == "locked"
     assert not other_md.exists()          # the overwritten session's file is gone
-    assert ts.locate(other) is None       # the overwritten session stays deleted
-    assert md.exists() and ts.locate(mover).campaign_id is None
+    assert transcript_locations.locate(other) is None       # the overwritten session stays deleted
+    assert md.exists() and transcript_locations.locate(mover).campaign_id is None
 
 
 def test_move_overwrite_refused_late_by_a_job_on_the_target(out, tmp_path):
@@ -2203,10 +2214,10 @@ def test_move_overwrite_refused_late_by_a_job_on_the_target(out, tmp_path):
     from wisper_transcribe import job_history
     job_history.record_required(job)
 
-    outcome = ts.move_transcript(mover, slug, clash="overwrite")
+    outcome = transcript_moves.move_transcript(mover, slug, clash="overwrite")
     assert outcome.status == "busy" and job.id in outcome.busy
-    assert other_md.exists() and ts.locate(other) is not None
-    assert md.exists() and ts.locate(mover).campaign_id is None
+    assert other_md.exists() and transcript_locations.locate(other) is not None
+    assert md.exists() and transcript_locations.locate(mover).campaign_id is None
 
 
 def test_move_missing_session_changes_only_its_row(out, tmp_path):
@@ -2217,10 +2228,10 @@ def test_move_missing_session_changes_only_its_row(out, tmp_path):
     with db.transaction() as conn:
         conn.execute("UPDATE transcripts SET missing_since = ? WHERE id = ?", (db.now_utc(), tid))
 
-    outcome = ts.move_transcript(tid, slug)
+    outcome = transcript_moves.move_transcript(tid, slug)
     assert outcome.status == "moved"
     assert not (out / folder).exists() or not list((out / folder).iterdir())
-    assert ts.locate(tid).campaign_id == cid
+    assert transcript_locations.locate(tid).campaign_id == cid
 
 
 def test_move_misplaced_self_removal_is_not_a_clash(out, tmp_path):
@@ -2230,10 +2241,10 @@ def test_move_misplaced_self_removal_is_not_a_clash(out, tmp_path):
     tid = _insert_session("S", campaign_id=cid, position=0)
     _place(out, out, "S", tid)  # its .md is in the root, not the folder
 
-    outcome = ts.move_transcript(tid, None)
+    outcome = transcript_moves.move_transcript(tid, None)
     assert outcome.status == "moved"
     assert (out / "S.md").exists() and not (out / folder / "S.md").exists()
-    assert ts.locate(tid).campaign_id is None
+    assert transcript_locations.locate(tid).campaign_id is None
 
 
 def test_move_busy_for_a_pending_upload_into_the_target(out, tmp_path):
@@ -2246,9 +2257,9 @@ def test_move_busy_for_a_pending_upload_into_the_target(out, tmp_path):
     job = q.submit(str(out / "upload.mp3"), original_stem="T", campaign=slug,
                    output_dir=str(out / folder))
 
-    outcome = ts.move_transcript(tid, slug)
+    outcome = transcript_moves.move_transcript(tid, slug)
     assert outcome.status == "busy" and job.id in outcome.busy
-    assert md.exists() and ts.locate(tid).campaign_id is None
+    assert md.exists() and transcript_locations.locate(tid).campaign_id is None
 
 
 def test_move_busy_for_a_queued_re_transcribe_of_the_session(out, tmp_path):
@@ -2261,7 +2272,7 @@ def test_move_busy_for_a_queued_re_transcribe_of_the_session(out, tmp_path):
     job = q.submit(str(out / "s.flac"), original_stem="S", output_dir=str(out / folder))
     assert job.transcript_id == tid
 
-    assert ts.move_transcript(tid, None).status == "busy"
+    assert transcript_moves.move_transcript(tid, None).status == "busy"
 
 
 def test_move_busy_for_a_pending_journal_job_on_the_campaign(out, tmp_path):
@@ -2272,7 +2283,7 @@ def test_move_busy_for_a_pending_journal_job_on_the_campaign(out, tmp_path):
     tid, md = placed_session("S", campaign=slug, directory=out / folder)
     JobQueue().submit_journal(slug)
 
-    assert ts.move_transcript(tid, None).status == "busy"
+    assert transcript_moves.move_transcript(tid, None).status == "busy"
 
 
 def test_move_busy_when_a_capture_is_recording_the_campaign(out, tmp_path):
@@ -2286,7 +2297,7 @@ def test_move_busy_when_a_capture_is_recording_the_campaign(out, tmp_path):
             "INSERT INTO recordings (id, source, capture_status, started_at, campaign_id) "
             "VALUES (?, 'discord', 'recording', ?, ?)", (str(uuid.uuid4()), db.now_utc(), cid))
 
-    assert ts.move_transcript(tid, slug).status == "busy"
+    assert transcript_moves.move_transcript(tid, slug).status == "busy"
 
 
 def test_move_out_of_a_journaled_campaign_marks_it_stale(out, tmp_path):
@@ -2299,7 +2310,7 @@ def test_move_out_of_a_journaled_campaign_marks_it_stale(out, tmp_path):
         conn.execute("INSERT INTO journal_entries (transcript_id, campaign_id, folded_at) "
                      "VALUES (?, ?, 'now')", (tid, cid))
 
-    assert ts.move_transcript(tid, None).status == "moved"
+    assert transcript_moves.move_transcript(tid, None).status == "moved"
     with db.connection() as conn:
         assert conn.execute("SELECT journal_stale_since FROM campaigns WHERE id = ?",
                             (cid,)).fetchone()[0] is not None
@@ -2316,7 +2327,7 @@ def test_move_files_home_busy_on_a_job(out, tmp_path):
     q.submit(str(out / "upload.mp3"), original_stem="T", campaign=slug,
              output_dir=str(out / folder))
 
-    assert ts.move_files_home(tid).status == "busy"
+    assert transcript_moves.move_files_home(tid).status == "busy"
 
 
 def test_move_files_home_clash_is_never_overwritten(out, tmp_path):
@@ -2328,7 +2339,7 @@ def test_move_files_home_clash_is_never_overwritten(out, tmp_path):
     (out / folder).mkdir(exist_ok=True)
     (out / folder / "S.md").write_text("taken", encoding="utf-8")
 
-    outcome = ts.move_files_home(tid)
+    outcome = transcript_moves.move_files_home(tid)
     assert outcome.status == "clash"
     assert (out / "S.md").exists()
     assert (out / folder / "S.md").read_text(encoding="utf-8") == "taken"
@@ -2341,7 +2352,7 @@ def test_move_no_clash_and_no_missing_folder_is_a_pure_read(out, tmp_path):
     cid, slug, folder = claimed_campaign("Game")
     tid, md = placed_session("S")
     before = sorted(p.name for p in out.iterdir())
-    ts.check_move(tid, slug)
+    transcript_moves.check_move(tid, slug)
     assert sorted(p.name for p in out.iterdir()) == before
 
 
@@ -2357,7 +2368,7 @@ def test_rename_carries_companions(out, tmp_path):
     add_companion(tid, md, "_diar.json", "{}")
     add_companion(tid, md, ".flac")
 
-    outcome = ts.rename_transcript(tid, "New")
+    outcome = transcript_moves.rename_transcript(tid, "New")
     assert outcome.status == "moved" and outcome.new_stem == "New"
     assert not md.exists()
     assert sorted(p.name for p in out.iterdir()) == ["New.flac", "New.md", "New.summary.md",
@@ -2371,8 +2382,8 @@ def test_rename_reserved_and_invalid_names_are_refused(out, tmp_path):
     cid, slug, folder = claimed_campaign("Game")
     tid, md = placed_session("S", campaign=slug, directory=out / folder)
     for bad in (".hidden", "COM1", "x" * 101, "a/b", "Notes.md"):
-        assert ts.rename_transcript(tid, bad).status == "invalid", bad
-    assert ts.rename_transcript(tid, f"{folder} Journal").status == "reserved"
+        assert transcript_moves.rename_transcript(tid, bad).status == "invalid", bad
+    assert transcript_moves.rename_transcript(tid, f"{folder} Journal").status == "reserved"
     assert md.exists() and not (out / folder / "Game Journal.md").exists()
 
 
@@ -2381,11 +2392,11 @@ def test_rename_clash_ask_and_keep_both(out, tmp_path):
 
     tid, md = placed_session("Old")
     other, other_md = placed_session("New")
-    outcome = ts.rename_transcript(tid, "New")
+    outcome = transcript_moves.rename_transcript(tid, "New")
     assert outcome.status == "clash" and outcome.overwrite_allowed is True
     assert md.exists() and other_md.exists()
 
-    outcome = ts.rename_transcript(tid, "New", clash="keep_both")
+    outcome = transcript_moves.rename_transcript(tid, "New", clash="keep_both")
     assert outcome.status == "moved" and outcome.new_stem == "New (2)"
     assert (out / "New (2).md").exists() and other_md.exists()
 
@@ -2395,9 +2406,9 @@ def test_rename_locked_md_restores_the_old_stem(out, monkeypatch):
 
     tid, md = placed_session("Old")
     lock_os_replace(monkeypatch, {"New.md"})
-    outcome = ts.rename_transcript(tid, "New")
+    outcome = transcript_moves.rename_transcript(tid, "New")
     assert outcome.status == "locked" and md in outcome.kept
-    assert md.exists() and ts.locate(tid).stem == "Old"
+    assert md.exists() and transcript_locations.locate(tid).stem == "Old"
 
 
 def test_rename_case_only_on_a_case_insensitive_filesystem(out, monkeypatch):
@@ -2405,8 +2416,8 @@ def test_rename_case_only_on_a_case_insensitive_filesystem(out, monkeypatch):
 
     tid, md = placed_session("Session")
     monkeypatch.setattr(file_registry, "_fold", lambda d: True)
-    monkeypatch.setattr(ts, "_clash_path", lambda *a, **k: None)  # fs itself is sensitive
-    outcome = ts.rename_transcript(tid, "SESSION")
+    monkeypatch.setattr(transcript_moves, "_clash_path", lambda *a, **k: None)  # fs itself is sensitive
+    outcome = transcript_moves.rename_transcript(tid, "SESSION")
     assert outcome.status == "moved" and outcome.new_stem == "SESSION"
     with db.connection() as conn:
         assert conn.execute("SELECT stem FROM transcripts WHERE id = ?", (tid,)).fetchone()[0] == \
@@ -2451,7 +2462,7 @@ def test_rename_to_a_name_too_long_in_bytes_is_invalid(out):
     from ._moves import placed_session
 
     tid, md = placed_session("S")
-    assert ts.rename_transcript(tid, "\u9f8d" * 100).status == "invalid"
+    assert transcript_moves.rename_transcript(tid, "\u9f8d" * 100).status == "invalid"
     assert md.exists()
 
 
@@ -2468,8 +2479,8 @@ def test_a_missing_companion_leaves_needs_attention_once_rename_forgets_it(out):
     file_registry.add_if_owned(summary, kind="summary", owner=file_registry.Owner("transcript", tid))
     summary.unlink()
     file_registry.sync()
-    assert [r.path.name for r in ts.needs_attention().missing_files] == ["S1.summary.md"]
+    assert [r.path.name for r in transcript_attention.needs_attention().missing_files] == ["S1.summary.md"]
 
-    assert ts.rename_transcript(tid, "S2").status == "moved"
+    assert transcript_moves.rename_transcript(tid, "S2").status == "moved"
 
-    assert ts.needs_attention().missing_files == []
+    assert transcript_attention.needs_attention().missing_files == []

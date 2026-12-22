@@ -53,9 +53,9 @@ def transcript_file(tmp_path: Path, monkeypatch) -> Path:
 
 
 def _tid(md: Path) -> int:
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
-    loc = transcript_store.locate_path(md)
+    loc = transcript_locations.locate_path(md)
     assert loc is not None, md
     return loc.id
 

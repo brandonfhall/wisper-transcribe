@@ -36,12 +36,12 @@ def recent_jobs(queue, limit: int = RECENT_JOBS) -> list:
     merged.sort(key=lambda j: j.created_at, reverse=True)
     # In-memory jobs link by transcript id like history rows; resolve it from
     # output_path when the job didn't set one. History rows already carry it.
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
     for j in merged:
         if (not hasattr(j, "kwargs") or j.transcript_id is not None
                 or not j.output_path):
             continue
-        loc = transcript_store.locate_path(Path(j.output_path))
+        loc = transcript_locations.locate_path(Path(j.output_path))
         if loc is not None:
             j.transcript_id = loc.id
     return merged[:limit]
@@ -54,7 +54,8 @@ def job_campaigns(jobs: list) -> dict[str, str]:
     its recording's, else the campaign it was submitted with. History rows
     arrive with it already derived (``campaign_name``).
     """
-    from wisper_transcribe.campaign_manager import get_campaign_for_transcript, load_campaigns
+    from wisper_transcribe.transcript_locations import get_campaign_for_transcript
+    from wisper_transcribe.campaign_manager import load_campaigns
     from wisper_transcribe.recording_manager import load_recording
 
     names = {slug: c.display_name for slug, c in load_campaigns().items()}
@@ -66,7 +67,7 @@ def job_campaigns(jobs: list) -> dict[str, str]:
             path = (getattr(job, "output_path", None) or getattr(job, "llm_transcript_path", None)
                     or getattr(job, "enroll_md_path", None))
             if path:
-                from wisper_transcribe.transcript_store import locate_path
+                from wisper_transcribe.transcript_locations import locate_path
                 loc = locate_path(Path(path))
                 if loc is not None:
                     slug = get_campaign_for_transcript(loc.id)

@@ -644,9 +644,9 @@ def _write_and_register(
     The folder it landed in decides its campaign; an output outside the
     transcripts folder is left untracked.
     """
-    from .transcript_store import (
-        TranscriptExistsError, atomic_write_text, dir_campaign, register,
-    )
+    from .transcript_store import TranscriptExistsError, register
+    from .atomic_files import atomic_write_text
+    from .transcript_locations import dir_campaign
     if out_path.exists() and not overwrite:
         raise TranscriptExistsError(out_path.stem)  # appeared while we worked
     atomic_write_text(out_path, content)
@@ -808,8 +808,8 @@ def process_file(
 def _campaign_note(out_path: Path) -> str:
     """`` (in campaign <slug>)`` for an existing transcript that belongs to one."""
     try:
-        from .campaign_manager import get_campaign_for_transcript
-        from .transcript_store import locate_path
+        from .transcript_locations import get_campaign_for_transcript
+        from .transcript_locations import locate_path
         loc = locate_path(out_path)
         slug = get_campaign_for_transcript(loc.id) if loc is not None else None
     except Exception:

@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 
 from wisper_transcribe import campaign_digest as cd
-from wisper_transcribe import campaign_folders, db, file_registry
+from wisper_transcribe import campaign_folders, campaign_rename, db, file_registry
 from wisper_transcribe.campaign_manager import create_campaign, load_campaigns
-from wisper_transcribe.journal import parse_journal
+from wisper_transcribe.journal_files import parse_journal
 
 from . import _seed
 
@@ -579,7 +579,7 @@ def test_folder_rename_carries_the_digests(tmp_path, out_dir):
     cd.generate_combined_summary("my-game", FakeClient(), {}, data_dir=tmp_path)
     recap = cd.generate_recap("my-game", FakeClient(), {}, data_dir=tmp_path)
 
-    outcome = campaign_folders.rename_campaign("my-game", "Renamed Game", data_dir=tmp_path)
+    outcome = campaign_rename.rename_campaign("my-game", "Renamed Game", data_dir=tmp_path)
     assert outcome.status == "renamed"
 
     moved = out_dir / "Renamed Game" / "Renamed Game Combined Summary.md"
@@ -609,7 +609,7 @@ def test_sync_registers_an_unregistered_digest(tmp_path, out_dir):
 
 def test_sync_does_not_mistake_a_digest_for_a_session(tmp_path, out_dir):
     """An unregistered recap and combined summary never become transcripts."""
-    from wisper_transcribe import file_registry, transcript_store
+    from wisper_transcribe import campaign_paths, file_registry, transcript_reconcile
 
     _game(tmp_path, out_dir)
     (out_dir / "My Game" / "My Game Combined Summary.md").write_text("x", encoding="utf-8")
@@ -617,9 +617,9 @@ def test_sync_does_not_mistake_a_digest_for_a_session(tmp_path, out_dir):
     file_registry.sync(output_dir=out_dir, data_dir=tmp_path, scan_only=False)
     from wisper_transcribe import db
     with db.connection(tmp_path) as conn:
-        names_by_id = transcript_store.folder_names(conn)
-    found = transcript_store._transcript_files(
-        transcript_store.transcript_dirs(data_dir=tmp_path, output_dir=out_dir),
+        names_by_id = campaign_paths.folder_names(conn)
+    found = transcript_reconcile._transcript_files(
+        campaign_paths.transcript_dirs(data_dir=tmp_path, output_dir=out_dir),
         names_by_id, False, set())
     names = {p.name for p in found.values()}
     assert "My Game Combined Summary.md" not in names

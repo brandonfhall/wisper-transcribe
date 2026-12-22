@@ -15,7 +15,7 @@ bounded, whole-campaign artifacts from the per-session ``.summary.md`` sidecars:
 Both are campaign-owned ``files`` rows (a folder rename carries them) and each
 generation is recorded in ``campaign_digests`` with the sessions it covered.
 The LLM call runs outside any transaction; the file is written with
-``transcript_store.atomic_write_text`` and registered right after.
+``atomic_files.atomic_write_text`` and registered right after.
 
 This module owns path resolution, session discovery, digest rows, staleness,
 the prompt builders, and generation.
@@ -30,13 +30,13 @@ from typing import Optional
 
 import yaml
 
-from . import campaign_folders, db, file_registry
+from . import campaign_folders, campaign_paths, db, file_registry
 from .campaign_manager import _validate_campaign_slug, get_transcripts_for_campaign
 from .config import get_output_root
 from .journal import _check_campaign, _strip_code_fence, _summary_path
 from .llm import LLMClient
 from .models import SpeakerProfile
-from .transcript_store import atomic_write_text, nfc
+from .atomic_files import atomic_write_text, nfc
 
 COMBINED_SUMMARY = "combined_summary"
 RECAP = "recap"
@@ -110,12 +110,12 @@ def _digest_path(slug: str, kind: str, label: Optional[str] = None,
         if row["folder_claimed"]:
             folder = row["folder"]
             if kind == COMBINED_SUMMARY:
-                name = campaign_folders.combined_summary_name(folder)
+                name = campaign_paths.combined_summary_name(folder)
             else:
                 if not label:
                     return None
-                name = campaign_folders.recap_name(folder, label)
-            return campaign_folders.folder_path(
+                name = campaign_paths.recap_name(folder, label)
+            return campaign_paths.folder_path(
                 output, folder, row["root_path"], row["subfolder"]) / name
         return None
 
@@ -522,7 +522,7 @@ def _prepare(slug: str, data_dir: Optional[Path]) -> tuple[str, int, Path, str]:
         cid, name = row["id"], row["folder"]
     try:
         folder = campaign_folders.ensure_folder(cid, data_dir=data_dir, output_dir=output)
-    except campaign_folders.FolderTakenError:
+    except campaign_paths.FolderTakenError:
         raise DigestLocationError("digest_folder_taken") from None
     except FileNotFoundError:
         raise DigestLocationError("digest_output_unavailable") from None
@@ -551,7 +551,7 @@ def generate_combined_summary(slug: str, client: LLMClient,
         return None
     output = get_output_root()
     target = (combined_summary_path(safe, data_dir, output_dir=output)
-              or folder / campaign_folders.combined_summary_name(name))
+              or folder / campaign_paths.combined_summary_name(name))
     return _generate(safe, COMBINED_SUMMARY, target, stems, label=None,
                      system_prompt=_COMBINED_SYSTEM_PROMPT,
                      user_prompt=combined_summary_prompt(materials, profiles),
@@ -583,7 +583,7 @@ def generate_recap(slug: str, client: LLMClient,
     newest = stems[-1]
     label = nfc(newest)
     target = (recap_path(safe, newest, data_dir, output_dir=output)
-              or folder / campaign_folders.recap_name(name, newest))
+              or folder / campaign_paths.recap_name(name, newest))
     return _generate(safe, RECAP, target, stems, label=label,
                      system_prompt=_RECAP_SYSTEM_PROMPT,
                      user_prompt=recap_prompt(materials, profiles),

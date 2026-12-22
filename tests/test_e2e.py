@@ -286,7 +286,7 @@ def test_retranscribe_keeps_campaign_position_and_marks_journal_stale(client, ml
 def test_campaign_folder_lifecycle(client, ml):
     import os
 
-    from wisper_transcribe import storage_trim, transcript_store
+    from wisper_transcribe import storage_trim, transcript_locations, transcript_reconcile
 
     out = get_output_dir()
     for name in ("Curse of Strahd", "Tomb of Annihilation"):
@@ -322,7 +322,7 @@ def test_campaign_folder_lifecycle(client, ml):
     assert resp.headers["location"] == "/campaigns/tomb-renamed"
     renamed = out / "Tomb Renamed"
     assert not tomb.exists() and "Session One.md" in names(renamed)
-    assert transcript_store.locate(tid).dir == renamed
+    assert transcript_locations.locate(tid).dir == renamed
     assert client.get(f"/transcripts/{tid}").status_code == 200
 
     # A shell mv of the whole session to the root is followed as a move out of
@@ -330,21 +330,21 @@ def test_campaign_folder_lifecycle(client, ml):
     for path in list(renamed.iterdir()):
         if path.name.startswith("Session One"):
             os.replace(path, out / path.name)
-    transcript_store.reconcile(out)
-    loc = transcript_store.locate(tid)
+    transcript_reconcile.reconcile(out)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id is None and loc.dir == out and not loc.misplaced
 
     # Assigned to the campaign with its files still in the root (as an upgrade
     # leaves sessions): misplaced, and storage trim moves the files home.
-    from wisper_transcribe.campaign_manager import _assign
+    from wisper_transcribe.transcript_moves import _assign
 
     cid = _row("SELECT id FROM campaigns WHERE slug = 'tomb-renamed'")[0]
     with db.transaction() as conn:
         _assign(conn, tid, cid, 0)
-    assert transcript_store.locate(tid).misplaced
+    assert transcript_locations.locate(tid).misplaced
     report = storage_trim.apply()
     assert report.organized == ["Session One"]
-    assert not transcript_store.locate(tid).misplaced
+    assert not transcript_locations.locate(tid).misplaced
     assert "Session One.md" in names(renamed)
 
     # Delete the campaign, keeping the files: the session moves to the root.
@@ -353,5 +353,5 @@ def test_campaign_folder_lifecycle(client, ml):
     assert resp.status_code == 303
     assert (out / "Session One.md").is_file() and (out / "Session One.flac").is_file()
     assert not renamed.exists()
-    loc = transcript_store.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id is None and loc.dir == out and not loc.misplaced

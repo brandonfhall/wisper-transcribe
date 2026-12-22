@@ -1,10 +1,6 @@
-"""Campaign folders: the directory each campaign owns.
+"""Claiming a campaign's folder, and finishing a folder rename.
 
-A campaign's folder is ``<output root>/<campaigns.folder>``, or, when the
-campaign has a root outside the output root (``campaigns.root_path``),
-``<root_path>/<campaigns.subfolder>``; :func:`folder_path` and
-:func:`campaign_dir` are the one place that decides. ``folder`` also names the
-campaign's documents (``<folder> Journal.md``) in either layout.
+``campaign_paths`` decides where the folder is.
 
 wisper owns a folder only once it has claimed it (``campaigns.folder_claimed``):
 it created the folder, or found it absent or empty. An unclaimed folder is
@@ -17,152 +13,34 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import sqlite3
-import threading
 import time
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from . import db
+from .campaign_paths import (
+    LOCATION_LOCK,
+    FolderMissingError,
+    FolderPendingError,
+    FolderTakenError,
+    RootUnavailableError,
+    _document_kind,
+    _fold,
+    _is_wisper_journal,
+    combined_summary_name,
+    folder_name,
+    folder_path,
+    holds_only_wisper,
+    inside,
+    is_clutter,
+    journal_name,
+    recap_name,
+)
 from .config import get_output_root
 
 log = logging.getLogger(__name__)
-
-# Serializes filesystem location changes (folder renames here; moves and
-# renames in transcript_store) with reconcile. transcript_store re-exports
-# this object, so there is one lock per process.
-_LOCATION_LOCK = threading.RLock()
-
-# Microsoft "Naming Files, Paths, and Namespaces": COM0-9, LPT0-9, and the superscript forms.
-_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-             *(f"{p}{d}" for p in ("COM", "LPT") for d in "0123456789¹²³")}
-
-_CLUTTER = {".ds_store", "thumbs.db", "desktop.ini"}
-
-
-class FolderTakenError(Exception):
-    """The campaign's folder holds files wisper doesn't own, or can't be made."""
-
-
-class FolderPendingError(FolderTakenError):
-    """A folder rename is in progress for the campaign."""
-
-
-class FolderMissingError(FolderTakenError):
-    """The campaign's claimed folder is gone from the output root."""
-
-
-class RootUnavailableError(FileNotFoundError):
-    """The campaign's folder is outside the output root, and that root isn't
-    there right now (an unplugged drive, a sync client offline, a host path in
-    a container). Nothing is created, deleted, or flagged missing."""
-
-
-def folder_path(output: Path, folder: str, root_path: Optional[str],
-                subfolder: Optional[str]) -> Path:
-    """A campaign's folder from its row: ``<root_path>/<subfolder>`` when it
-    has a root outside the output root, else ``<output>/<folder>``."""
-    if root_path:
-        return Path(root_path) / (subfolder or "Transcripts")
-    return Path(output) / folder
-
-
-def campaign_dir(campaign_id: int, conn: Optional[sqlite3.Connection] = None, *,
-                 data_dir: Optional[Path] = None,
-                 output_dir: Optional[Path] = None) -> Path:
-    """Where campaign ``campaign_id`` keeps its files. Never creates it.
-
-    Raises ``KeyError`` for an unknown campaign.
-    """
-    output = Path(output_dir) if output_dir is not None else get_output_root()
-    sql = "SELECT folder, root_path, subfolder FROM campaigns WHERE id = ?"
-    if conn is not None:
-        row = conn.execute(sql, (campaign_id,)).fetchone()
-    else:
-        with db.connection(data_dir) as c:
-            row = c.execute(sql, (campaign_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"Campaign {campaign_id} not found")
-    return folder_path(output, row[0], row[1], row[2])
-
-
-def root_available(root_path: Optional[str]) -> bool:
-    """False when a campaign root is set and isn't a directory right now."""
-    return not root_path or Path(root_path).is_dir()
-
-
-# ---------------------------------------------------------------------------
-# Names
-# ---------------------------------------------------------------------------
-
-def _trim(s: str) -> str:
-    while True:
-        t = s.strip().lstrip(".").rstrip(". ")
-        if t == s:
-            return s
-        s = t
-
-
-def _cut(s: str, room: int, byte_room: int) -> str:
-    # ext4 and APFS cap one name at 255 bytes; the journal name adds to the folder's.
-    s = s[:room]
-    while len(s.encode("utf-8")) > byte_room:
-        s = s[:-1]
-    return s
-
-
-def is_reserved(name: str) -> bool:
-    """Whether Windows treats ``name`` as a device name (``con.txt`` and ``nul .md`` too)."""
-    return name.partition(".")[0].rstrip().upper() in _RESERVED
-
-
-def folder_name(display_name: str, room: int = 80, byte_room: int = 200) -> str:
-    """A display name made safe as one folder name on Windows, macOS, and Linux."""
-    s = unicodedata.normalize("NFC", display_name)
-    s = re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|]', " ", s)
-    s = re.sub(r"\s+", " ", s)
-    s = _trim(_cut(_trim(s), room, byte_room))
-    head, dot, tail = s.partition(".")
-    core = head.rstrip()  # Windows ignores spaces before the extension: "nul .txt" is NUL
-    if core.upper() in _RESERVED:
-        s = _trim(_cut(core + "_" + head[len(core):] + dot + tail, room, byte_room))
-    return s or "Campaign"
-
-
-def journal_name(folder: str) -> str:
-    """The campaign journal's file name; per campaign so Obsidian links stay unambiguous."""
-    return f"{folder} Journal.md"
-
-
-def combined_summary_name(folder: str) -> str:
-    """The campaign's combined summary file name (one per campaign)."""
-    return f"{folder} Combined Summary.md"
-
-
-def recap_name(folder: str, stem: str) -> str:
-    """A recap's file name: one per newest session stem, so several coexist."""
-    return f"{folder} Recap \u2014 {stem}.md"
-
-
-def _fold(name: str) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
-
-
-def inside(root: Path, name: str) -> Optional[Path]:
-    """``root/name`` when it stays inside ``root``, else None (CWE-22 path guard).
-
-    The two layers CodeQL recognises: strip leading components with
-    ``os.path.basename``, then confirm with ``abspath`` + ``startswith``.
-    """
-    base = os.path.abspath(root)
-    safe = os.path.basename(name)
-    path = os.path.abspath(os.path.join(base, safe))
-    if path == base or not path.startswith(base + os.sep):
-        return None
-    return Path(path)
 
 
 def unique_folder(display_name: str, conn: Optional[sqlite3.Connection] = None, *,
@@ -285,12 +163,6 @@ def check_available(name: str, conn: Optional[sqlite3.Connection] = None, *,
 # Claiming
 # ---------------------------------------------------------------------------
 
-def is_clutter(name: str) -> bool:
-    """OS and wisper temp files that don't make a folder non-empty."""
-    from .transcript_store import TEMP_PREFIX
-
-    return name.lower() in _CLUTTER or name.startswith("._") or name.startswith(TEMP_PREFIX)
-
 
 def _row(campaign_id: int, data_dir: Optional[Path]):
     with db.connection(data_dir) as conn:
@@ -315,16 +187,6 @@ def _root_row(campaign_id: int, data_dir: Optional[Path]):
     return row[0], row[1], bool(row[2])
 
 
-def _is_wisper_journal(path: Path) -> bool:
-    from .journal import parse_journal
-
-    try:
-        meta, _ = parse_journal(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return False
-    return isinstance(meta, dict) and meta.get("type") == "campaign-journal"
-
-
 def _claimable(path: Path, folder: str) -> bool:
     """Make the folder if absent; true when it's new, empty, or holds only
     this campaign's own documents."""
@@ -336,45 +198,6 @@ def _claimable(path: Path, folder: str) -> bool:
         log.warning("cannot create campaign folder %r: %s (errno %s)", folder, exc, exc.errno)
         return False
     return path.is_dir() and holds_only_wisper(path, folder)
-
-
-def _recap_stem(name: str, folder: str) -> Optional[str]:
-    """The stem from ``<folder> Recap — <stem>.md``, or None (NFC, casefolded)."""
-    prefix = recap_name(folder, "")[:-len(".md")]  # "<folder> Recap — "
-    if len(name) <= len(prefix) or _fold(name[:len(prefix)]) != _fold(prefix):
-        return None
-    if name[-3:].lower() != ".md":
-        return None
-    stem = name[len(prefix):-3]
-    return stem or None
-
-
-def _document_kind(name: str, folder: str) -> Optional[tuple[str, Optional[str]]]:
-    """``(kind, label)`` when ``name`` is one of this campaign's document files."""
-    if _fold(name) == _fold(journal_name(folder)):
-        return ("journal", None)
-    if _fold(name) == _fold(combined_summary_name(folder)):
-        return ("combined_summary", None)
-    stem = _recap_stem(name, folder)
-    return ("recap", stem) if stem is not None else None
-
-
-def holds_only_wisper(path: Path, folder: str) -> bool:
-    """True when the existing folder is empty or holds only this campaign's own
-    documents: the journal, the combined summary, and recaps (no mkdir)."""
-    try:
-        names = [n for n in os.listdir(path) if not is_clutter(n)]
-    except OSError:
-        return False
-    if not names:
-        return True
-    for name in names:
-        doc = _document_kind(name, folder)
-        if doc is None:
-            return False
-        if doc[0] == "journal" and not _is_wisper_journal(path / name):
-            return False
-    return True
 
 
 def _claim_cas(conn: sqlite3.Connection, campaign_id: int, folder: str,
@@ -510,187 +333,6 @@ def _active_jobs(conn: sqlite3.Connection, campaign_id: int, slug: str) -> list:
     return active_jobs(conn, campaign_ids={campaign_id}, campaign_slugs={slug})
 
 
-def rename_campaign(slug: str, new_display_name: str, *, data_dir: Optional[Path] = None,
-                    output_dir: Optional[Path] = None) -> RenameOutcome:
-    """Rename a campaign: display name, slug, folder, and journal file.
-
-    The display name and slug change with the row; a claimed folder moves on
-    disk first and the row's ``folder`` changes after (``folder_pending``
-    carries it across a crash). An unclaimed campaign changes only in the
-    database. A legacy journal's data-dir directory follows the slug change.
-    Raises ``KeyError`` for an unknown slug; every refusal is returned as a
-    status from the campaign table.
-    """
-    from .campaign_manager import _integrity_code, _make_slug, _validate_campaign_slug
-
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return RenameOutcome("invalid")
-    display = new_display_name.strip()
-    new_slug = _make_slug(display) if display else ""
-    if not display or not new_slug:
-        return RenameOutcome("invalid")
-
-    output = Path(output_dir) if output_dir is not None else get_output_root()
-    with db.connection(data_dir) as conn:
-        row = conn.execute(
-            "SELECT id, folder, folder_pending, root_path, subfolder, root_move_pending "
-            "FROM campaigns WHERE slug = ?", (safe,)
-        ).fetchone()
-    if row is None:
-        raise KeyError(f"Campaign {safe!r} not found")
-    cid = row["id"]
-    # A campaign root: the directory (``<root>/<subfolder>``) never moves on a
-    # rename; only the documents named after the folder do. Refused while the
-    # root is offline or moving, so those names can't drift from the row.
-    external = bool(row["root_path"])
-    if row["root_move_pending"]:
-        return RenameOutcome("pending")
-    if external and not root_available(row["root_path"]):
-        return RenameOutcome("unavailable")
-
-    # An earlier rename still pending: finish it first, never overwrite it.
-    if row["folder_pending"] is not None:
-        if not finish_folder_rename(cid, data_dir=data_dir, output_dir=output):
-            return RenameOutcome("pending", safe)
-
-    new_folder = folder_name(display)
-    with db.connection(data_dir) as conn:
-        if conn.execute("SELECT 1 FROM campaigns WHERE slug = ? AND id <> ?",
-                        (new_slug, cid)).fetchone():
-            return RenameOutcome("slug_taken")
-        if external:
-            # No directory under the output root is involved: only another
-            # campaign's name can clash.
-            code = "taken" if taken_by_campaign(conn, new_folder, exclude_id=cid) else None
-        else:
-            code = check_available(new_folder, conn, output_dir=output, exclude_id=cid)
-    if code is not None:
-        return RenameOutcome(code)
-
-    legacy_dir: Optional[Path] = None
-    legacy_target: Optional[Path] = None
-    if new_slug != safe:
-        from .journal import (
-            _pending_path, adopt_legacy_journal, legacy_journal_path, sync_journal,
-        )
-        adopt_legacy_journal(safe, data_dir, output)
-        sync_journal(safe, data_dir)
-        legacy = legacy_journal_path(safe, data_dir)
-        if legacy.is_file() or _pending_path(legacy).is_file():
-            legacy_dir = legacy.parent
-            legacy_target = legacy_dir.parent / new_slug
-            if legacy_target.exists():
-                return RenameOutcome("legacy_journal")
-            try:
-                os.replace(legacy_dir, legacy_target)
-            except OSError as exc:
-                log.warning("Could not move the legacy journal %s: %s", legacy_dir, exc)
-                return RenameOutcome("legacy_journal")
-
-    status = "retry"
-    try:
-        for attempt in range(2):
-            try:
-                status = _rename_attempt(cid, safe, display, new_slug, new_folder, data_dir)
-            except sqlite3.IntegrityError as exc:
-                status = _integrity_code(exc)
-                break
-            if status != "retry":
-                break
-        if status == "retry":
-            # A claim changed twice under us; re-read rather than guess.
-            with db.connection(data_dir) as conn:
-                r = conn.execute(
-                    "SELECT slug, folder_pending FROM campaigns WHERE id = ?", (cid,)
-                ).fetchone()
-            if r is None:
-                raise KeyError(f"Campaign {cid} not found")
-            if r["slug"] == new_slug:
-                status = "renamed"
-            elif r["folder_pending"] is not None:
-                status = "pending"
-            else:
-                status = "busy"
-        if status == "pending" and finish_folder_rename(
-                cid, data_dir=data_dir, output_dir=output):
-            status = "renamed"
-        if status == "renamed" and external and new_folder != row["folder"]:
-            directory = folder_path(output, new_folder, row["root_path"], row["subfolder"])
-            _rename_journal(cid, output, row["folder"], new_folder, data_dir, directory)
-            _rename_digests(cid, output, row["folder"], new_folder, data_dir, directory)
-    except BaseException:
-        _legacy_back(legacy_dir, legacy_target)
-        raise
-    if status not in ("renamed", "pending"):
-        _legacy_back(legacy_dir, legacy_target)
-        return RenameOutcome(status)
-    return RenameOutcome(status, new_slug)
-
-
-def _legacy_back(legacy_dir: Optional[Path], legacy_target: Optional[Path]) -> None:
-    if legacy_dir is None or legacy_target is None:
-        return
-    try:
-        os.replace(legacy_target, legacy_dir)
-    except OSError as exc:
-        log.error("Could not move the legacy journal %s back: %s", legacy_target, exc)
-
-
-def _rename_attempt(cid: int, slug: str, display: str, new_slug: str, new_folder: str,
-                    data_dir: Optional[Path]) -> str:
-    """One compare-and-swap rename attempt; ``retry`` when the row changed under it."""
-    with db.transaction(data_dir) as conn:
-        r = conn.execute(
-            "SELECT folder, folder_pending, folder_claimed, root_path, root_move_pending "
-            "FROM campaigns WHERE id = ?",
-            (cid,),
-        ).fetchone()
-        if r is None:
-            raise KeyError(f"Campaign {cid} not found")
-        if r["folder_pending"] is not None or r["root_move_pending"]:
-            return "pending"
-        claimed = bool(r["folder_claimed"])
-        if _active_jobs(conn, cid, slug):
-            return "busy"
-        if conn.execute("SELECT 1 FROM campaigns WHERE slug = ? AND id <> ?",
-                        (new_slug, cid)).fetchone():
-            return "slug_taken"
-        if taken_by_campaign(conn, new_folder, exclude_id=cid):
-            return "taken"
-        reserved = {_fold(journal_name(new_folder)[:-len(".md")]),
-                    _fold(combined_summary_name(new_folder)[:-len(".md")])}
-        if any(_fold(s[0]) in reserved for s in conn.execute(
-                "SELECT stem FROM transcripts WHERE campaign_id = ?", (cid,))):
-            return "reserved"
-        if r["root_path"]:
-            # A campaign root: no directory moves, so the name commits now.
-            cur = conn.execute(
-                "UPDATE campaigns SET display_name = ?, slug = ?, folder = ? "
-                "WHERE id = ? AND folder_pending IS NULL AND root_move_pending = 0 "
-                "AND root_path IS NOT NULL",
-                (display, new_slug, new_folder, cid),
-            )
-            return "renamed" if cur.rowcount == 1 else "retry"
-        pending_folder = (new_folder if claimed and new_folder != r["folder"]
-                          else None)
-        if claimed:
-            cur = conn.execute(
-                "UPDATE campaigns SET display_name = ?, slug = ?, folder_pending = ? "
-                "WHERE id = ? AND folder_pending IS NULL AND folder_claimed = 1",
-                (display, new_slug, pending_folder, cid),
-            )
-        else:
-            cur = conn.execute(
-                "UPDATE campaigns SET display_name = ?, slug = ?, folder = ? "
-                "WHERE id = ? AND folder_pending IS NULL AND folder_claimed = 0",
-                (display, new_slug, new_folder, cid),
-            )
-        if cur.rowcount == 0:
-            return "retry"
-        return "pending" if pending_folder is not None else "renamed"
-
-
 def finish_folder_rename(campaign_id: int, *, without_folder: bool = False,
                          data_dir: Optional[Path] = None,
                          output_dir: Optional[Path] = None) -> bool:
@@ -733,7 +375,7 @@ def finish_folder_rename(campaign_id: int, *, without_folder: bool = False,
     if not output.is_dir():
         return False  # an unmounted drive must never commit the swap
 
-    with _LOCATION_LOCK:
+    with LOCATION_LOCK:
         old_dir, new_dir = output / old, output / new
         renamed_here = False
         if not old_dir.exists() and not new_dir.exists():
@@ -972,32 +614,6 @@ def _rename_digests(campaign_id: int, output: Path, old_folder: str, new_folder:
             continue
         file_registry.move(row, row.path.parent / target_name,
                            data_dir=data_dir, output_dir=output)
-
-
-def finish_pending_renames(data_dir: Optional[Path] = None) -> None:
-    """Finish every campaign's pending folder rename. Never raises, never loops.
-
-    Startup calls this before reconcile. A rename that can't finish (a locked
-    folder, an absent output root, a job) logs and stays pending for Needs
-    attention; the next startup or Retry finishes it. A pending campaign root
-    move is finished or rolled back here too
-    (``campaign_roots.finish_pending_root_moves``).
-    """
-    from .campaign_roots import finish_pending_root_moves
-
-    try:
-        with db.connection(data_dir) as conn:
-            ids = [r[0] for r in conn.execute(
-                "SELECT id FROM campaigns WHERE folder_pending IS NOT NULL ORDER BY id")]
-    except sqlite3.Error:
-        log.warning("Could not list campaigns with a pending rename", exc_info=True)
-        return
-    for campaign_id in ids:
-        try:
-            finish_folder_rename(campaign_id, data_dir=data_dir)
-        except Exception:
-            log.exception("Could not finish the folder rename for campaign %s", campaign_id)
-    finish_pending_root_moves(data_dir)
 
 
 def claim_folder(campaign_id: int, conn: Optional[sqlite3.Connection] = None, *,

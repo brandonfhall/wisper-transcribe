@@ -1054,7 +1054,8 @@ def test_assign_campaign_form_slug_is_guarded(client, payload, tmp_path, monkeyp
 def test_recording_session_name_never_leaves_the_output_folder(tmp_path, name):
     import os
 
-    from wisper_transcribe.transcript_store import safe_path, stem_from_title
+    from wisper_transcribe.transcript_locations import safe_path
+    from wisper_transcribe.transcript_store import stem_from_title
 
     stem = stem_from_title(name)
     if stem is None:

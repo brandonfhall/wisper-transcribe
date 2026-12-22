@@ -40,7 +40,7 @@ def search(query: str, campaign: Optional[str], speaker: Optional[str], kind: Op
     search index are indexed first.
     """
     from .. import search_index
-    from ..transcript_store import reconcile
+    from ..transcript_reconcile import reconcile
 
     reconcile()  # registers new files and marks edited ones for reindexing
     indexed, total = search_index.progress()

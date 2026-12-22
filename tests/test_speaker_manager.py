@@ -1200,7 +1200,7 @@ def _named_transcript(stem: str, names: dict[str, str]) -> Path:
 
 
 def test_profile_activity_counts_transcripts_naming_the_speaker():
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_reconcile
     from wisper_transcribe.speaker_manager import profile_activity
 
     from ._seed import seed_profile
@@ -1212,7 +1212,7 @@ def test_profile_activity_counts_transcripts_naming_the_speaker():
     _named_transcript("s2", {"SPEAKER_00": "Alice"})
     gone = _named_transcript("s3", {"SPEAKER_00": "Bob"})
     gone.unlink()
-    transcript_store.reconcile()  # s3's .md is missing: it no longer counts
+    transcript_reconcile.reconcile()  # s3's .md is missing: it no longer counts
 
     activity = profile_activity()
     assert activity["alice"][0] == 2  # two labels in s1 count once

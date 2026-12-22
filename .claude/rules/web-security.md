@@ -17,9 +17,9 @@ Use the two-layer pattern for any URL parameter or form field used in a file pat
 
 The `startswith` check must directly guard the value passed to the filesystem call: return early when it fails, then use that same variable. A check that only sets a flag (`found = True; break` in a loop) is not recognised.
 
-For a transcript or its companions in the output root, use `transcript_store.safe_path(stem, suffix)`. It applies the same two layers and also finds a file whose name is stored NFD on disk (`existing_form()`). `safe_path` is for building a path inside a directory that is already known (a transcript's own folder).
+For a transcript or its companions in the output root, use `transcript_locations.safe_path(stem, suffix)`. It applies the same two layers and also finds a file whose name is stored NFD on disk (`existing_form()`). `safe_path` is for building a path inside a directory that is already known (a transcript's own folder).
 
-Transcript routes take a database **id** (`{transcript_id:int}`), not a name, and resolve every path from the database (`transcript_store.locate`). No transcript route builds a path from user input.
+Transcript routes take a database **id** (`{transcript_id:int}`), not a name, and resolve every path from the database (`transcript_locations.locate`). No transcript route builds a path from user input.
 
 ## User input in redirect URLs (CWE-601 Open Redirect)
 Use `_validate_job_id()` (defined in `transcribe.py`) for every job ID that appears in a `RedirectResponse` or `Location` header. For other ID types, apply the same two-layer pattern:

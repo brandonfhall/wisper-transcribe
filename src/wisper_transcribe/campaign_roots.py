@@ -1,7 +1,7 @@
 """Setting a campaign's root: where its folder lives outside the output root.
 
 A campaign's folder is ``<output root>/<folder>`` until a root is set; then it
-is ``<root_path>/<subfolder>`` (see ``campaign_folders.folder_path``). Setting,
+is ``<root_path>/<subfolder>`` (see ``campaign_paths.folder_path``). Setting,
 changing, or clearing the root moves the campaign's files: every file of the
 campaign and of its sessions that is in the campaign's current folder, plus
 its sessions' audio (kept in the data dir for a campaign root, beside the
@@ -34,10 +34,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import db, file_registry
-from .campaign_folders import (
-    _LOCATION_LOCK, folder_name, folder_path, holds_only_wisper, is_reserved,
-    rmdir_if_empty,
-)
+from .campaign_paths import LOCATION_LOCK, folder_name, folder_path, holds_only_wisper, is_reserved
+from .campaign_folders import rmdir_if_empty
 from .config import get_output_root
 
 log = logging.getLogger(__name__)
@@ -213,7 +211,7 @@ def set_root(slug: str, root: Optional[str], subfolder: Optional[str] = None, *,
              output_dir: Optional[Path] = None) -> RootMove:
     """Give campaign ``slug`` a root (``root`` None: back to the output root)
     and move its files there. Raises ``KeyError`` for an unknown campaign."""
-    from .campaign_folders import root_available
+    from .campaign_paths import root_available
     from .job_history import active_jobs
 
     data = db._data_dir(data_dir)
@@ -269,7 +267,7 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
     """Steps 2-4 for a campaign whose root move is pending."""
     from .job_history import active_jobs
 
-    with _LOCATION_LOCK:
+    with LOCATION_LOCK:
         with db.connection(data_dir) as conn:
             c = _campaign(conn, campaign_id)
             if not c["root_move_pending"]:

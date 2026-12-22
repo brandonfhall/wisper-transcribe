@@ -118,7 +118,7 @@ def campaigns_delete(slug: str, yes: bool, delete_transcripts: bool):
 def campaigns_rename(slug: str, new_name: str):
     """Rename a campaign: its display name, slug, folder, and journal file."""
     from ..campaign_manager import _validate_campaign_slug, load_campaigns
-    from ..campaign_folders import rename_campaign
+    from ..campaign_rename import rename_campaign
 
     safe = _validate_campaign_slug(slug)
     if safe is None:
@@ -165,8 +165,8 @@ def campaigns_set_folder(slug: str, path: Optional[str], subfolder: Optional[str
         raise click.UsageError("Give a PATH, or --clear (not both).")
     if clear and subfolder is not None:
         raise click.UsageError("--subfolder needs a PATH.")
-    from .. import campaign_folders
-    campaign_folders.finish_pending_renames()
+    from .. import campaign_rename
+    campaign_rename.finish_pending_renames()
     try:
         outcome = set_root(safe, None if clear else path, subfolder)
     except KeyError:
@@ -470,7 +470,7 @@ def campaigns_journal(slug: str, session: Optional[str], fold_all: bool,
                         f"session(s), overwriting their summaries, and regenerate the journal "
                         f"from scratch? This is {calls} LLM calls.")
         else:
-            from ..transcript_store import find_by_stem
+            from ..transcript_locations import find_by_stem
             campaign_id = load_campaigns()[safe].id
             unsummarized = sum(
                 1 for st in stems

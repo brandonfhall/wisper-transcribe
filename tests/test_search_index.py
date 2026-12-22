@@ -9,7 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from wisper_transcribe import db, search_index as si, transcript_store as ts
+from wisper_transcribe import (
+    db,
+    search_index as si,
+    transcript_locations,
+    transcript_moves,
+    transcript_reconcile,
+    transcript_store as ts,
+)
 from wisper_transcribe.campaign_manager import create_campaign
 from wisper_transcribe.path_utils import get_output_dir
 
@@ -155,7 +162,7 @@ def test_register_job_indexes_transcript_and_summary(out):
 
 def test_register_from_reconcile_leaves_indexing_to_backfill(out):
     _write(out, "s1")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert _indexed("s1") == set()
     assert si.progress() == (0, 1)
     assert si.run_backfill() == 1
@@ -192,7 +199,7 @@ def test_undecodable_file_is_indexed_once(out):
 
 def test_unreadable_file_is_indexed_empty(out, monkeypatch):
     _write(out, "s1")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     real = Path.read_text
 
     def locked(self, *a, **k):
@@ -208,7 +215,7 @@ def test_unreadable_file_is_indexed_empty(out, monkeypatch):
 def test_delete_cascades_to_fts(out):
     _add(out, "s1", summary=SUMMARY)
     _add(out, "s2")
-    ts.delete_transcript(ts.locate_path(out / "s1.md").id)
+    ts.delete_transcript(transcript_locations.locate_path(out / "s1.md").id)
     with db.connection() as conn:
         tid2 = conn.execute("SELECT id FROM transcripts WHERE stem = 's2'").fetchone()[0]
         owners = {r[0] for r in conn.execute("SELECT transcript_id FROM search_blocks")}
@@ -236,13 +243,13 @@ def test_rebuild_drops_and_rebuilds(out):
 
 
 def test_relink_reindexes_new_file(out):
-    tid = ts.locate_path(_add(out, "old")).id
+    tid = transcript_locations.locate_path(_add(out, "old")).id
     create_campaign("Curse")
     _seed.move_to_campaign("old", "curse")
     (out / "old.md").unlink()
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     new_md = _write(out, "new", TRANSCRIPT.replace("Strahd", "Rahadin"))
-    ts.relink(tid, new_md)
+    transcript_moves.relink(tid, new_md)
     assert _indexed("new") == {"transcript"}
     assert _fts_hits("strahd") == [] and _fts_hits("rahadin")
 
@@ -254,7 +261,7 @@ def test_relink_reindexes_new_file(out):
 def test_reconcile_marks_changed_file_stale_and_backfill_reindexes(out):
     md = _add(out, "s1")
     _bump(md, TRANSCRIPT.replace("Strahd", "Ireena"))
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert _indexed("s1") == set()
     assert _fts_hits("strahd") == []  # stale blocks went with the state row
     si.run_backfill()
@@ -288,18 +295,18 @@ def test_unchanged_files_stay_indexed(out):
 def test_missing_transcript_keeps_index_but_is_not_searched(out):
     md = _add(out, "s1")
     md.rename(out.parent / "away.md")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert _indexed("s1") == {"transcript"}
     assert si.search("strahd").groups == []
     (out.parent / "away.md").rename(md)
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert _stems(si.search("strahd")) == ["s1"]
 
 
 def test_backfill_resumes_after_interruption(out):
     for i in range(3):
         _write(out, f"s{i}")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     stop = threading.Event()
 
     def report(done, todo):
@@ -314,7 +321,7 @@ def test_backfill_resumes_after_interruption(out):
 def test_worker_indexes_in_background(out, monkeypatch):
     monkeypatch.setattr(si, "AUTOSTART_WORKER", True)
     _write(out, "s1")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     si.start_worker()
     try:
         for _ in range(200):
@@ -466,16 +473,16 @@ def test_title_matches_follow_filters(out):
 
 def test_title_index_follows_register_rename_and_delete(out):
     md = _add(out, "Old name")
-    old_id = ts.locate_path(md).id
+    old_id = transcript_locations.locate_path(md).id
     assert _stems(si.search("old")) == ["Old name"]
     md.rename(out / "New name.md")
     os.utime(out / "New name.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-    ts.reconcile(out)                                 # Old name missing, New name registered
-    ts.delete_transcript(ts.locate_path(out / "New name.md").id)  # drop the new row so relink can take it
+    transcript_reconcile.reconcile(out)                                 # Old name missing, New name registered
+    ts.delete_transcript(transcript_locations.locate_path(out / "New name.md").id)  # drop the new row so relink can take it
     (out / "New name.md").write_text(TRANSCRIPT, encoding="utf-8")
-    ts.relink(old_id, out / "New name.md")            # UPDATE transcripts SET stem
+    transcript_moves.relink(old_id, out / "New name.md")            # UPDATE transcripts SET stem
     assert si.search("old").groups == [] and _stems(si.search("new")) == ["New name"]
-    ts.delete_transcript(ts.locate_path(out / "New name.md").id)
+    ts.delete_transcript(transcript_locations.locate_path(out / "New name.md").id)
     assert si.search("new").groups == []
     with db.connection() as conn:
         conn.execute("INSERT INTO transcript_titles (transcript_titles, rank) VALUES ('integrity-check', 1)")
@@ -484,7 +491,7 @@ def test_title_index_follows_register_rename_and_delete(out):
 def test_missing_transcript_title_is_not_searched(out):
     md = _add(out, "Cumstone")
     md.unlink()
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert si.search("cumstone").groups == []
 
 
@@ -527,7 +534,8 @@ def test_changed_file_shows_reindexing_state(out):
 _ATOMIC_WRITE_ALLOWED = {
     ("journal.py", "pending_file"),        # campaign journal
     ("campaign_digest.py", "target"),      # combined summary / recap
-    ("cli/llm_cmds.py", "backup"),                  # <stem>.md.bak before refine
+    ("cli/llm_cmds.py", "backup"),         # <stem>.md.bak before refine
+    ("transcript_sidecar.py", "sidecar"),  # segments; not searchable text
     ("web/jobs.py", "backup"),
     ("web/jobs.py", "text_path"),          # speaker excerpt .txt
     ("legacy_import.py", "path"),          # slimmed _diar.json sidecar
@@ -539,7 +547,7 @@ def test_transcript_writes_reindex():
     calls = set()
     for path in SRC.rglob("*.py"):
         rel = path.relative_to(SRC).as_posix()
-        if rel == "transcript_store.py":
+        if rel in ("transcript_store.py", "atomic_files.py"):  # the savers and the definition
             continue
         for m in re.finditer(r"\batomic_write_text\(\s*([\w.]+)", path.read_text(encoding="utf-8")):
             calls.add((rel, m.group(1)))
@@ -582,7 +590,7 @@ def client():
 
 def test_edit_page_save_reindexes(out, client):
     md = _add(out, "s1")
-    tid = ts.locate_path(md).id
+    tid = transcript_locations.locate_path(md).id
     r = client.post(f"/transcripts/{tid}/edit", data={"speaker_1": "Zanthor"}, follow_redirects=False)
     assert r.status_code == 303
     assert si.search("fight", speaker="Zanthor").groups
@@ -590,7 +598,7 @@ def test_edit_page_save_reindexes(out, client):
 
 def test_fix_speaker_reindexes(out, client):
     md = _add(out, "s1")
-    tid = ts.locate_path(md).id
+    tid = transcript_locations.locate_path(md).id
     client.post(f"/transcripts/{tid}/fix-speaker", data={"old_name": "Bob", "new_name": "Rudolph"})
     assert si.speakers() == ["Alice", "Rudolph"]
 

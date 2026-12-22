@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from wisper_transcribe import campaign_folders, journal
+from wisper_transcribe import campaign_folders, journal, journal_files
 from wisper_transcribe.campaign_manager import (
     create_campaign,
     load_campaigns,
@@ -89,17 +89,17 @@ def test_render_parse_roundtrip():
     rendered = journal.render_journal(
         "my-game", "## Story So Far\n\nStuff.", "ollama", "llama3.1:8b"
     )
-    meta, body = journal.parse_journal(rendered)
+    meta, body = journal_files.parse_journal(rendered)
     assert meta["type"] == "campaign-journal"
     assert meta["campaign"] == "my-game"
     assert "journaled_sessions" not in meta  # lives in the database now
     assert body == "## Story So Far\n\nStuff."
     exported = journal.render_journal("my-game", "x", "ollama", "m", journaled_sessions=["s1"])
-    assert journal.parse_journal(exported)[0]["journaled_sessions"] == ["s1"]
+    assert journal_files.parse_journal(exported)[0]["journaled_sessions"] == ["s1"]
 
 
 def test_parse_journal_no_frontmatter():
-    meta, body = journal.parse_journal("just a body, no frontmatter")
+    meta, body = journal_files.parse_journal("just a body, no frontmatter")
     assert meta == {}
     assert body == "just a body, no frontmatter"
 
@@ -151,7 +151,7 @@ def test_update_journal_first_fold_writes_file(tmp_path, out_dir):
     assert result.folded == "s1"
     assert result.journaled_sessions == ["s1"]
     assert result.path.exists()
-    meta, body = journal.parse_journal(result.path.read_text(encoding="utf-8"))
+    meta, body = journal_files.parse_journal(result.path.read_text(encoding="utf-8"))
     assert "journaled_sessions" not in meta
     assert journal.journaled_stems("my-game", data_dir=tmp_path) == ["s1"]
     assert "The party met." in body
@@ -226,7 +226,7 @@ def test_update_journal_strips_code_fence(tmp_path, out_dir):
     client = FakeClient(body="```markdown\n## Story So Far\n\nFenced.\n```")
 
     result = journal.update_journal("my-game", client, {}, data_dir=tmp_path)
-    _, body = journal.parse_journal(result.path.read_text(encoding="utf-8"))
+    _, body = journal_files.parse_journal(result.path.read_text(encoding="utf-8"))
     assert body.startswith("## Story So Far")
     assert "```" not in body
 
@@ -569,7 +569,7 @@ def test_cli_export_includes_journaled_sessions(tmp_path, out_dir, monkeypatch):
     journal.update_journal("my-game", FakeClient(), {}, session_stem="s1")
     result = CliRunner().invoke(cli.main, ["campaigns", "journal", "my-game", "--export"])
     assert result.exit_code == 0, result.output
-    assert journal.parse_journal(result.output)[0]["journaled_sessions"] == ["s1"]
+    assert journal_files.parse_journal(result.output)[0]["journaled_sessions"] == ["s1"]
 
     dest = tmp_path / "exported.md"
     result = CliRunner().invoke(cli.main, ["campaigns", "journal", "my-game", "--export", "-o", str(dest)])
@@ -807,13 +807,13 @@ def _folded_game(tmp_path, out_dir, stems=("s1", "s2")):
 def test_fold_records_hash_of_written_file(tmp_path, out_dir):
     jpath = _folded_game(tmp_path, out_dir, ("s1",))
     assert _campaign_row(tmp_path)["journal_sha256"] == hashlib.sha256(jpath.read_bytes()).hexdigest()
-    assert not journal._pending_path(jpath).exists()
+    assert not journal_files._pending_path(jpath).exists()
 
 
 def test_committed_but_unmoved_fold_is_finished_on_next_read(tmp_path, out_dir):
     """Crash between the commit and os.replace: the pending file's hash matches."""
     jpath = _folded_game(tmp_path, out_dir, ("s1",))
-    pending = journal._pending_path(jpath)
+    pending = journal_files._pending_path(jpath)
     pending.write_text("---\ntype: campaign-journal\n---\n\nNewer body\n", encoding="utf-8")
     with db.transaction(tmp_path) as conn:
         conn.execute("UPDATE campaigns SET journal_sha256 = ?",
@@ -829,7 +829,7 @@ def test_uncommitted_pending_file_is_discarded(tmp_path, out_dir):
     """Crash before the commit: the pending file's hash doesn't match."""
     jpath = _folded_game(tmp_path, out_dir, ("s1",))
     before = jpath.read_text(encoding="utf-8")
-    pending = journal._pending_path(jpath)
+    pending = journal_files._pending_path(jpath)
     pending.write_text("never committed", encoding="utf-8")
 
     journal.sync_journal("my-game", data_dir=tmp_path)
@@ -870,12 +870,12 @@ def test_fold_aborts_if_journal_changed_during_llm_call(tmp_path, out_dir):
     with pytest.raises(RuntimeError, match="changed while"):
         journal.update_journal("my-game", RacingClient(), {}, session_stem="s2", data_dir=tmp_path)
     assert journal.journaled_stems("my-game", data_dir=tmp_path) == ["s1"]
-    assert not journal._pending_path(jpath).exists()
+    assert not journal_files._pending_path(jpath).exists()
 
 
 def test_export_adds_journaled_sessions(tmp_path, out_dir):
     _folded_game(tmp_path, out_dir)
-    meta, body = journal.parse_journal(journal.export_journal("my-game", data_dir=tmp_path))
+    meta, body = journal_files.parse_journal(journal.export_journal("my-game", data_dir=tmp_path))
     assert meta["journaled_sessions"] == ["s1", "s2"]
     assert "It happened." in body
 
@@ -1000,7 +1000,7 @@ def _legacy_campaign(tmp_path, folded=("s1", "s2"), text=LEGACY_TEXT):
     _seed.seed_campaign("My Game", "my-game", data_dir=tmp_path)  # unclaimed
     for stem in folded:
         _seed.seed_transcript(stem, campaign="my-game", write_md=True, data_dir=tmp_path)
-    legacy = journal.legacy_journal_path("my-game", tmp_path)
+    legacy = journal_files.legacy_journal_path("my-game", tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy.write_text(text, encoding="utf-8")
     sha = hashlib.sha256(legacy.read_bytes()).hexdigest()

@@ -207,7 +207,7 @@ def test_campaign_comes_from_the_transcripts_current_campaign():
 def test_campaign_rename_drops_a_params_only_jobs_link():
     """A job whose only campaign link is the slug in params_json loses it after
     the campaign is renamed: the stored slug no longer resolves."""
-    from wisper_transcribe.campaign_folders import rename_campaign
+    from wisper_transcribe.campaign_rename import rename_campaign
     from wisper_transcribe.campaign_manager import create_campaign
 
     create_campaign("Game")

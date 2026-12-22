@@ -69,7 +69,7 @@ def _subject_ids(conn, job: Any) -> tuple[Optional[int], Optional[int], Optional
 
     Links only to rows that exist; a job never creates them.
     """
-    from .transcript_store import locate_path
+    from .transcript_locations import locate_path
 
     transcript_id = campaign_id = recording_id = None
     job_type = getattr(job, "job_type", "")

@@ -2,7 +2,7 @@
 
 Each web transcript stores one embedding per raw label and where each
 display name came from (``auto`` or ``manual``) in ``transcript_speakers``,
-read and written as the sidecar-shaped dict by ``transcript_store``. ``relabel_campaign()``
+read and written as the sidecar-shaped dict by ``transcript_sidecar``. ``relabel_campaign()``
 re-matches every auto-named label in a campaign against the roster, and gives
 unknown voices that recur across sessions one shared ``Recurring Speaker N``
 name. Naming a person once (and enrolling them) then propagates to every
@@ -128,7 +128,7 @@ def _cluster_unknowns(
 
 
 def _load_sidecar(md_path: Path) -> Optional[dict]:
-    from .transcript_store import read_sidecar
+    from .transcript_sidecar import read_sidecar
     return read_sidecar(md_path)
 
 
@@ -178,7 +178,7 @@ def relabel_campaign(
     from .campaign_manager import get_campaign_profile_keys, get_transcripts_for_campaign, load_campaigns
     from .models import DiarizationSegment
     from .speaker_manager import assign_labels, load_profiles
-    from .transcript_store import find_by_stem
+    from .transcript_locations import find_by_stem
     from .web.enroll_shared import apply_renames, resolve_current_names
 
     def _say(msg: str) -> None:
@@ -225,7 +225,7 @@ def relabel_campaign(
             embeddings = _backfill_embeddings(diar, segments, device)
             if embeddings is not None and not dry_run:
                 diar.update(embeddings_to_sidecar(embeddings))
-                from .transcript_store import set_speaker_embeddings
+                from .transcript_sidecar import set_speaker_embeddings
                 set_speaker_embeddings(md_path, embeddings, EMBEDDING_SPACE)
         if embeddings is None:
             item.skipped = "no stored voice data and the source audio is gone"

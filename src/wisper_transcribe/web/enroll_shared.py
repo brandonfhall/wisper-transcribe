@@ -75,9 +75,9 @@ def find_excerpt_clip(out_dir: Path, stem: str, candidates: list[str]) -> Option
 
 
 def _load_diar_sidecar(md_path: Path) -> Optional[dict]:
-    """The transcript's diarization data (``transcript_store.read_sidecar``),
+    """The transcript's diarization data (``transcript_sidecar.read_sidecar``),
     or None if it has no sidecar or it's corrupt."""
-    from wisper_transcribe.transcript_store import read_sidecar
+    from wisper_transcribe.transcript_sidecar import read_sidecar
 
     try:
         return read_sidecar(md_path)
@@ -377,7 +377,7 @@ def apply_renames(
         # The .md is rewritten first (above), then the speaker rows. A crash
         # in between leaves the rows stale; interval matching repairs that.
         try:
-            from wisper_transcribe.transcript_store import set_speaker_names
+            from wisper_transcribe.transcript_sidecar import set_speaker_names
             set_speaker_names(md_path, updated_map, sources)
         except Exception:
             log.warning("Could not record speaker names for %s", md_path.name, exc_info=True)

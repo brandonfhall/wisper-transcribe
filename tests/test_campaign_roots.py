@@ -13,11 +13,23 @@ from pathlib import Path
 
 import pytest
 
-from . import _seed
-from wisper_transcribe import campaign_folders as cf
-from wisper_transcribe import db, file_registry, journal
-from wisper_transcribe import transcript_store as ts
+from wisper_transcribe import (
+    campaign_folders as cf,
+    campaign_paths,
+    campaign_rename,
+    db,
+    file_registry,
+    journal,
+    transcript_attention,
+    transcript_locations,
+    transcript_moves,
+    transcript_reconcile,
+    transcript_sidecar,
+    transcript_store as ts,
+)
 from wisper_transcribe.config import get_output_root
+
+from . import _seed
 
 
 def _files(tid: int) -> Path:
@@ -72,7 +84,7 @@ def test_ensure_folder_makes_only_the_subfolder(vault, out):
 def test_ensure_folder_never_creates_an_absent_root(tmp_path):
     root = tmp_path / "unplugged"
     cid = _seed.seed_campaign("Offline", root_path=root)
-    with pytest.raises(cf.RootUnavailableError):
+    with pytest.raises(campaign_paths.RootUnavailableError):
         cf.ensure_folder(cid)
     assert not root.exists()
     assert not cf.is_claimed(cid)
@@ -81,12 +93,12 @@ def test_ensure_folder_never_creates_an_absent_root(tmp_path):
 def test_a_custom_subfolder(vault):
     cid = _campaign(vault, subfolder="Session logs")
     assert cf.ensure_folder(cid) == vault / "Session logs"
-    assert cf.campaign_dir(cid) == vault / "Session logs"
+    assert campaign_paths.campaign_dir(cid) == vault / "Session logs"
 
 
 def test_campaign_dir_without_a_root_is_under_the_output_root(out):
     cid = _seed.seed_campaign("Plain")
-    assert cf.campaign_dir(cid) == out / "Plain"
+    assert campaign_paths.campaign_dir(cid) == out / "Plain"
 
 
 def test_transcript_dirs_lists_the_external_folder_and_skips_an_offline_one(vault, tmp_path):
@@ -95,7 +107,7 @@ def test_transcript_dirs_lists_the_external_folder_and_skips_an_offline_one(vaul
     offline_root.mkdir()
     off = _seed.seed_campaign("Offline", root_path=offline_root, claimed=True)
     shutil.rmtree(offline_root)
-    dirs = dict((c, p) for p, c in ts.transcript_dirs())
+    dirs = dict((c, p) for p, c in campaign_paths.transcript_dirs())
     assert dirs[cid] == vault / "Transcripts"
     assert off not in dirs
 
@@ -104,8 +116,8 @@ def test_a_root_move_in_progress_is_not_scanned(vault):
     cid = _campaign(vault, claimed=True)
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET root_move_pending = 1 WHERE id = ?", (cid,))
-    assert cid not in {c for _p, c in ts.transcript_dirs()}
-    with pytest.raises(cf.FolderPendingError):
+    assert cid not in {c for _p, c in campaign_paths.transcript_dirs()}
+    with pytest.raises(campaign_paths.FolderPendingError):
         cf.ensure_folder(cid)
 
 
@@ -127,20 +139,20 @@ def test_a_session_in_the_external_folder_is_stored_under_the_campaign_root(vaul
     tid = ts.register(md, origin="job")
     assert tid is not None
     assert _files_rows(tid) == [("transcript", "campaign", f"{cid}/Session 1.md")]
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.campaign_id == cid
     assert loc.md == md
     assert loc.expected_dir == vault / "Transcripts"
     assert not loc.misplaced
-    assert ts.locate_path(md).id == tid
+    assert transcript_locations.locate_path(md).id == tid
 
 
 def test_reconcile_finds_a_new_session_in_the_external_folder(vault, out):
     cid = _campaign(vault, claimed=True)
     _write_session(vault / "Transcripts", "Session 2")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     tid = _seed.transcript_id("Session 2")
-    assert ts.locate(tid).campaign_id == cid
+    assert transcript_locations.locate(tid).campaign_id == cid
     # The hand-written note beside the subfolder never becomes a session.
     with pytest.raises(KeyError):
         _seed.transcript_id("My notes")
@@ -156,15 +168,15 @@ def test_an_offline_root_leaves_its_sessions_and_files_alone(vault, out):
     moved = vault.parent / "elsewhere"
     vault.rename(moved)  # the drive is unplugged
     try:
-        ts.reconcile(out)
+        transcript_reconcile.reconcile(out)
         report = file_registry.sync(out, scan_only=True)
         assert not report.missing
         with db.connection() as conn:
             assert conn.execute("SELECT missing_since FROM transcripts WHERE id = ?",
                                 (tid,)).fetchone()[0] is None
-        attention = ts.needs_attention(out, report=report)
+        attention = transcript_attention.needs_attention(out, report=report)
         assert not attention.missing_folders and not attention.folder_taken
-        assert ts.locate(tid).target_blocked
+        assert transcript_locations.locate(tid).target_blocked
     finally:
         moved.rename(vault)
     assert _files_rows(tid)[0] == ("transcript", "campaign", f"{cid}/Session 1.md")
@@ -173,7 +185,7 @@ def test_an_offline_root_leaves_its_sessions_and_files_alone(vault, out):
 def test_a_vanished_subfolder_under_a_present_root_is_missing(vault, out):
     cid = _campaign(vault, claimed=True)
     shutil.rmtree(vault / "Transcripts")
-    attention = ts.needs_attention(out)
+    attention = transcript_attention.needs_attention(out)
     assert [c for c, _n, _f in attention.missing_folders] == [cid]
     assert cf.recreate_folder(cid) == vault / "Transcripts"
     assert vault.is_dir()
@@ -197,7 +209,7 @@ def test_sync_registers_the_journal_in_the_external_folder(vault, out):
     row = file_registry.file_for(file_registry.Owner("campaign", cid), "journal")
     assert row is not None and row.root == "campaign" and row.path == path
     # A journal is never mistaken for a session.
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     with pytest.raises(KeyError):
         _seed.transcript_id("The Game Journal")
 
@@ -223,7 +235,7 @@ def test_audio_for_an_external_campaign_goes_in_the_data_dir(vault):
     ts.set_audio(md, target)
     assert ("audio", "data", f"transcript-files/{tid}/Session 1.flac") in _files_rows(tid)
     assert ts.audio_path(md) == target
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert not loc.misplaced  # the audio is apart from the .md by design
     assert not any(p.suffix == ".flac" for p in (vault / "Transcripts").iterdir())
 
@@ -259,12 +271,12 @@ def test_a_rename_keeps_the_directory_and_renames_the_documents(vault):
     old = vault / "Transcripts" / "The Game Journal.md"
     old.write_text("---\ntype: campaign-journal\n---\n\nbody\n", encoding="utf-8")
     _seed.seed_file(old, "journal", file_registry.Owner("campaign", cid))
-    outcome = cf.rename_campaign("the-game", "New Name")
+    outcome = campaign_rename.rename_campaign("the-game", "New Name")
     assert outcome.status == "renamed"
     assert (vault / "Transcripts").is_dir()
     assert not old.exists()
     assert (vault / "Transcripts" / "New Name Journal.md").is_file()
-    assert cf.campaign_dir(cid) == vault / "Transcripts"
+    assert campaign_paths.campaign_dir(cid) == vault / "Transcripts"
 
 
 def test_a_rename_is_refused_while_the_root_is_offline(vault):
@@ -272,7 +284,7 @@ def test_a_rename_is_refused_while_the_root_is_offline(vault):
     moved = vault.parent / "elsewhere"
     vault.rename(moved)
     try:
-        assert cf.rename_campaign("the-game", "New Name").status == "unavailable"
+        assert campaign_rename.rename_campaign("the-game", "New Name").status == "unavailable"
     finally:
         moved.rename(vault)
 
@@ -281,7 +293,7 @@ def test_a_rename_ignores_a_same_named_folder_in_the_output_root(vault, out):
     _campaign(vault, claimed=True)
     (out / "New Name").mkdir()
     (out / "New Name" / "theirs.txt").write_text("x", encoding="utf-8")
-    assert cf.rename_campaign("the-game", "New Name").status == "renamed"
+    assert campaign_rename.rename_campaign("the-game", "New Name").status == "renamed"
 
 
 def test_deleting_the_campaign_removes_only_an_empty_subfolder(vault):
@@ -451,11 +463,11 @@ def test_set_root_moves_the_campaign_into_the_vault(vault, out):
     rows = _files_rows(tid)
     assert ("transcript", "campaign", f"{cid}/Session 1.md") in rows
     assert ("audio", "data", f"transcript-files/{tid}/Session 1.flac") in rows
-    loc = ts.locate(tid)
+    loc = transcript_locations.locate(tid)
     assert loc.md == sub / "Session 1.md" and not loc.misplaced
     assert journal.journal_path("the-game") == sub / "The Game Journal.md"
-    ts.reconcile(out)
-    assert ts.locate(tid).campaign_id == cid and not ts.locate(tid).missing
+    transcript_reconcile.reconcile(out)
+    assert transcript_locations.locate(tid).campaign_id == cid and not transcript_locations.locate(tid).missing
     assert not file_registry.sync(out, scan_only=True).missing
 
 
@@ -472,7 +484,7 @@ def test_clear_moves_it_back_and_the_audio_beside_the_transcript(vault, out):
     assert vault.is_dir() and (vault / "My notes.md").is_file()
     assert not list(_audio_dir().glob("*"))
     assert ("audio", "output", "The Game/Session 1.flac") in _files_rows(tid)
-    assert cf.campaign_dir(cid) == home
+    assert campaign_paths.campaign_dir(cid) == home
 
 
 def test_a_move_between_two_roots_leaves_the_audio_in_place(vault, tmp_path):
@@ -485,8 +497,8 @@ def test_a_move_between_two_roots_leaves_the_audio_in_place(vault, tmp_path):
     assert (other / "Logs" / "Session 1.md").is_file()
     assert not (vault / "Transcripts").exists()
     assert (_files(tid) / "Session 1.flac").is_file()
-    assert cf.campaign_dir(cid) == other / "Logs"
-    assert ts.locate(tid).md == other / "Logs" / "Session 1.md"
+    assert campaign_paths.campaign_dir(cid) == other / "Logs"
+    assert transcript_locations.locate(tid).md == other / "Logs" / "Session 1.md"
 
 
 @pytest.mark.parametrize("where,code", [
@@ -557,7 +569,7 @@ def test_a_failed_copy_changes_nothing(vault, out, monkeypatch):
     assert cr.set_root("the-game", str(vault)).status == "failed"
     assert (out / "The Game" / "Session 1.md").is_file()
     assert not list((vault / "Transcripts").glob("*.md"))
-    assert ts.locate(tid).md == out / "The Game" / "Session 1.md"
+    assert transcript_locations.locate(tid).md == out / "The Game" / "Session 1.md"
     with db.connection() as conn:
         row = conn.execute("SELECT root_path, root_move_pending, root_path_pending "
                            "FROM campaigns WHERE id = ?", (cid,)).fetchone()
@@ -574,10 +586,10 @@ def test_a_move_left_pending_by_a_crash_finishes_at_startup(vault, out):
     with db.transaction() as conn:
         conn.execute("UPDATE campaigns SET root_move_pending = 1, root_path_pending = ?, "
                      "subfolder_pending = 'Transcripts' WHERE id = ?", (str(vault), cid))
-    assert cid not in {c for _p, c in ts.transcript_dirs()}
-    cf.finish_pending_renames()
-    assert cf.campaign_dir(cid) == vault / "Transcripts"
-    assert ts.locate(tid).md == vault / "Transcripts" / "Session 1.md"
+    assert cid not in {c for _p, c in campaign_paths.transcript_dirs()}
+    campaign_rename.finish_pending_renames()
+    assert campaign_paths.campaign_dir(cid) == vault / "Transcripts"
+    assert transcript_locations.locate(tid).md == vault / "Transcripts" / "Session 1.md"
     assert not (out / "The Game").exists()
 
 
@@ -588,9 +600,9 @@ def test_a_pending_move_to_a_vanished_root_rolls_back(vault, out, tmp_path):
         conn.execute("UPDATE campaigns SET root_move_pending = 1, root_path_pending = ?, "
                      "subfolder_pending = 'Transcripts' WHERE id = ?",
                      (str(tmp_path / "unplugged"), cid))
-    cf.finish_pending_renames()
-    assert cf.campaign_dir(cid) == out / "The Game"
-    assert ts.locate(tid).md == out / "The Game" / "Session 1.md"
+    campaign_rename.finish_pending_renames()
+    assert campaign_paths.campaign_dir(cid) == out / "The Game"
+    assert transcript_locations.locate(tid).md == out / "The Game" / "Session 1.md"
     assert not (tmp_path / "unplugged").exists()
 
 
@@ -601,20 +613,20 @@ def test_a_pending_move_to_a_vanished_root_rolls_back(vault, out, tmp_path):
 def test_move_file_copies_verifies_and_deletes_across_devices(tmp_path, monkeypatch):
     import errno
 
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import atomic_files
 
     src = tmp_path / "a.md"
     src.write_text("hello", encoding="utf-8")
     dst = tmp_path / "b" / "a.md"
     dst.parent.mkdir()
-    real = transcript_store._replace
+    real = atomic_files.replace_file
 
     def refuse_rename(a, b):
         if Path(a) == src:
             raise OSError(errno.EXDEV, "Invalid cross-device link")
         return real(a, b)
 
-    monkeypatch.setattr(transcript_store, "_replace", refuse_rename)
+    monkeypatch.setattr(atomic_files, "replace_file", refuse_rename)
     assert file_registry.move_file(src, dst)
     assert dst.read_text(encoding="utf-8") == "hello"
     assert not src.exists()
@@ -641,29 +653,29 @@ def test_a_copy_that_does_not_verify_leaves_the_original(tmp_path, monkeypatch):
 def test_moving_a_session_into_a_vault_campaign_sends_its_audio_to_the_data_dir(vault, out):
     _campaign(vault, claimed=True)
     tid = _session(out, "Session 1")
-    outcome = ts.move_transcript(tid, "the-game")
+    outcome = transcript_moves.move_transcript(tid, "the-game")
     assert outcome.status == "moved", outcome
     sub = vault / "Transcripts"
     assert sorted(p.name for p in sub.iterdir()) == ["Session 1.md", "Session 1.summary.md"]
     assert (_files(tid) / "Session 1.flac").is_file()
     assert not (out / "Session 1.flac").exists()
-    assert not ts.locate(tid).misplaced
+    assert not transcript_locations.locate(tid).misplaced
 
 
 def test_moving_a_session_out_of_a_vault_campaign_brings_its_audio_back(vault, out):
     _campaign(vault, claimed=True)
     tid = _session(vault / "Transcripts", "Session 1")
-    outcome = ts.move_transcript(tid, None)
+    outcome = transcript_moves.move_transcript(tid, None)
     assert outcome.status == "moved", outcome
     assert (out / "Session 1.flac").read_bytes() == b"fLaCSession 1"
     assert not list(_audio_dir().glob("*"))
-    assert not ts.locate(tid).misplaced
+    assert not transcript_locations.locate(tid).misplaced
 
 
 def test_renaming_a_session_in_a_vault_campaign_renames_its_companions(vault):
     _campaign(vault, claimed=True)
     tid = _session(vault / "Transcripts", "Session 1")
-    outcome = ts.rename_transcript(tid, "Opening night")
+    outcome = transcript_moves.rename_transcript(tid, "Opening night")
     assert outcome.status == "moved", outcome
     sub = vault / "Transcripts"
     assert sorted(p.name for p in sub.iterdir()) == ["Opening night.md",
@@ -678,11 +690,11 @@ def test_audio_left_in_a_vault_folder_is_misplaced_and_moved_home(vault):
     stray = vault / "Transcripts" / "Session 1.flac"
     stray.write_bytes(b"fLaC")
     _seed.seed_file(stray, "audio", file_registry.Owner("transcript", tid))
-    assert ts.locate(tid).misplaced
-    assert ts.move_files_home(tid).status == "moved"
+    assert transcript_locations.locate(tid).misplaced
+    assert transcript_moves.move_files_home(tid).status == "moved"
     assert not stray.exists()
     assert (_files(tid) / "Session 1.flac").is_file()
-    assert not ts.locate(tid).misplaced
+    assert not transcript_locations.locate(tid).misplaced
     assert cid
 
 
@@ -701,10 +713,10 @@ def test_cli_set_folder_and_clear(vault, out):
     result = runner.invoke(main, ["campaigns", "set-folder", "the-game", str(vault)])
     assert result.exit_code == 0, result.output
     assert "Transcripts" in result.output
-    assert cf.campaign_dir(cid) == vault / "Transcripts"
+    assert campaign_paths.campaign_dir(cid) == vault / "Transcripts"
     result = runner.invoke(main, ["campaigns", "set-folder", "the-game", "--clear"])
     assert result.exit_code == 0, result.output
-    assert cf.campaign_dir(cid) == out / "The Game"
+    assert campaign_paths.campaign_dir(cid) == out / "The Game"
 
 
 def test_cli_set_folder_reports_a_refusal(out, tmp_path):
@@ -794,14 +806,14 @@ def test_picker_browses_and_moves_the_campaign(tmp_path, out):
     assert resp.status_code == 303
     assert resp.headers["location"] == "/campaigns/the-game?folder=moved"
     target = allowed / "TTRPG" / "Draw Steel" / "The Game" / "Transcripts"
-    assert cf.campaign_dir(cid) == target
-    assert ts.locate(tid).md == target / "Session 1.md"
+    assert campaign_paths.campaign_dir(cid) == target
+    assert transcript_locations.locate(tid).md == target / "Session 1.md"
     assert "Transcripts" in client.get("/campaigns/the-game").text
 
     resp = client.post("/campaigns/the-game/folder", data={"clear": "1"},
                        follow_redirects=False)
     assert resp.headers["location"] == "/campaigns/the-game?folder=moved"
-    assert cf.campaign_dir(cid) == out / "The Game"
+    assert campaign_paths.campaign_dir(cid) == out / "The Game"
 
 
 def test_picker_reports_a_refused_move(tmp_path):
@@ -878,7 +890,7 @@ def test_companion_dir_for_a_vault_transcript_is_in_the_data_dir(vault, out):
     assert ts.companion_dir_for(md) == _files(tid)
     assert ts.companion_target(md, "_diar.json") == _files(tid) / "Session 1_diar.json"
     assert clip_dir(md) == _files(tid)
-    assert ts.locate(tid).companion_dir == _files(tid)
+    assert transcript_locations.locate(tid).companion_dir == _files(tid)
     backup = ts.backup_target(md)
     assert backup == _files(tid) / "Session 1.md.bak" and backup.parent.is_dir()
     plain = _write_session(out, "Plain")
@@ -892,12 +904,12 @@ def test_write_and_read_sidecar_for_a_vault_transcript(vault):
     md = _write_session(vault / "Transcripts", "Session 1")
     tid = ts.register(md, origin="job")
     segments = [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}]
-    ts.write_sidecar(md, {"diarization_segments": segments,
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": segments,
                           "speaker_map": {"SPEAKER_00": "Alice"}})
     assert (_files(tid) / "Session 1_diar.json").is_file()
     assert not (vault / "Transcripts" / "Session 1_diar.json").exists()
     assert ("sidecar", "data", f"transcript-files/{tid}/Session 1_diar.json") in _files_rows(tid)
-    diar = ts.read_sidecar(md)
+    diar = transcript_sidecar.read_sidecar(md)
     assert diar["diarization_segments"] == segments
     assert diar["speaker_map"] == {"SPEAKER_00": "Alice"}
 
@@ -951,29 +963,29 @@ def test_set_root_moves_every_non_markdown_file_to_the_data_dir_and_back(vault, 
         "Session 1.md", "Session 1.summary.md"]
     assert sorted(p.name for p in _files(tid).iterdir()) == sorted(
         _names("Session 1") + ["Session 1.flac"])
-    assert not ts.locate(tid).misplaced
+    assert not transcript_locations.locate(tid).misplaced
     assert not file_registry.sync(out, scan_only=True).missing
 
     assert cr.set_root("the-game", None).status == "moved"
     assert sorted(p.name for p in (out / "The Game").iterdir()) == sorted(
         _names("Session 1") + ["Session 1.flac", "Session 1.md", "Session 1.summary.md"])
     assert not _files(tid).exists()
-    assert cf.campaign_dir(cid) == out / "The Game"
+    assert campaign_paths.campaign_dir(cid) == out / "The Game"
 
 
 def test_moving_and_renaming_a_vault_session_carries_its_data_dir_files(vault, out):
     _campaign(vault, claimed=True)
     tid = _session(out, "Session 1")
     _extras(out, "Session 1", tid)
-    assert ts.move_transcript(tid, "the-game").status == "moved"
+    assert transcript_moves.move_transcript(tid, "the-game").status == "moved"
     assert sorted(p.name for p in _files(tid).iterdir()) == sorted(
         _names("Session 1") + ["Session 1.flac"])
-    assert ts.rename_transcript(tid, "Opening night").status == "moved"
+    assert transcript_moves.rename_transcript(tid, "Opening night").status == "moved"
     assert sorted(p.name for p in _files(tid).iterdir()) == sorted(
         _names("Opening night") + ["Opening night.flac"])
     assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == [
         "Opening night.md", "Opening night.summary.md"]
-    assert ts.move_transcript(tid, None).status == "moved"
+    assert transcript_moves.move_transcript(tid, None).status == "moved"
     assert not _files(tid).exists()
     assert (out / "Opening night_diar.json").is_file()
 
@@ -983,11 +995,11 @@ def test_files_left_in_a_vault_folder_are_misplaced_and_moved_home(vault):
     md = _write_session(vault / "Transcripts", "Session 1")
     tid = ts.register(md, origin="job")
     _extras(vault / "Transcripts", "Session 1", tid)
-    assert ts.locate(tid).misplaced
-    assert ts.move_files_home(tid).status == "moved"
+    assert transcript_locations.locate(tid).misplaced
+    assert transcript_moves.move_files_home(tid).status == "moved"
     assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == ["Session 1.md"]
     assert sorted(p.name for p in _files(tid).iterdir()) == _names("Session 1")
-    assert not ts.locate(tid).misplaced
+    assert not transcript_locations.locate(tid).misplaced
 
 
 def test_deleting_a_vault_session_removes_its_data_dir_folder(vault):
@@ -1076,7 +1088,7 @@ def test_browse_moves_the_campaign_to_the_folder_picked_in_the_dialog(tmp_path, 
     resp = client.post("/campaigns/the-game/folder/browse", data={"subfolder": "Logs"},
                        follow_redirects=False)
     assert resp.headers["location"] == "/campaigns/the-game?folder=moved"
-    assert cf.campaign_dir(cid) == picked / "Logs"
+    assert campaign_paths.campaign_dir(cid) == picked / "Logs"
 
 
 def test_browse_cancelled_changes_nothing(out, monkeypatch):
@@ -1087,7 +1099,7 @@ def test_browse_cancelled_changes_nothing(out, monkeypatch):
     monkeypatch.setattr(folder_dialog, "choose_folder", lambda title: None)
     resp = _local_client().post("/campaigns/the-game/folder/browse", follow_redirects=False)
     assert resp.headers["location"] == "/campaigns/the-game/folder"
-    assert cf.campaign_dir(cid) == out / "The Game"
+    assert campaign_paths.campaign_dir(cid) == out / "The Game"
 
 
 def test_browse_is_refused_from_another_machine_or_without_a_display(monkeypatch):

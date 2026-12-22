@@ -775,9 +775,9 @@ def _upload_env(tmp_path, monkeypatch):
 
 
 def _audio_row(out_dir, stem):
-    from wisper_transcribe import file_registry, transcript_store
+    from wisper_transcribe import file_registry, transcript_locations
 
-    loc = transcript_store.locate_path(out_dir / f"{stem}.md")
+    loc = transcript_locations.locate_path(out_dir / f"{stem}.md")
     if loc is None:
         return None
     return file_registry.file_for(file_registry.Owner("transcript", loc.id), "audio",
@@ -1076,7 +1076,7 @@ def test_failed_encode_keeps_a_legacy_mp4(tmp_path, monkeypatch, diarize):
 def test_sidecar_failure_after_encode_still_registers_the_flac(tmp_path, monkeypatch):
     tmp_dir, out_dir = _upload_env(tmp_path, monkeypatch)
 
-    with patch("wisper_transcribe.transcript_store.write_sidecar", side_effect=RuntimeError("db")):
+    with patch("wisper_transcribe.transcript_sidecar.write_sidecar", side_effect=RuntimeError("db")):
         job, _ = _run_upload_job(tmp_dir, out_dir)
 
     assert job.status == "completed"

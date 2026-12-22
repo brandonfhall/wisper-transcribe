@@ -153,9 +153,11 @@ def _campaign_output_args(campaign: str, output_dir: Optional[Path], path: Path,
     (``output_dir``, ``output_stem``, ``overwrite``); an unknown slug or a
     taken folder is a ``ClickException``.
     """
-    from .. import campaign_folders, db
+    from .. import campaign_folders, campaign_paths, db
     from ..config import get_output_root
-    from ..transcript_store import _stem_row, nfc, next_free_stem
+    from ..transcript_locations import _stem_row
+    from ..atomic_files import nfc
+    from ..transcript_store import next_free_stem
 
     root = get_output_root()
     with db.connection() as conn:
@@ -174,7 +176,7 @@ def _campaign_output_args(campaign: str, output_dir: Optional[Path], path: Path,
 
     try:
         out = campaign_folders.ensure_folder(campaign_id)
-    except campaign_folders.FolderTakenError as exc:
+    except campaign_paths.FolderTakenError as exc:
         raise click.ClickException(
             f"The campaign's folder name is taken by another folder: {exc}."
         ) from None
@@ -203,7 +205,7 @@ def _campaign_output_args(campaign: str, output_dir: Optional[Path], path: Path,
         result["output_stem"] = next_free_stem(out, named, campaign_id)
         return result
     if overwrite:
-        from ..transcript_store import locate
+        from ..transcript_locations import locate
         loc = locate(same[0]) if taken else None
         if loc is not None:
             # Reuse the row: write where its .md is (a misplaced session's is
