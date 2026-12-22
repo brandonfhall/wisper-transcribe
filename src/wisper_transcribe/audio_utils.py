@@ -7,6 +7,8 @@ from pathlib import Path
 
 from pydub import AudioSegment
 
+from . import progress
+
 # Audio-only formats handled by pydub.
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".m4b", ".flac", ".ogg"}
 
@@ -84,7 +86,7 @@ def _extract_first_audio_track(source_path: Path, out_path: Path | None = None) 
 
     total_seconds = _probe_duration(source_path)
 
-    _tqdm.write(f"  Extracting audio from {source_path.name!r}…")
+    progress.log(f"  Extracting audio from {source_path.name!r}…")
 
     try:
         proc = subprocess.Popen(
@@ -167,7 +169,7 @@ def _extract_first_audio_track(source_path: Path, out_path: Path | None = None) 
         out_path.unlink(missing_ok=True)
         raise
 
-    _tqdm.write("  Audio extraction complete.")
+    progress.log("  Audio extraction complete.")
     return out_path
 
 

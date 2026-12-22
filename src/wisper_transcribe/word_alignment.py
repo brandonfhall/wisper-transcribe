@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from . import progress
 from .config import FORCED_ALIGNMENT_MODEL
 from .models import TranscriptionSegment, Word
 
@@ -155,9 +156,8 @@ def _align_batch(processor, model, device, jobs, language) -> dict[int, list[dic
             out = _align_batch(processor, model, device, jobs[:mid], language)
             out.update(_align_batch(processor, model, device, jobs[mid:], language))
             return out
-        from tqdm import tqdm
 
-        tqdm.write(f"  Alignment failed for {len(jobs)} segment(s), keeping Whisper times: {type(exc).__name__}")
+        progress.log(f"  Alignment failed for {len(jobs)} segment(s), keeping Whisper times: {type(exc).__name__}")
         return {}
 
     out = {}
@@ -242,7 +242,7 @@ def align_words(
     total_words = sum(len(s.words or []) for s in segments)
 
     def unchanged(reason: str):
-        tqdm.write(f"  Skipping word alignment ({reason}); keeping Whisper word times")
+        progress.log(f"  Skipping word alignment ({reason}); keeping Whisper word times")
         stats.words_kept = total_words
         stats.seconds = time.monotonic() - t0
         return [_copy_segment(s, s.words) for s in segments], stats
@@ -333,7 +333,7 @@ def align_words(
         result.append(_copy_segment(seg, words))
 
     stats.seconds = time.monotonic() - t0
-    tqdm.write(
+    progress.log(
         f"  Aligned words: {stats.words_retimed} re-timed, {stats.words_kept} kept "
         f"({stats.seconds:.1f}s)"
     )

@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import json
 import queue as _queue
-import sys
 import threading
 
+from ..progress import status_stream
 from .base import LLMClient, _STREAM_IDLE_TIMEOUT, _strip_json_fence
 from .cancel import current_cancel_event
 from .errors import LLMResponseError, LLMUnavailableError
@@ -99,9 +99,10 @@ class LMStudioClient(LLMClient):
                 messages.put(("error", exc))
 
         generating = False
+        status = status_stream()
         try:
-            sys.stderr.write(f"  Connecting to LM Studio ({self.endpoint})...\n")
-            sys.stderr.flush()
+            status.write(f"  Connecting to LM Studio ({self.endpoint})...\n")
+            status.flush()
             reader = threading.Thread(target=_read, daemon=True)
             reader.start()
             event = current_cancel_event()
@@ -126,21 +127,21 @@ class LMStudioClient(LLMClient):
                 if kind == "error":
                     raise payload
                 if kind == "waiting":
-                    sys.stderr.write(
+                    status.write(
                         f"  Waiting for {self.model} to start generating...\n"
                     )
                 elif kind == "start":
                     generating = True
-                    sys.stderr.write(f"  Generating ({self.model}): ")
+                    status.write(f"  Generating ({self.model}): ")
                 elif kind == "dot":
-                    sys.stderr.write("·")
+                    status.write("·")
                 else:  # "end"
-                    sys.stderr.write("\n")
-                sys.stderr.flush()
+                    status.write("\n")
+                status.flush()
         except httpx.HTTPStatusError as exc:
             if generating:
-                sys.stderr.write("\n")
-                sys.stderr.flush()
+                status.write("\n")
+                status.flush()
             if exc.response.status_code == 404:
                 raise LLMUnavailableError(
                     f"Model {self.model!r} not found in LM Studio. "
@@ -152,8 +153,8 @@ class LMStudioClient(LLMClient):
             ) from exc
         except httpx.ConnectError as exc:
             if generating:
-                sys.stderr.write("\n")
-                sys.stderr.flush()
+                status.write("\n")
+                status.flush()
             raise LLMUnavailableError(
                 f"Cannot connect to LM Studio at {self.endpoint}. "
                 f"Is the local server running? Enable it in LM Studio → "
@@ -161,8 +162,8 @@ class LMStudioClient(LLMClient):
             ) from exc
         except httpx.ReadTimeout as exc:
             if generating:
-                sys.stderr.write("\n")
-                sys.stderr.flush()
+                status.write("\n")
+                status.flush()
             minutes = int(_STREAM_IDLE_TIMEOUT // 60)
             raise LLMUnavailableError(
                 f"No response from {self.model} for {minutes} minutes; "
@@ -170,8 +171,8 @@ class LMStudioClient(LLMClient):
             ) from exc
         except httpx.HTTPError as exc:
             if generating:
-                sys.stderr.write("\n")
-                sys.stderr.flush()
+                status.write("\n")
+                status.flush()
             raise LLMUnavailableError(
                 f"LM Studio request failed ({url}): {exc}"
             ) from exc

@@ -2,6 +2,7 @@ import platform
 from pathlib import Path
 from typing import Optional
 
+from . import progress
 from .models import TranscriptionSegment, Word
 
 # Model cache. _model_key is the (model_size, device, compute_type) the model
@@ -61,7 +62,6 @@ def _transcribe_mlx(
     """
     import os
     import mlx_whisper
-    from tqdm import tqdm
 
     # The model is cached after the first run, but huggingface_hub still shows
     # a "Fetching N files" verification bar on every call. Suppress it.
@@ -77,7 +77,7 @@ def _transcribe_mlx(
             "Use --device cpu (or device=cpu in config) to fall back to the "
             "faster-whisper backend instead."
         )
-    tqdm.write(f"  Using MLX-Whisper backend ({repo})")
+    progress.log(f"  Using MLX-Whisper backend ({repo})")
 
     # Inject hotwords into initial_prompt (mlx-whisper has no native hotwords param).
     effective_prompt = initial_prompt or ""
@@ -170,8 +170,7 @@ def load_model(model_size: str, device: str, compute_type: str = "auto"):
     # Fall back to CPU so the rest of the pipeline can still use MPS.
     ct2_device = "cpu" if device == "mps" else device
     if device == "mps":
-        from tqdm import tqdm
-        tqdm.write("  Note: faster-whisper does not support MPS — transcription will use CPU.")
+        progress.log("  Note: faster-whisper does not support MPS — transcription will use CPU.")
 
     from faster_whisper import WhisperModel
     from .config import resolve_compute_type

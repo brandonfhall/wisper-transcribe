@@ -6,24 +6,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import tqdm as _tqdm_mod
+
+from wisper_transcribe import progress
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _reset_tqdm_write(original_write):
-    """Restore tqdm.write to its original implementation after a test."""
-    _tqdm_mod.tqdm.write = original_write
-
-
 @pytest.fixture(autouse=True)
-def _restore_tqdm_write():
-    """Ensure tqdm.write is restored to its original after every test."""
-    original = _tqdm_mod.tqdm.write
+def _reset_tee():
     yield
-    _tqdm_mod.tqdm.write = original
+    progress.set_tee(None)
 
 
 @pytest.fixture(autouse=True)
@@ -97,7 +91,7 @@ class TestLoggerFileMode:
         assert len(lines) == 1
         assert "real line" in lines[0]
 
-    def test_tqdm_write_teed_to_file(self, tmp_path):
+    def test_status_lines_teed_to_file(self, tmp_path):
         from wisper_transcribe.debug_log import Logger
         import wisper_transcribe.debug_log as dl
 
@@ -107,35 +101,35 @@ class TestLoggerFileMode:
             mock_path_cls.side_effect = real_path
 
             logger = Logger(debug=True)
-            _tqdm_mod.tqdm.write("tqdm message via patched write")
+            progress.log("a status line")
             logger.close()
 
         content = logger.log_path.read_text(encoding="utf-8")
-        assert "tqdm message via patched write" in content
+        assert "a status line" in content
 
-    def test_patch_tqdm_is_idempotent_no_wrapper_stacking(self):
+    def test_only_the_newest_logger_gets_status_lines(self):
         """Repeated Logger construction (e.g. multiple CLI
         invocations in one process, as CliRunner does across a test suite)
-        must not stack tee wrappers -- a tqdm.write() call should reach only
+        must not stack tees -- a status line should reach only
         the most-recently-constructed Logger's _write_to_file()."""
         from unittest.mock import MagicMock
 
         from wisper_transcribe.debug_log import Logger
 
-        logger1 = Logger(debug=False)
-        logger1._write_to_file = MagicMock()
+        with patch.object(Logger, "_write_to_file", MagicMock()) as write1:
+            Logger(debug=False)
 
-        logger2 = Logger(debug=False)
-        logger2._write_to_file = MagicMock()
+        with patch.object(Logger, "_write_to_file", MagicMock()) as write2:
+            Logger(debug=False)
 
-        logger3 = Logger(debug=False)
-        logger3._write_to_file = MagicMock()
+        with patch.object(Logger, "_write_to_file", MagicMock()) as write3:
+            Logger(debug=False)
 
-        _tqdm_mod.tqdm.write("hello")
+        progress.log("hello")
 
-        logger3._write_to_file.assert_called_once_with("hello")
-        logger2._write_to_file.assert_not_called()
-        logger1._write_to_file.assert_not_called()
+        write3.assert_called_once_with("hello")
+        write2.assert_not_called()
+        write1.assert_not_called()
 
     def test_python_logging_teed_to_file_via_bridge(self, tmp_path):
         """Python logging records reach the file through _LoggingBridge (single fd)."""

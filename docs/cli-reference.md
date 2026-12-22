@@ -175,7 +175,7 @@ wisper transcribe <path>
   --verbose                Show detailed progress; surfaces ML library log output
                            (pyannote, faster-whisper) on the console at DEBUG level
   --debug                  Write a full timestamped log to ./logs/wisper_<timestamp>.log
-                           (tqdm.write output + Python logging at DEBUG level)
+                           (status messages + Python logging at DEBUG level)
 ```
 
 ---

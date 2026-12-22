@@ -451,19 +451,11 @@ def test_cli_campaigns_recap_unknown_campaign(tmp_path, monkeypatch):
 # JobQueue worker: _run_digest_job
 # ---------------------------------------------------------------------------
 
-class _Devnull:
-    def write(self, *a, **k):
-        pass
-
-    def flush(self):
-        pass
-
 
 def _run_digest(tmp_path, out_dir, monkeypatch, job, client):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     from wisper_transcribe.web import jobs as jobs_mod
 
-    monkeypatch.setattr(jobs_mod, "_StderrCapture", lambda job: _Devnull())
     import wisper_transcribe.llm as llm_mod
     monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: client)
     q = jobs_mod.JobQueue()
@@ -642,5 +634,3 @@ def test_digest_job_failure_maps_to_a_generic_error():
                         input_path="", kwargs={}, job_type=jobs_mod.JOB_CAMPAIGN_RECAP)
     _set(job2, RuntimeError("boom"))
     assert job2.error == "Recap generation failed — see server logs"
-
-

@@ -27,7 +27,7 @@ _tqdm_module.tqdm.monitor_interval = 0
 
 # UTF-8 stdio, as in cli._ensure_utf8_stdio(): `uvicorn --reload` imports this
 # module in a fresh subprocess that never runs cli.py, and legacy code pages
-# can't encode the characters pipeline.py writes via tqdm.write().
+# can't encode the characters pipeline.py writes via progress.log().
 for _stream in (sys.stdout, sys.stderr):
     if _stream is not None:
         try:

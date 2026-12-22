@@ -121,7 +121,7 @@ def test_active_count_excludes_terminal_states():
 
 
 def test_run_job_captures_log_lines(tmp_path):
-    """_run_job patches tqdm.write and appends to job.log_lines."""
+    """_run_job completes and records the output path."""
     from wisper_transcribe.web.jobs import Job, JobQueue, COMPLETED
     from datetime import datetime
     from pathlib import Path
@@ -563,34 +563,39 @@ def test_on_error_callback_invoked_on_cancellation(tmp_path):
     assert calls[0].error == "Cancelled"
 
 
-def test_run_job_tqdm_patch_restores_original(tmp_path):
-    """tqdm.write should be restored to its original after job completes.
-
-    Compare the class attribute: it is a classmethod, so every ``tqdm.write``
-    access returns a new bound method.
-    """
-    import tqdm as _tqdm
-    from wisper_transcribe.web.jobs import Job, JobQueue
+def test_run_job_captures_output_only_while_it_runs(tmp_path):
+    """Status lines, bars, and LLM status reach the job from its own thread,
+    and nothing process-wide is left changed."""
+    import sys
     from datetime import datetime
 
-    original_write = _tqdm.tqdm.__dict__["write"]
+    from tqdm import tqdm
+    from wisper_transcribe import progress
+    from wisper_transcribe.web.jobs import Job, JobQueue
+
     out_md = tmp_path / "out.md"
     out_md.write_text("# Test")
+    stderr, write = sys.stderr, tqdm.__dict__["write"]
 
-    q = JobQueue()
-    job = Job(
-        id="patch-id",
-        status="running",
-        created_at=datetime.now(),
-        input_path=str(tmp_path / "audio.mp3"),
-        kwargs={},
-    )
+    def _process(*a, **k):
+        progress.log("  a status line")
+        progress.status_stream().write("Generating: ")
+        progress.status_stream().write("··\nhalf")
+        for _ in tqdm(range(2), desc="Transcribing", mininterval=0):
+            pass
+        assert sys.stderr is stderr
+        return out_md
 
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=out_md):
-        q._run_job(job)
+    job = Job(id="capture-id", status="running", created_at=datetime.now(),
+              input_path=str(tmp_path / "audio.mp3"), kwargs={})
+    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
+         patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=False):
+        JobQueue()._run_job(job)
 
-    # tqdm.write should be the original after job finishes
-    assert _tqdm.tqdm.__dict__["write"] is original_write
+    assert job.log_lines[:2] == ["a status line", "Generating: ··"]
+    assert "Transcribing" in job.progress and "100%" in job.progress
+    assert progress.current() is None
+    assert tqdm.__dict__["write"] is write
 
 
 # ---------------------------------------------------------------------------
@@ -804,9 +809,9 @@ def _run_upload_job(tmp_dir, out_dir, *, suffix=".mp4", stem="Session 12", diari
 
     def _convert(path, out_path=None):
         if cancel_in_convert:
-            import tqdm
+            from wisper_transcribe import progress
             job._cancel_event.set()
-            tqdm.tqdm.write("converting")
+            progress.log("converting")
         if wav_upload and out_path is not None:
             return Path(path)  # already 16 kHz mono: used in place
         return convert(path, out_path)

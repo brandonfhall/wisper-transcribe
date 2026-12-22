@@ -148,7 +148,7 @@ wisper transcribe session.mp3 --verbose
 
 ### `--debug`
 
-Writes a full timestamped log to `./logs/wisper_<YYYYMMDD_HHmmss>.log`. Every `tqdm.write()` status message and Python logging output at DEBUG level is captured — including output forwarded from parallel subprocess workers. The log path is printed when the run starts:
+Writes a full timestamped log to `./logs/wisper_<YYYYMMDD_HHmmss>.log`. Every status message and Python logging output at DEBUG level is captured — including output forwarded from parallel subprocess workers. The log path is printed when the run starts:
 
 ```bash
 wisper transcribe session.mp3 --debug

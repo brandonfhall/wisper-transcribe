@@ -1,7 +1,7 @@
 """Fake GPU functions for ml_worker tests.
 
 Runs in a real spawned child, so it must not import torch, pyannote,
-faster_whisper, or transformers.  Only tqdm/os/time are used.
+faster_whisper, or transformers.  Only tqdm/os/time and progress are used.
 """
 from __future__ import annotations
 
@@ -41,7 +41,9 @@ def emit() -> str:
     """Write a log line and render a bar, then linger so the parent drains."""
     from tqdm import tqdm
 
-    tqdm.write("hello from the child")
+    from wisper_transcribe import progress
+
+    progress.log("hello from the child")
     for _ in tqdm(range(3), desc="fake", dynamic_ncols=False, ncols=60):
         pass
     # Stay alive briefly so the parent's poll loop runs its drain before the

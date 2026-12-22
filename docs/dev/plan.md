@@ -203,10 +203,10 @@ def _transcribe_openvino(audio_path, model_size="medium", language="en",
     Returns list[TranscriptionSegment] — same contract as faster-whisper/MLX."""
     from optimum.intel import OVModelForSpeechSeq2Seq
     from transformers import AutoProcessor, pipeline as hf_pipeline
-    from tqdm import tqdm
+    from . import progress
 
     repo = _OPENVINO_MODEL_MAP.get(model_size, f"openai/whisper-{model_size}")
-    tqdm.write(f"  Using OpenVINO backend ({repo}) on Intel GPU")
+    progress.log(f"  Using OpenVINO backend ({repo}) on Intel GPU")
 
     # export=True converts HF → OpenVINO IR on first run and caches it.
     # device="GPU" targets the Intel Arc.
@@ -258,7 +258,7 @@ Dispatch in `transcribe()` — add a branch beside the MLX one (transcriber.py:1
 
 > **Builder notes:**
 > - `load_model()` / CTranslate2 are **never touched** on the intel path — `_transcribe_openvino` returns first. Leave `load_model` as-is.
-> - `compute_type` is intentionally ignored on intel. If user set non-`auto`, `tqdm.write` a one-line note it doesn't apply to OpenVINO.
+> - `compute_type` is intentionally ignored on intel. If user set non-`auto`, `progress.log` a one-line note it doesn't apply to OpenVINO.
 > - `vad_filter` has no OpenVINO equivalent here (like MLX) — silently skipped.
 > - Confirm the exact `generate_kwargs` prompt key against the installed transformers version during hardware bring-up; `initial_prompt` support varies. **Flag for hardware milestone.**
 
@@ -295,8 +295,8 @@ Dispatch in `transcribe()` — add a branch beside the MLX one (transcriber.py:1
         diarization = _pipeline(audio_dict, hook=hook, **kwargs)
     except Exception as exc:
         if device == "intel":
-            from tqdm import tqdm
-            tqdm.write("⚠  INTEL GPU DIARIZATION FAILED — falling back to CPU for "
+            from . import progress
+            progress.log("⚠  INTEL GPU DIARIZATION FAILED — falling back to CPU for "
                        f"diarization (transcription stays on GPU). Reason: {exc}")
             load_pipeline(hf_token, "cpu")          # reload pipeline on CPU
             diarization = _pipeline(audio_dict, hook=hook, **kwargs)

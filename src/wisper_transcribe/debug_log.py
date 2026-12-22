@@ -4,9 +4,9 @@ Two independent modes, both off by default:
 
   verbose=True  — attach a console StreamHandler at DEBUG level so ML library
                   output (pyannote, faster-whisper, Lightning …) is visible on
-                  the terminal alongside normal tqdm.write messages.
+                  the terminal alongside normal status lines.
 
-  debug=True    — tee every tqdm.write() call to a timestamped log file under
+  debug=True    — tee every progress.log() line to a timestamped log file under
                   ./logs/ and attach a _LoggingBridge handler to the root
                   Python logger so ML library output is also captured there.
 
@@ -27,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Optional
 
+from . import progress
+
 
 # Module-level singleton — created once by setup_logging() at CLI startup.
 _logger: Optional["Logger"] = None
@@ -37,7 +39,7 @@ class _LoggingBridge(logging.Handler):
 
     Using a separate logging.FileHandler would open a second file descriptor
     to the same log file, causing interleaved / corrupt output when both fds
-    write concurrently (e.g. a long pydub debug line split around a tqdm.write
+    write concurrently (e.g. a long pydub debug line split around a status line
     call).  This handler funnels everything through the single fd owned by
     Logger, eliminating the race.
     """
@@ -68,7 +70,7 @@ class Logger:
             os.environ["WISPER_DEBUG"] = "1"
             self._open_log_file()
 
-        self._patch_tqdm()
+        progress.set_tee(self._write_to_file)
         self._configure_python_logging()
 
     # ------------------------------------------------------------------
@@ -81,29 +83,6 @@ class Logger:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.log_path = logs_dir / f"wisper_{ts}.log"
         self._file = open(self.log_path, "w", encoding="utf-8", buffering=1)
-
-    def _patch_tqdm(self) -> None:
-        """Tee tqdm.write() through this logger so file output is captured.
-
-        Idempotent across repeated ``setup_logging()`` calls (e.g. CliRunner in
-        tests): the tee stores the true original ``tqdm.write`` on itself, so
-        re-patching wraps that original and the newest Logger is the only tee.
-        """
-        try:
-            import tqdm as _tqdm_mod
-        except ImportError:
-            return
-
-        current = _tqdm_mod.tqdm.write
-        _orig = getattr(current, "_wisper_tee_original", current)
-        _self = self
-
-        def _tee(msg: str, *a, **kw) -> None:
-            _orig(msg, *a, **kw)   # always write to the normal tqdm destination
-            _self._write_to_file(msg)
-
-        _tee._wisper_tee_original = _orig  # type: ignore[attr-defined]
-        _tqdm_mod.tqdm.write = _tee  # type: ignore[method-assign]
 
     def _configure_python_logging(self) -> None:
         """Wire up Python logging handlers for verbose and/or debug modes."""
@@ -154,7 +133,7 @@ def setup_logging(*, verbose: bool = False, debug: bool = False) -> Optional[Pat
     """Create the global Logger and return the log file path (or None).
 
     Call once at CLI startup after parsing --verbose / --debug flags.
-    Subsequent tqdm.write() calls and Python logging output are automatically
+    Subsequent progress.log() lines and Python logging output are automatically
     routed according to the active modes.
     """
     global _logger

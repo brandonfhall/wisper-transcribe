@@ -6,9 +6,9 @@
   asyncio.to_thread(), so the event loop stays responsive.
 - Exactly one job runs at a time: the transcriber/diarizer/embedding model
   globals are not thread-safe.
-- Progress: tqdm.write is patched per job to capture status lines into
-  job.log_lines for SSE. LLM jobs redirect sys.stderr the same way (safe only
-  because a single job runs at a time).
+- Progress: a job runs inside ``progress.reporting(_JobReporter(job))``, which
+  sends its thread's status lines, bars, and LLM status to the job for SSE and
+  raises when the job is cancelled.
 - Enroll jobs report progress through a plain callback into job.log_lines.
 """
 from __future__ import annotations
@@ -17,18 +17,15 @@ import asyncio
 import logging
 import sqlite3
 import subprocess
-import sys as _sys
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional
 
-import tqdm as _tqdm_module
-
-from wisper_transcribe import file_registry
+from wisper_transcribe import file_registry, progress
 from wisper_transcribe.config import load_config
-from wisper_transcribe.llm.cancel import cancel_scope, raise_if_cancelled
+from wisper_transcribe.llm.cancel import cancel_scope
 from wisper_transcribe.pipeline import process_file
 from wisper_transcribe.atomic_files import atomic_write_text
 from wisper_transcribe.transcript_store import save_summary, save_transcript
@@ -170,38 +167,55 @@ def resume_slice(items: list, dropped: int, last_idx: int) -> tuple[list, int]:
 
 
 # ---------------------------------------------------------------------------
-# Stderr capture — funnels LLM client status messages into job.log_lines
+# Progress: a job thread's status lines, bars, and LLM status
 # ---------------------------------------------------------------------------
 
-class _StderrCapture:
-    """Redirect sys.stderr into job.log_lines for real-time LLM status.
+class _JobReporter(progress.Reporter):
+    """Sends the job thread's output to the job, and stops a cancelled job.
 
-    Accumulates partial writes into a line buffer and appends complete lines
-    to job.log_lines immediately so the SSE stream picks them up within ~1 s.
-    list.append() is atomic under the GIL, so concurrent reads from the async
-    event loop are safe without a lock.
+    Status lines also go to the server's terminal. ``list.append()`` is atomic
+    under the GIL, so the event loop reads ``log_lines`` without a lock.
     """
 
     def __init__(self, job: "Job") -> None:
         self._job = job
+        self._stream = _LineStream(self)
+
+    def check(self) -> None:
+        if self._job._cancel_event.is_set():
+            raise InterruptedError("Job cancelled by user")
+
+    def log(self, message: str) -> None:
+        progress.echo(message)
+        self.append(message)
+
+    def append(self, message: str) -> None:
+        if message.strip():
+            self._job.append_log(message.strip())
+
+    def bar(self, text: str) -> None:
+        _set_job_progress(self._job, text)
+
+    def stream(self) -> "_LineStream":  # type: ignore[override]
+        return self._stream
+
+
+class _LineStream:
+    """Collects an LLM client's partial writes into whole job log lines."""
+
+    def __init__(self, reporter: _JobReporter) -> None:
+        self._reporter = reporter
         self._buf = ""
 
     def write(self, s: str) -> None:
-        # Thread-local: only the scoped job thread raises; other threads and
-        # warnings.warn writing through the process-wide sys.stderr don't.
-        raise_if_cancelled()
+        self._reporter.check()
         self._buf += s
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
-            stripped = line.strip()
-            if stripped:
-                self._job.append_log(stripped)
+            self._reporter.append(line)
 
     def flush(self) -> None:
         pass
-
-    def isatty(self) -> bool:
-        return False
 
 
 def _write_enrollment_sidecar(job: "Job", output_path: "Path") -> bool:  # type: ignore[name-defined]
@@ -508,8 +522,6 @@ class Job:
     # absolute indices valid (see resume_slice).
     log_lines_dropped: int = 0
     progress: Optional[str] = None
-    # Parallel mode: per-channel progress strings keyed by channel name
-    progress_channels: dict[str, str] = field(default_factory=dict)
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     # Set after transcription completes when enroll flow is needed
@@ -1264,7 +1276,7 @@ class JobQueue:
         """Return a ``delegating()`` context for *job*, or a no-op when off.
 
         On: the four GPU functions run in the queue's warm child, ``on_log``
-        goes through ``tqdm.write`` so ``capturing_write`` still records lines,
+        is this thread's reporter,
         bars update ``job.progress``, and ``job._cancel_event`` kills the child.
         Off: ``nullcontext`` keeps today's in-process behaviour unchanged.
         """
@@ -1276,7 +1288,7 @@ class JobQueue:
         return delegating(
             self._ml_worker,
             cancel_event=job._cancel_event,
-            on_log=_tqdm_module.tqdm.write,
+            on_log=progress.log,
             on_bar=lambda msg: _set_job_progress(job, msg),
         )
 
@@ -1306,9 +1318,7 @@ class JobQueue:
     def _run_journal_job(self, job: Job) -> None:
         """Fold session summaries into a campaign's rolling journal.
 
-        Runs in a thread; sys.stderr is redirected to capture the LLM client's
-        streaming status messages into job.log_lines (same pattern as the
-        refine/summarize LLM jobs — safe because the queue is single-worker).
+        Runs in a thread.
         """
         from wisper_transcribe.config import load_config
         from wisper_transcribe.journal import (
@@ -1324,10 +1334,8 @@ class JobQueue:
         rebuild = bool(job.kwargs.get("rebuild", False))
         resummarize = bool(job.kwargs.get("resummarize", False))
 
-        old_stderr = _sys.stderr
-        _sys.stderr = _StderrCapture(job)
         try:
-            with cancel_scope(job._cancel_event):
+            with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
                 cfg = load_config()
                 client = get_client(cfg.get("llm_provider", "ollama"), config=cfg)
                 job.append_log(f"LLM: {client.provider} / {client.model}")
@@ -1387,16 +1395,13 @@ class JobQueue:
             _set_job_error(job, exc)
             raise
         finally:
-            _sys.stderr = old_stderr
             job.finished_at = datetime.now()
 
     def _run_digest_job(self, job: Job) -> None:
         """Generate a campaign combined summary or a "Previously on…" recap.
 
-        Runs in a thread; sys.stderr is redirected to capture the LLM client's
-        streaming status messages into job.log_lines (same pattern as the
-        journal job — safe because the queue is single-worker). LLM failures
-        soft-fail: the job reports a generic error and nothing is written.
+        Runs in a thread. On an LLM failure the job reports a generic error and
+        nothing is written.
         """
         from wisper_transcribe.campaign_digest import (
             generate_combined_summary, generate_recap,
@@ -1408,10 +1413,8 @@ class JobQueue:
         slug = job.kwargs["slug"]
         kind = "combined summary" if job.job_type == JOB_CAMPAIGN_SUMMARY else "recap"
 
-        old_stderr = _sys.stderr
-        _sys.stderr = _StderrCapture(job)
         try:
-            with cancel_scope(job._cancel_event):
+            with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
                 cfg = load_config()
                 client = get_client(cfg.get("llm_provider", "ollama"), config=cfg)
                 job.append_log(f"LLM: {client.provider} / {client.model}")
@@ -1443,132 +1446,13 @@ class JobQueue:
             job.status = FAILED
             raise
         finally:
-            _sys.stderr = old_stderr
             job.finished_at = datetime.now()
 
     def _run_transcription_job(self, job: Job) -> None:
-        """Runs in a thread.  Patches tqdm.write to capture progress logs."""
-        from pathlib import Path
-
-        # Disable TMonitor — tqdm's background thread that watches bars for stalls.
-        original_monitor_interval = _tqdm_module.tqdm.monitor_interval
-        _tqdm_module.tqdm.monitor_interval = 0
-
-        # Patch tqdm.write to capture messages. Restore the raw class attribute
-        # (a classmethod), not the bound method attribute access returns.
-        original_write = _tqdm_module.tqdm.write
-        original_write_attr = _tqdm_module.tqdm.__dict__["write"]
-
-        def capturing_write(msg: str, *args: Any, **kw: Any) -> None:
-            if job._cancel_event.is_set():
-                raise InterruptedError("Job cancelled by user")
-            original_write(msg, *args, **kw)
-            stripped = msg.strip()
-            if not stripped:
-                return
-            import re as _re
-            m = _re.match(r'^\[progress:(\w+)\]\s*(.*)', stripped)
-            if m:
-                job.progress_channels[m.group(1)] = m.group(2)
-                return
-            job.append_log(stripped)
-
-        original_init = _tqdm_module.tqdm.__init__
-
-        import re as _re
-        _ansi_escape = _re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
-
-        class ProgressCatcher:
-            def write(self, s: str) -> None:
-                if job._cancel_event.is_set():
-                    raise InterruptedError("Job cancelled by user")
-                clean = _ansi_escape.sub('', s)
-                for part in clean.split('\r'):
-                    stripped = part.strip()
-                    if stripped:
-                        job.progress = stripped
-            def flush(self) -> None:
-                pass
-
-        def capturing_init(self, *args: Any, **kwargs: Any) -> None:
-            kwargs["file"] = ProgressCatcher()
-            kwargs["dynamic_ncols"] = False
-            kwargs["ncols"] = 100
-            original_init(self, *args, **kwargs)
-
-        _tqdm_module.tqdm.write = capturing_write  # type: ignore[method-assign]
-        _tqdm_module.tqdm.__init__ = capturing_init  # type: ignore[method-assign]
+        """Runs in a thread."""
         try:
-            if job.is_web_upload and job.upload_dir:
-                # Only the WAV is read from here on, so the upload (a video can
-                # be gigabytes) goes as soon as it has been extracted.
-                from wisper_transcribe.audio_utils import convert_to_wav
-                upload = Path(job.input_path)
-                wav = convert_to_wav(
-                    upload, out_path=Path(job.upload_dir) / "extracted" / "audio.wav")
-                if Path(wav) != upload:
-                    try:
-                        upload.unlink()
-                        job.append_log("Extracted audio; deleted the uploaded file")
-                    except OSError:
-                        job.append_log("Extracted audio; could not delete the uploaded file")
-                job.input_path = str(wav)
-
-            _result_store: dict = {}
-            with self._delegation(job):
-                output_path = process_file(Path(job.input_path), _result_store=_result_store,
-                                           job_id=job.id, skip_existing=False, **job.kwargs)
-            if not Path(output_path).is_file():
-                from wisper_transcribe.config import get_output_root
-                job.append_log(f"Transcripts folder: {job.kwargs.get('output_dir') or get_output_root()}")
-                raise TranscriptMissingError(Path(output_path).name)
-            job.diarization_segments = _result_store.get("diarization_segments", [])
-            job.speaker_map = _result_store.get("speaker_map", {})
-            job.speaker_embeddings = _result_store.get("speaker_embeddings", {})
-            job.output_path = str(output_path)
-
-            # Excerpts are cut from the extracted WAV (or a recording's combined track).
-            _extract_speaker_excerpts(job, output_path,
-                                      aligned_segments=_result_store.get("aligned_segments", []),
-                                      diarization_segments=job.diarization_segments)
-
-            if job.upload_dir:
-                _keep_audio(job, Path(output_path))
-            sidecar_written = _write_enrollment_sidecar(job, output_path)
-            if job.upload_dir:
-                from wisper_transcribe import transcript_store
-                if job.diarization_segments and not sidecar_written and job.input_path:
-                    # The sidecar write failed after the encode: don't leave the
-                    # new FLAC unregistered.
-                    try:
-                        transcript_store.set_audio(Path(output_path), Path(job.input_path))
-                    except Exception:
-                        log.warning("Could not record the audio for %s", Path(output_path).name,
-                                    exc_info=True)
-                elif not job.diarization_segments:
-                    try:
-                        transcript_store.set_audio(
-                            Path(output_path), Path(job.input_path) if job.input_path else None)
-                    except Exception:
-                        log.warning("Could not record the audio for %s", Path(output_path).name,
-                                    exc_info=True)
-                _delete_temp_upload(job)
-                job.is_web_upload = False
-
-            # Chain LLM post-processing if requested; defer COMPLETED until done
-            if job.post_refine or job.post_summarize:
-                self._run_post_process(job, Path(output_path))
-
-            # Before COMPLETED, so anyone waiting on the status sees the
-            # callback's effects (the recording hand-off links its transcript).
-            _cb = self._on_complete_callbacks.pop(job.id, None)
-            if _cb is not None:
-                try:
-                    _cb(job)
-                except Exception:
-                    pass  # callback failure must not fail the job
-            job.status = COMPLETED
-
+            with progress.reporting(_JobReporter(job)):
+                self._transcribe(job)
         except InterruptedError:
             job.status = FAILED
             job.error = "Cancelled"
@@ -1581,23 +1465,91 @@ class JobQueue:
             self._run_on_error_callback(job)
             raise
         finally:
-            _tqdm_module.tqdm.write = original_write_attr  # type: ignore[method-assign]
-            _tqdm_module.tqdm.__init__ = original_init  # type: ignore[method-assign]
-            _tqdm_module.tqdm.monitor_interval = original_monitor_interval
             job.finished_at = datetime.now()
+
+    def _transcribe(self, job: Job) -> None:
+        """Extract, transcribe, keep the audio, and run any chained LLM work."""
+        from pathlib import Path
+
+        if job.is_web_upload and job.upload_dir:
+            # Only the WAV is read from here on, so the upload (a video can
+            # be gigabytes) goes as soon as it has been extracted.
+            from wisper_transcribe.audio_utils import convert_to_wav
+            upload = Path(job.input_path)
+            wav = convert_to_wav(
+                upload, out_path=Path(job.upload_dir) / "extracted" / "audio.wav")
+            if Path(wav) != upload:
+                try:
+                    upload.unlink()
+                    job.append_log("Extracted audio; deleted the uploaded file")
+                except OSError:
+                    job.append_log("Extracted audio; could not delete the uploaded file")
+            job.input_path = str(wav)
+
+        _result_store: dict = {}
+        with self._delegation(job):
+            output_path = process_file(Path(job.input_path), _result_store=_result_store,
+                                       job_id=job.id, skip_existing=False, **job.kwargs)
+        if not Path(output_path).is_file():
+            from wisper_transcribe.config import get_output_root
+            job.append_log(f"Transcripts folder: {job.kwargs.get('output_dir') or get_output_root()}")
+            raise TranscriptMissingError(Path(output_path).name)
+        job.diarization_segments = _result_store.get("diarization_segments", [])
+        job.speaker_map = _result_store.get("speaker_map", {})
+        job.speaker_embeddings = _result_store.get("speaker_embeddings", {})
+        job.output_path = str(output_path)
+
+        # Excerpts are cut from the extracted WAV (or a recording's combined track).
+        _extract_speaker_excerpts(job, output_path,
+                                  aligned_segments=_result_store.get("aligned_segments", []),
+                                  diarization_segments=job.diarization_segments)
+
+        if job.upload_dir:
+            _keep_audio(job, Path(output_path))
+        sidecar_written = _write_enrollment_sidecar(job, output_path)
+        if job.upload_dir:
+            from wisper_transcribe import transcript_store
+            if job.diarization_segments and not sidecar_written and job.input_path:
+                # The sidecar write failed after the encode: don't leave the
+                # new FLAC unregistered.
+                try:
+                    transcript_store.set_audio(Path(output_path), Path(job.input_path))
+                except Exception:
+                    log.warning("Could not record the audio for %s", Path(output_path).name,
+                                exc_info=True)
+            elif not job.diarization_segments:
+                try:
+                    transcript_store.set_audio(
+                        Path(output_path), Path(job.input_path) if job.input_path else None)
+                except Exception:
+                    log.warning("Could not record the audio for %s", Path(output_path).name,
+                                exc_info=True)
+            _delete_temp_upload(job)
+            job.is_web_upload = False
+
+        # Chain LLM post-processing if requested; defer COMPLETED until done
+        if job.post_refine or job.post_summarize:
+            self._run_post_process(job, Path(output_path))
+
+        # Before COMPLETED, so anyone waiting on the status sees the
+        # callback's effects (the recording hand-off links its transcript).
+        _cb = self._on_complete_callbacks.pop(job.id, None)
+        if _cb is not None:
+            try:
+                _cb(job)
+            except Exception:
+                pass  # callback failure must not fail the job
+        job.status = COMPLETED
 
     def _run_post_process(self, job: Job, transcript_path: "Path") -> None:  # type: ignore[name-defined]
         """Chain refine and/or summarize after a completed transcription job.
 
         Called from within _run_transcription_job, still in the job thread.
-        sys.stderr is redirected to capture the LLM client's status messages.
         """
         from pathlib import Path
 
-        old_stderr = _sys.stderr
-        _sys.stderr = _StderrCapture(job)
         try:
-            with cancel_scope(job._cancel_event):
+            with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
                 self._do_llm_work(
                     job=job,
                     transcript_path=transcript_path,
@@ -1612,8 +1564,6 @@ class JobQueue:
             # log_lines render in the UI too: keep this line generic.
             log.error("Post-processing for job %s failed", job.id, exc_info=exc)
             job.append_log("Post-processing failed — see server logs")
-        finally:
-            _sys.stderr = old_stderr
 
     def _run_llm_job(self, job: Job) -> None:
         """Run a standalone refine or summarize LLM job in a thread."""
@@ -1621,10 +1571,8 @@ class JobQueue:
 
         transcript_path = Path(job.llm_transcript_path or job.input_path)
 
-        old_stderr = _sys.stderr
-        _sys.stderr = _StderrCapture(job)
         try:
-            with cancel_scope(job._cancel_event):
+            with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
                 self._do_llm_work(
                     job=job,
                     transcript_path=transcript_path,
@@ -1637,7 +1585,6 @@ class JobQueue:
             _set_job_error(job, exc)
             raise
         finally:
-            _sys.stderr = old_stderr
             job.finished_at = datetime.now()
 
     def _run_enroll_job(self, job: Job) -> None:
