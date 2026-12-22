@@ -232,7 +232,7 @@ def test_channels_invalid_token_returns_error(client):
 
 def test_record_page_renders_channel_picker_and_fallback_inputs(client):
     """The Record page's Discord form renders the guild/voice-channel picker
-    (filled from /api/record/channels by inline JS) while keeping the raw-ID
+    (filled from /api/record/channels by record_start.js) while keeping the raw-ID
     inputs the picker writes into, so the start route is unchanged even with
     no token configured (the picker's no-token path falls back to them)."""
     c, _ = client
@@ -248,7 +248,9 @@ def test_record_page_renders_channel_picker_and_fallback_inputs(client):
     assert 'name="guild_id"' in resp.text
     assert 'name="voice_channel_id"' in resp.text
     # Populated from the existing channels API.
-    assert "/api/record/channels" in resp.text
+    from ._page_scripts import PAGES_DIR
+    assert "/static/pages/record_start.js" in resp.text
+    assert "/api/record/channels" in (PAGES_DIR / "record_start.js").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -905,12 +907,11 @@ def test_record_page_wires_live_ticker_to_recording_live_sse(client):
             recording_id = start_resp.json()["id"]
             resp = c.get("/record")
         assert resp.status_code == 200
-        assert f"/recordings/{recording_id}/live" in resp.text
         assert "partial_transcript" not in resp.text
         # extra_scripts nested inside `page` renders twice under extends,
         # opening two EventSource connections.
-        assert resp.text.count("new EventSource('/record/sse')") == 1
-        assert resp.text.count(f"/recordings/{recording_id}/live") == 1
+        assert resp.text.count('src="/static/pages/record_live.js') == 1
+        assert resp.text.count(f'data-recording-id="{recording_id}"') == 1
     finally:
         mgr.stop_session()
 
@@ -924,7 +925,7 @@ def test_record_page_extra_scripts_absent_when_idle(client):
     c, _ = client
     resp = c.get("/record")
     assert resp.status_code == 200
-    assert "new EventSource('/record/sse')" not in resp.text
+    assert "record_live.js" not in resp.text
 
 
 def test_record_page_hides_local_section_when_unavailable(client):
@@ -1082,10 +1083,10 @@ def test_recording_detail_shows_live_pane_for_active_local_session(client):
     resp = c.get(f"/recordings/{rec.id}")
     assert resp.status_code == 200
     assert "live-transcript" in resp.text
-    assert f"/recordings/{rec.id}/live" in resp.text
     # extra_scripts nested inside `page` renders twice under extends,
-    # opening two EventSource connections.
-    assert resp.text.count(f"/recordings/{rec.id}/live") == 1
+    # opening two EventSource connections; script_dataset() needs exactly one tag.
+    from ._page_scripts import script_dataset
+    assert script_dataset(resp.text, "recording_detail.js") == {"recordingId": rec.id}
 
 
 def test_recording_detail_hides_live_pane_when_completed(client):

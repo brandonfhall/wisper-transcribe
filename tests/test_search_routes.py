@@ -12,6 +12,7 @@ from wisper_transcribe.campaign_manager import create_campaign
 from wisper_transcribe.path_utils import get_output_dir
 
 from . import _seed
+from ._page_scripts import script_dataset
 
 from .test_search_index import SUMMARY, TRANSCRIPT, _bump
 
@@ -179,7 +180,7 @@ def test_transcript_page_highlight_script_with_query(out, client):
     md = _add(out, "s1")
     tid = _tid(md)
     html = client.get(f"/transcripts/{tid}", params={"q": "fights"}).text
-    assert 'new RegExp("\\\\b(?:fight)\\\\w*", "gi")' in html
+    assert script_dataset(html, "search_highlight.js")["pattern"] == r"\b(?:fight)\w*"
 
 
 def test_highlight_pattern_cannot_break_out_of_script(out, client):
@@ -195,4 +196,4 @@ def test_summary_page_has_section_anchors(out, client):
     tid = _tid(md)
     html = client.get(f"/transcripts/{tid}/summary", params={"q": "dagger"}).text
     assert re.findall(r'id="(s-\d+)"', html) == ["s-0", "s-1", "s-2"]
-    assert "new RegExp" in html
+    assert "dagger" in script_dataset(html, "search_highlight.js")["pattern"]

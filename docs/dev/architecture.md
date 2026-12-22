@@ -76,7 +76,7 @@ src/wisper_transcribe/
 │   ├── anthropic.py     Anthropic SDK; JSON via forced tool_use
 │   ├── openai.py        OpenAI SDK; JSON via strict json_schema
 │   └── google.py        google-genai SDK; JSON via response_schema
-├── static/              Vendored assets (htmx, fonts, tailwind.min.css), app.js, logo
+├── static/              Vendored assets (htmx, fonts, tailwind.min.css), app.js (shared), pages/ (one script per page), logo
 └── web/
     ├── app.py           App factory, lifespan (managers, cleanup, Tailwind rebuild), security headers
     ├── jobs.py          In-memory JobQueue and all job runners (see "Job Queue")
@@ -925,7 +925,8 @@ Two managers write the same on-disk layout: `BotManager` (Discord, via a Java si
 **Template rules**
 - `{% block extra_scripts %}` must be a top-level sibling of `{% block page %}`. Nested, Jinja renders it twice under `extends`, opening duplicate SSE connections.
 - An `{% if %}` around a `{% block %}` tag does not make the block conditional; put the condition inside the block.
-- Inline calls into `app.js` run inside a `DOMContentLoaded` listener, because `defer`red `app.js` executes after inline scripts.
+- Page scripts are files in `static/pages/`, never inline (`test_page_scripts.py`). Load them with a plain `<script src>` (no `defer`) where the page needs them, and pass server values as `data-*` attributes on that tag; the script reads `document.currentScript.dataset` at its top level, since `currentScript` is null inside callbacks.
+- Calls into `app.js` run inside a `DOMContentLoaded` listener, because `defer`red `app.js` executes after page scripts.
 
 ### Transcribe hand-off
 A recording started without a name is stored with `default_recording_name()`: `<campaign display name> YYYY-MM-DD`, else `Recording YYYY-MM-DD`, in the server's local date (`create_recording()`). So pages, the banner, the live job's name, and the first transcript's stem never fall back to the id. Names needn't be unique; same-day transcripts get ` (2)` stems.
@@ -964,7 +965,7 @@ Tokens in `input.css` `@theme`: `--color-ink-*` backgrounds, `--color-paper*` te
 ### Templates and assets
 - All pages extend `base.html`: sidebar, `#global-recording-banner`, and `toolbar`/`page`/`extra_scripts` blocks.
 - The sidebar polls `/api/sidebar-status` every 5 s.
-- `app.js` and `tailwind.min.css` are cache-busted with `?v={{ static_mtime(...) }}`, which stats the file on every render. The package version can't be used because static edits don't restart a `--reload` server.
+- `app.js`, `pages/*.js`, and `tailwind.min.css` are cache-busted with `?v={{ static_mtime(...) }}`, which stats the file on every render. The package version can't be used because static edits don't restart a `--reload` server.
 - Transcript routes address a session by its database id; the legacy `/transcripts/{name}` URL redirects to the id when the name is unique. Redirect `Location` headers use server-side ids; JS uses `encodeURIComponent()`.
 
 ### Re-transcribe (`POST /transcripts/{transcript_id:int}/retranscribe`)
@@ -1070,7 +1071,7 @@ CodeQL scans every PR. The patterns (see also CLAUDE.md):
 - **Errors:** generic codes (`?error=enroll_failed`), never `str(exc)`.
 - **No client-supplied paths:** the output dir is resolved internally — the campaign slug selects `campaign_folders.ensure_folder(campaign_id)`, never a path from form data.
 - **XSS:** rendered transcript markdown passes through `_sanitize_html()` before `| safe`. It strips `<script>`/`<iframe>`/`<object>` with content, `<embed>`, `on*` attributes, and `javascript:`/`data:`/`vbscript:` URLs (after removing whitespace/control characters and lowercasing).
-- **Headers** (`_SecurityHeadersMiddleware`): `nosniff`, `X-Frame-Options: DENY`, `strict-origin-when-cross-origin`, and a CSP that still allows `'unsafe-inline'` scripts because templates contain inline `<script>` blocks.
+- **Headers** (`_SecurityHeadersMiddleware`): `nosniff`, `X-Frame-Options: DENY`, `strict-origin-when-cross-origin`, and a CSP that still allows `'unsafe-inline'` scripts because templates use `on*` handler attributes.
 - **Trust model:** no auth or CSRF (single-user tool). The server binds `127.0.0.1` by default; Docker passes `--host 0.0.0.0`. State-changing endpoints are POST-only.
 - **Model menus:** provider-returned model names are rendered with `textContent`, never `innerHTML`.
 - **Cloud model discovery** accepts an optional typed key via POST (never in a URL), capped at 512 chars. Errors return a generic message, never exception text that could contain key fragments.

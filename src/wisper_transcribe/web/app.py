@@ -169,9 +169,8 @@ except Exception:
     __version__ = "unknown"
 
 
-# script-src allows 'unsafe-inline' because templates still contain inline
-# <script> blocks and onclick handlers; moving them to app.js would allow a
-# nonce-based policy.
+# script-src allows 'unsafe-inline' because templates still use onclick and
+# other on* handlers; page scripts themselves are files in static/pages/.
 _CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "

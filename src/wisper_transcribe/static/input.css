@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @source "../web";
 @source "./app.js";
+@source "./pages";
 
 /* ─── Self-hosted fonts (SIL OFL) ─── */
 

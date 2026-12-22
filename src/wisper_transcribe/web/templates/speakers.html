@@ -138,24 +138,7 @@
   </div>
   {% endif %}
 
-  <script>
-  function wisperRenameSpeaker(key) {
-    var disp = document.getElementById('name-display-' + key);
-    var form = document.getElementById('name-edit-' + key);
-    if (!disp || !form) return;
-    disp.style.display = 'none';
-    form.style.display = 'flex';
-    var input = form.querySelector('input[name="new_name"]');
-    if (input) { input.focus(); input.select(); }
-  }
-  function wisperRenameCancel(key) {
-    var disp = document.getElementById('name-display-' + key);
-    var form = document.getElementById('name-edit-' + key);
-    if (!disp || !form) return;
-    form.style.display = 'none';
-    disp.style.display = '';
-  }
-  </script>
+<script src="/static/pages/speakers.js?v={{ static_mtime('pages/speakers.js') }}"></script>
 
   <!-- Enroll another -->
   <div style="padding:20px 24px;border:1px dashed var(--color-rule-strong);display:flex;align-items:center;gap:18px">
