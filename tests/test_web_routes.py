@@ -5768,3 +5768,40 @@ def test_a_failed_upload_write_leaves_no_temp_file(app, tmp_path, monkeypatch, u
         resp = c.post(url, files={field: ("s.mp3", b"x" * 100, "audio/mpeg")}, data=data)
     assert resp.status_code == 500
     assert list(tmp_path.glob("wisper_*")) == []
+
+
+# ---------------------------------------------------------------------------
+# Campaign page: a member's Discord user ID
+# ---------------------------------------------------------------------------
+
+def _discord_id_fields(html):
+    """Member-row Discord ID forms as ``{action: shown value}``."""
+    import re
+    return {action: value for action, value in re.findall(
+        r'<form method="post" action="([^"]+/discord-id)".*?name="discord_user_id" value="([^"]*)"',
+        html, re.S)}
+
+
+def test_campaign_page_edits_moves_and_clears_a_members_discord_id(client):
+    from wisper_transcribe.campaign_manager import add_member
+    from tests import _seed
+
+    _seed.seed_campaign("Iron Gods", slug="iron-gods")
+    for key, name in (("alice", "Alice"), ("bob", "Bob")):
+        _seed.seed_profile(key, name)
+        add_member("iron-gods", key)
+
+    def shown():
+        return list(_discord_id_fields(client.get("/campaigns/iron-gods").text).values())
+
+    alice, bob = sorted(_discord_id_fields(client.get("/campaigns/iron-gods").text))
+    assert shown() == ["", ""]
+    client.post(alice, data={"discord_user_id": " 1234 "})
+    assert shown() == ["1234", ""]
+    client.post(bob, data={"discord_user_id": "1234"})  # one member per ID
+    assert shown() == ["", "1234"]
+    refused = client.post(bob, data={"discord_user_id": "@bob"}, follow_redirects=False)
+    assert refused.headers["location"].endswith("error=invalid_discord_id")
+    assert shown() == ["", "1234"]
+    client.post(bob, data={"discord_user_id": ""})
+    assert shown() == ["", ""]

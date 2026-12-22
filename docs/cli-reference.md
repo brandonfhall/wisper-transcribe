@@ -334,10 +334,10 @@ With `--campaign`, speaker matching is restricted to that campaign's enrolled me
 When using the Discord recording bot, you can link each campaign member to their Discord user ID so their audio track is automatically labelled without manual intervention.
 
 1. Go to **Campaigns → [your campaign]** in the web UI.
-2. In the roster table, paste the member's Discord user ID (a numeric snowflake, e.g. `123456789012345678`) into the **Discord ID** column and click **Link**.
+2. Under **At this table**, paste the member's Discord user ID (a numeric snowflake, e.g. `123456789012345678`) into their **Discord user ID** field and click **Save**. Save it empty to unlink.
 3. When the bot records a session and that user speaks, their per-user track is automatically tagged with their wisper profile name.
 
-To find a Discord user ID: enable Developer Mode in Discord → right-click the user → *Copy User ID*. Each ID can only be bound to one roster member per campaign.
+To find a Discord user ID: enable Developer Mode in Discord → right-click the user → *Copy User ID*. Each ID can only be bound to one roster member per campaign; saving it on another member moves it.
 
 ---
 
