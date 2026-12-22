@@ -584,7 +584,7 @@ def test_capture_writes_keep_edits_made_during_recording(tmp_path):
 
 def test_capture_code_uses_targeted_writers():
     src = Path(__file__).parent.parent / "src" / "wisper_transcribe" / "web"
-    offenders = [f.name for f in (src / "discord_bot.py", src / "local_capture.py", src / "jobs.py")
+    offenders = [f.name for f in (src / "discord_bot.py", src / "local_capture.py", *(src / "jobs").glob("*.py"))
                  if "save_recording(" in f.read_text(encoding="utf-8")]
     assert offenders == []
 

@@ -138,7 +138,7 @@ def test_run_job_captures_log_lines(tmp_path):
         kwargs={"no_diarize": True, "device": "cpu"},
     )
 
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=out_md):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", return_value=out_md):
         q._run_job(job)
 
     assert job.status == COMPLETED
@@ -159,7 +159,7 @@ def test_run_job_records_error_on_failure(tmp_path):
         kwargs={},
     )
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=RuntimeError("boom")):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=RuntimeError("boom")):
         try:
             q._run_job(job)
         except RuntimeError:
@@ -192,7 +192,7 @@ async def test_worker_does_not_revive_cancelled_pending_job():
     from wisper_transcribe.web.jobs import FAILED
 
     q = _make_queue()
-    with patch("wisper_transcribe.web.jobs.process_file") as mock_process:
+    with patch("wisper_transcribe.web.jobs.transcription.process_file") as mock_process:
         job = q.submit("/tmp/a.mp3", model_size="tiny", no_diarize=True)
         assert q.cancel(job.id) is True
         assert job.status == FAILED
@@ -231,7 +231,7 @@ async def test_server_shutdown_mid_job_records_it_interrupted_not_completed(tmp_
         raise RuntimeError("thread outlived the server")
 
     q = _make_queue()
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_slow), \
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_slow), \
             patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=_fake_convert):
         job = q.submit(str(upload), model_size="tiny", no_diarize=True)
         q.start()
@@ -262,7 +262,7 @@ def test_cancel_completed_job_returns_false():
 
 
 def test_run_job_completed_after_post_process(tmp_path):
-    """COMPLETED status must not be set until _run_post_process finishes.
+    """COMPLETED status must not be set until run_post_process finishes.
 
     Otherwise the SSE stream fires 'done' while the LLM is still generating
     the campaign summary.
@@ -289,8 +289,8 @@ def test_run_job_completed_after_post_process(tmp_path):
         post_summarize=True,
     )
 
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=out_md):
-        with patch.object(q, "_run_post_process", side_effect=fake_post_process):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", return_value=out_md):
+        with patch("wisper_transcribe.web.jobs.transcription.run_post_process", side_effect=fake_post_process):
             q._run_job(job)
 
     # Post-process must have been called while job was still RUNNING
@@ -310,7 +310,8 @@ def test_append_log_caps_log_lines_and_tracks_dropped():
     """job.append_log trims the oldest lines once _MAX_LOG_LINES is
     exceeded and counts them in log_lines_dropped, rather than growing
     log_lines without bound."""
-    from wisper_transcribe.web.jobs import Job, _MAX_LOG_LINES
+    from wisper_transcribe.web.jobs import Job
+    from wisper_transcribe.web.jobs.model import _MAX_LOG_LINES
     from datetime import datetime
 
     job = Job(id="log-cap-test", status="running", created_at=datetime.now(), input_path="/tmp/a.mp3", kwargs={})
@@ -384,7 +385,7 @@ def test_prune_finished_jobs_caps_terminal_jobs_only(monkeypatch):
     the OLDEST terminal jobs are dropped first. PENDING/RUNNING jobs are
     never pruned, even when the terminal-job count alone exceeds the cap."""
     from wisper_transcribe.web.jobs import COMPLETED, FAILED, PENDING, RUNNING
-    import wisper_transcribe.web.jobs as jobs_mod
+    import wisper_transcribe.web.jobs.queue as jobs_mod
 
     monkeypatch.setattr(jobs_mod, "_MAX_RETAINED_JOBS", 3)
 
@@ -425,7 +426,7 @@ def test_cancel_pending_job_triggers_prune(monkeypatch):
     without ever passing through the worker's finally block) still gets
     swept by the retention cap."""
     from wisper_transcribe.web.jobs import COMPLETED
-    import wisper_transcribe.web.jobs as jobs_mod
+    import wisper_transcribe.web.jobs.queue as jobs_mod
 
     monkeypatch.setattr(jobs_mod, "_MAX_RETAINED_JOBS", 1)
 
@@ -467,7 +468,7 @@ def test_on_complete_callback_invoked_after_completion(tmp_path):
     )
     q._on_complete_callbacks[job.id] = lambda j: calls.append(j)
 
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=out_md):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", return_value=out_md):
         q._run_job(job)
 
     assert len(calls) == 1
@@ -493,7 +494,7 @@ def test_on_complete_callback_not_invoked_on_failure(tmp_path):
     )
     q._on_complete_callbacks[job.id] = lambda j: calls.append(j)
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=RuntimeError("oops")):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=RuntimeError("oops")):
         try:
             q._run_job(job)
         except RuntimeError:
@@ -523,7 +524,7 @@ def test_on_error_callback_invoked_after_failure(tmp_path):
     q._on_error_callbacks[job.id] = lambda j: calls.append(j)
     q._on_complete_callbacks[job.id] = lambda j: complete_calls.append(j)
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=RuntimeError("oops")):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=RuntimeError("oops")):
         try:
             q._run_job(job)
         except RuntimeError:
@@ -555,7 +556,7 @@ def test_on_error_callback_invoked_on_cancellation(tmp_path):
     job._cancel_event.set()
     q._on_error_callbacks[job.id] = lambda j: calls.append(j)
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=InterruptedError("Job cancelled by user")):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=InterruptedError("Job cancelled by user")):
         q._run_job(job)
 
     assert len(calls) == 1
@@ -588,8 +589,8 @@ def test_run_job_captures_output_only_while_it_runs(tmp_path):
 
     job = Job(id="capture-id", status="running", created_at=datetime.now(),
               input_path=str(tmp_path / "audio.mp3"), kwargs={})
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
-         patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=False):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process), \
+         patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=False):
         JobQueue()._run_job(job)
 
     assert job.log_lines[:2] == ["a status line", "Generating: ··"]
@@ -757,7 +758,7 @@ def test_non_temp_input_not_moved(tmp_path):
     )
 
     fake_pf = _fake_process_file_with_segments(out_md, [seg])
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=fake_pf):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=fake_pf):
         q._run_job(job)
 
     assert job.status == COMPLETED
@@ -835,10 +836,10 @@ def _run_upload_job(tmp_dir, out_dir, *, suffix=".mp4", stem="Session 12", diari
         seen["excerpt_input"] = Path(job_.input_path)
         (Path(output_path).parent / f"{Path(output_path).stem}_excerpt_SPEAKER_00.mp3").write_bytes(b"m")
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process), \
             patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=_convert), \
             patch("wisper_transcribe.audio_utils.encode_flac", side_effect=encode), \
-            patch("wisper_transcribe.web.jobs._extract_speaker_excerpts", side_effect=_excerpts):
+            patch("wisper_transcribe.web.jobs.transcription._extract_speaker_excerpts", side_effect=_excerpts):
         try:
             q._run_job(job)
         except Exception:
@@ -1109,9 +1110,9 @@ def test_recording_input_is_never_moved_deleted_or_registered(tmp_path, monkeypa
             DiarizationSegment(start=0.0, end=1.0, speaker="SPEAKER_00")]
         return md
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process), \
             patch("wisper_transcribe.audio_utils.encode_flac", side_effect=_fake_encode_flac) as enc, \
-            patch("wisper_transcribe.web.jobs._extract_speaker_excerpts"):
+            patch("wisper_transcribe.web.jobs.transcription._extract_speaker_excerpts"):
         q._run_job(job)
 
     assert job.status == "completed"
@@ -1137,7 +1138,7 @@ def test_needs_extraction_is_frozen_at_submit(tmp_path, monkeypatch):
         md.write_text("# Frozen", encoding="utf-8")
         return md
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process), \
             patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=_fake_convert), \
             patch("wisper_transcribe.audio_utils.encode_flac", side_effect=_fake_encode_flac):
         q._run_job(job)
@@ -1148,7 +1149,8 @@ def test_needs_extraction_is_frozen_at_submit(tmp_path, monkeypatch):
 
 
 def test_delete_temp_upload_only_touches_wisper_upload_folders(tmp_path):
-    from wisper_transcribe.web.jobs import Job, _delete_temp_upload
+    from wisper_transcribe.web.jobs import Job
+    from wisper_transcribe.web.jobs.artifacts import _delete_temp_upload
 
     safe = tmp_path / "keepme"
     safe.mkdir()
@@ -1221,7 +1223,7 @@ def test_run_enroll_job_success_calls_enroll_profiles_and_completes(tmp_path, ou
     )
 
     with patch("wisper_transcribe.web.enroll_shared.enroll_profiles") as mock_enroll_profiles:
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     mock_enroll_profiles.assert_called_once()
     kw = mock_enroll_profiles.call_args.kwargs
@@ -1259,7 +1261,7 @@ def test_run_enroll_job_progress_lines_land_in_log(tmp_path, out_env):
             progress("Extracting embedding for Alice (1/1)…")
 
     with patch("wisper_transcribe.web.enroll_shared.enroll_profiles", side_effect=fake_enroll_profiles):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert job.status == COMPLETED
     assert "Converting audio…" in job.log_lines
@@ -1284,7 +1286,7 @@ def test_run_enroll_job_missing_audio_sets_generic_error(tmp_path, out_env):
         device="cpu",
     )
 
-    q._run_enroll_job(job)
+    q._run_job(job)
 
     assert job.status == FAILED
     assert job.error == "Source audio not available"
@@ -1309,7 +1311,7 @@ def test_run_enroll_job_missing_sidecar_sets_generic_error(tmp_path, out_env):
         device="cpu",
     )
 
-    q._run_enroll_job(job)
+    q._run_job(job)
 
     assert job.status == FAILED
     assert job.error == "Source audio not available"
@@ -1338,7 +1340,7 @@ def test_run_enroll_job_exception_sets_generic_error_not_path(tmp_path, out_env)
 
     boom = RuntimeError(f"couldn't decode {tmp_path / 'session01.mp3'}")
     with patch("wisper_transcribe.web.enroll_shared.enroll_profiles", side_effect=boom):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert job.status == FAILED
     assert job.error == "Enrollment failed"
@@ -1373,7 +1375,7 @@ def test_transcription_error_does_not_leak_paths(tmp_path):
     job = _make_failed_job("transcription", None, input_path=secret)
 
     with patch(
-        "wisper_transcribe.web.jobs.process_file",
+        "wisper_transcribe.web.jobs.transcription.process_file",
         side_effect=RuntimeError(f"ffmpeg failed on {secret}"),
     ):
         try:
@@ -1395,8 +1397,7 @@ def test_llm_job_error_is_generic(tmp_path):
     md.write_text("body", encoding="utf-8")
     job = _make_failed_job(JOB_REFINE, None, llm_transcript_path=str(md))
 
-    with patch.object(
-        JobQueue, "_do_llm_work",
+    with patch("wisper_transcribe.web.jobs.llm._do_llm_work",
         side_effect=RuntimeError(f"cannot open {tmp_path}/secret.bin"),
     ):
         try:
@@ -1446,9 +1447,8 @@ def test_standalone_llm_job_fails_when_provider_unavailable(tmp_path, job_type):
 def test_post_process_soft_fails_when_provider_unavailable(tmp_path):
     """Chained after a transcription, a provider failure is logged and the
     step skipped: the transcript is already saved."""
-    from wisper_transcribe.web.jobs import JobQueue
+    from wisper_transcribe.web.jobs import llm
 
-    q = JobQueue()
     md = tmp_path / "t.md"
     md.write_text("**Alice:** hello\n", encoding="utf-8")
     job = _make_failed_job("transcription", None, post_summarize=True)
@@ -1456,7 +1456,7 @@ def test_post_process_soft_fails_when_provider_unavailable(tmp_path):
     with patch("wisper_transcribe.llm.get_client", return_value=_UnavailableClient()), \
          patch("wisper_transcribe.speaker_manager.load_profiles", return_value={}), \
          patch("wisper_transcribe.config.load_config", return_value={"llm_provider": "ollama"}):
-        q._run_post_process(job, md)
+        llm.run_post_process(job, md)
 
     assert any(line.startswith("Summarize failed") for line in job.log_lines)
     assert not any("Post-processing failed" in line for line in job.log_lines)
@@ -1470,7 +1470,7 @@ def test_file_not_found_maps_to_short_safe_message():
     job = _make_failed_job("transcription", None)
 
     with patch(
-        "wisper_transcribe.web.jobs.process_file",
+        "wisper_transcribe.web.jobs.transcription.process_file",
         side_effect=FileNotFoundError("/tmp/gone/file.mp3"),
     ):
         try:
@@ -1492,7 +1492,7 @@ def test_cancelled_error_string_is_preserved():
     job = _make_failed_job("transcription", None)
 
     with patch(
-        "wisper_transcribe.web.jobs.process_file",
+        "wisper_transcribe.web.jobs.transcription.process_file",
         side_effect=InterruptedError("Job cancelled by user"),
     ):
         q._run_job(job)
@@ -1504,16 +1504,14 @@ def test_cancelled_error_string_is_preserved():
 def test_post_process_log_line_is_generic(tmp_path):
     """The post-processing failure line appended to job.log_lines (also
     rendered in the UI) never carries raw exception text."""
-    from wisper_transcribe.web.jobs import JobQueue
+    from wisper_transcribe.web.jobs import llm
 
-    q = JobQueue()
     job = _make_failed_job("transcription", None, post_refine=True)
 
-    with patch.object(
-        JobQueue, "_do_llm_work",
+    with patch("wisper_transcribe.web.jobs.llm._do_llm_work",
         side_effect=RuntimeError(f"boom at {tmp_path}/x"),
     ):
-        q._run_post_process(job, tmp_path / "t.md")
+        llm.run_post_process(job, tmp_path / "t.md")
 
     assert any("Post-processing failed — see server logs" == l for l in job.log_lines)
     assert not any(str(tmp_path) in l for l in job.log_lines)
@@ -1921,7 +1919,7 @@ def test_run_live_job_calls_run_live_loop_and_completes(tmp_path):
     job = q.submit_live("rec-123", str(out), model_size="tiny", device="cpu", mic_label="Brandon")
 
     with patch("wisper_transcribe.web.live_transcribe.run_live_loop") as mock_loop:
-        q._run_live_job(job)
+        q._run_job(job)
 
     mock_loop.assert_called_once()
     call_kwargs = mock_loop.call_args
@@ -1966,7 +1964,7 @@ def test_run_live_job_builds_a_speaker_labeler_from_the_session(tmp_path):
     with patch("wisper_transcribe.web.live_speakers.build_labeler",
                return_value=sentinel) as build, \
          patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
-        q._run_live_job(job)
+        q._run_job(job)
     assert build.call_args.args == ("test-table", "alice", "cpu")
     assert loop.call_args.kwargs["labeler"] is sentinel
 
@@ -1977,7 +1975,7 @@ def test_run_live_job_passes_configured_hotwords_to_the_loop(tmp_path):
                         hotwords=["Kyra", "Golarion"])
     with patch("wisper_transcribe.web.live_speakers.build_labeler", return_value=None), \
          patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
-        q._run_live_job(job)
+        q._run_job(job)
     assert loop.call_args.kwargs["hotwords"] == ["Kyra", "Golarion"]
 
 
@@ -1990,7 +1988,7 @@ def test_run_live_job_uses_a_discord_buffers_attribute_and_skips_voice_matching(
     assert job.live_ring_buffer is buf
     with patch("wisper_transcribe.web.live_speakers.build_labeler") as build, \
          patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
-        q._run_live_job(job)
+        q._run_job(job)
     build.assert_not_called()
     assert loop.call_args.kwargs["attribute"] == buf.attribute
     assert loop.call_args.kwargs["labeler"] is None
@@ -2011,7 +2009,7 @@ def test_run_live_job_wires_get_noise_floor_reading_job_kwargs_live(tmp_path):
         captured["get_noise_floor"] = kwargs["get_noise_floor"]
 
     with patch("wisper_transcribe.web.live_transcribe.run_live_loop", side_effect=fake_run_live_loop):
-        q._run_live_job(job)
+        q._run_job(job)
 
     assert captured["get_noise_floor"]() == 150.0
     q.set_live_noise_floor(job.id, 500.0)
@@ -2030,7 +2028,7 @@ def test_run_live_job_on_line_appends_job_live_lines_and_markdown(tmp_path):
         on_line(LiveLine(speaker="You", text="hello world", start_s=1.0, end_s=2.5))
 
     with patch("wisper_transcribe.web.live_transcribe.run_live_loop", side_effect=fake_run_live_loop):
-        q._run_live_job(job)
+        q._run_job(job)
 
     assert len(job.live_lines) == 1
     assert job.live_lines[0]["speaker"] == "You"
@@ -2042,7 +2040,7 @@ def test_run_live_job_on_line_appends_job_live_lines_and_markdown(tmp_path):
 
 def test_run_live_job_exception_still_completes_not_failed(tmp_path):
     """A live session ending abnormally reads as 'session ended', not a
-    raw failure -- see _run_live_job's docstring."""
+    raw failure -- see run_live_job's docstring."""
     from wisper_transcribe.web.jobs import COMPLETED, JobQueue
 
     q = JobQueue()
@@ -2050,7 +2048,7 @@ def test_run_live_job_exception_still_completes_not_failed(tmp_path):
     job = q.submit_live("rec-123", str(out))
 
     with patch("wisper_transcribe.web.live_transcribe.run_live_loop", side_effect=RuntimeError("boom")):
-        q._run_live_job(job)  # must not raise
+        q._run_job(job)  # must not raise
 
     assert job.status == COMPLETED
     assert job.finished_at is not None
@@ -2105,7 +2103,8 @@ def test_worker_runs_live_job_normally_when_stop_event_not_yet_set(tmp_path):
 def test_append_live_line_caps_and_tracks_dropped():
     from datetime import datetime
 
-    from wisper_transcribe.web.jobs import Job, _MAX_LIVE_LINES
+    from wisper_transcribe.web.jobs import Job
+    from wisper_transcribe.web.jobs.model import _MAX_LIVE_LINES
 
     job = Job(id="live-cap-test", status="running", created_at=datetime.now(), input_path="", kwargs={})
     total = _MAX_LIVE_LINES + 100
@@ -2199,22 +2198,23 @@ def test_job_fails_when_transcript_already_exists(tmp_path):
     from wisper_transcribe.web.jobs import FAILED
 
     q, job = _transcription_job(tmp_path)
-    with patch("wisper_transcribe.web.jobs.process_file",
+    with patch("wisper_transcribe.web.jobs.transcription.process_file",
                side_effect=TranscriptExistsError("session")) as mock_pf:
         with pytest.raises(TranscriptExistsError):
-            q._run_transcription_job(job)
+            q._run_job(job)
     assert mock_pf.call_args.kwargs["skip_existing"] is False
     assert job.status == FAILED
     assert job.error == "Transcript already exists"
 
 
 def test_job_fails_when_reported_transcript_is_missing(tmp_path):
-    from wisper_transcribe.web.jobs import FAILED, TranscriptMissingError
+    from wisper_transcribe.web.jobs import FAILED
+    from wisper_transcribe.web.jobs.model import TranscriptMissingError
 
     q, job = _transcription_job(tmp_path)
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=tmp_path / "nowhere.md"):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", return_value=tmp_path / "nowhere.md"):
         with pytest.raises(TranscriptMissingError):
-            q._run_transcription_job(job)
+            q._run_job(job)
     assert job.status == FAILED
     assert job.error == "Transcript file missing after write"
     assert any("Transcripts folder:" in line for line in job.log_lines)
@@ -2255,7 +2255,8 @@ def test_job_target_is_none_for_a_new_name(tmp_path):
 
 
 def test_missing_transcript_after_write_names_a_campaign_folder(tmp_path):
-    from wisper_transcribe.web.jobs import FAILED, JobQueue, TranscriptMissingError
+    from wisper_transcribe.web.jobs import FAILED, JobQueue
+    from wisper_transcribe.web.jobs.model import TranscriptMissingError
 
     folder = tmp_path / "Game"
     folder.mkdir()
@@ -2263,9 +2264,9 @@ def test_missing_transcript_after_write_names_a_campaign_folder(tmp_path):
     audio.write_bytes(b"fake")
     q = JobQueue()
     job = q.submit(str(audio), original_stem="session", output_dir=str(folder))
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=folder / "nowhere.md"):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", return_value=folder / "nowhere.md"):
         with pytest.raises(TranscriptMissingError):
-            q._run_transcription_job(job)
+            q._run_job(job)
     assert job.status == FAILED
     assert job.error == "Transcript file missing after write"
     assert any(str(folder) in line for line in job.log_lines)
@@ -2323,7 +2324,7 @@ def test_run_enroll_job_stored_embeddings_without_audio_completes(tmp_path, out_
     job = q.submit_enroll(md_path=str(md_path), transcript_name="session01",
                           groups={"Alice": ["SPEAKER_00"]}, device="cpu")
     with patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=AssertionError):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert job.status == COMPLETED
     from wisper_transcribe.speaker_manager import load_profiles
@@ -2337,7 +2338,7 @@ def test_run_enroll_job_partial_logs_skipped_name_and_completes(tmp_path, out_en
     q = JobQueue()
     job = q.submit_enroll(md_path=str(md_path), transcript_name="session01",
                           groups={"Alice": ["SPEAKER_00"], "Brad": ["SPEAKER_01"]}, device="cpu")
-    q._run_enroll_job(job)
+    q._run_job(job)
 
     assert job.status == COMPLETED
     assert any("Skipped Brad" in line for line in job.log_lines)
@@ -2353,7 +2354,7 @@ def test_run_enroll_job_old_embedding_space_without_audio_fails(tmp_path, out_en
     q = JobQueue()
     job = q.submit_enroll(md_path=str(md_path), transcript_name="session01",
                           groups={"Alice": ["SPEAKER_00"]}, device="cpu")
-    q._run_enroll_job(job)
+    q._run_job(job)
 
     assert job.status == FAILED
     assert job.error == "Source audio not available"
@@ -2371,7 +2372,7 @@ def test_run_enroll_job_old_embedding_space_with_audio_extracts(tmp_path, out_en
          patch("wisper_transcribe.speaker_manager.extract_embedding",
                return_value=np.array([0.0, 1.0, 0.0])) as ext, \
          patch("wisper_transcribe.speaker_manager._save_reference_clip"):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert job.status == COMPLETED
     ext.assert_called_once()
@@ -2402,9 +2403,9 @@ def test_rerun_from_the_kept_flac_leaves_the_audio_alone(tmp_path, monkeypatch):
         _result_store["speaker_map"] = {"SPEAKER_00": "Speaker 1"}
         return md
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process), \
             patch("wisper_transcribe.audio_utils.encode_flac") as encode, \
-            patch("wisper_transcribe.web.jobs._extract_speaker_excerpts"):
+            patch("wisper_transcribe.web.jobs.transcription._extract_speaker_excerpts"):
         q._run_job(job)
 
     assert job.status == "completed"
@@ -2582,7 +2583,7 @@ def test_journal_job_error_is_generic(tmp_path, llm_out_dir, monkeypatch):
     import wisper_transcribe.llm as llm_mod
     with patch.object(llm_mod, "get_client", _boom):
         with pytest.raises(RuntimeError):
-            q._run_journal_job(job)
+            q._run_job(job)
 
     assert job.status == FAILED
     assert job.error == "Journal update failed — see server logs"
@@ -2612,8 +2613,8 @@ def test_cancel_during_post_process_keeps_the_transcription_job(tmp_path):
     completed: list[str] = []
     q._on_complete_callbacks[job.id] = lambda j: completed.append(j.id)
 
-    with patch("wisper_transcribe.web.jobs.process_file", return_value=out_md), \
-            patch.object(JobQueue, "_do_llm_work",
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", return_value=out_md), \
+            patch("wisper_transcribe.web.jobs.llm._do_llm_work",
                          side_effect=InterruptedError("Job cancelled by user")):
         q._run_job(job)
 

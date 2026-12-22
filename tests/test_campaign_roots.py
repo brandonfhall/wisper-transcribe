@@ -368,7 +368,7 @@ def _fake_encode(src, dst):
 def test_keep_audio_writes_to_the_data_dir_for_a_campaign_root(vault, tmp_path):
     from unittest.mock import patch
 
-    from wisper_transcribe.web import jobs
+    from wisper_transcribe.web.jobs import artifacts
 
     _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Session 1")
@@ -377,7 +377,7 @@ def test_keep_audio_writes_to_the_data_dir_for_a_campaign_root(vault, tmp_path):
     wav.write_bytes(b"RIFF")
     job = _job(wav)
     with patch("wisper_transcribe.audio_utils.encode_flac", side_effect=_fake_encode):
-        jobs._keep_audio(job, md)
+        artifacts._keep_audio(job, md)
     assert Path(job.input_path) == _files(tid) / "Session 1.flac"
     assert Path(job.input_path).is_file()
     assert not list((vault / "Transcripts").glob("*.flac"))
@@ -386,7 +386,7 @@ def test_keep_audio_writes_to_the_data_dir_for_a_campaign_root(vault, tmp_path):
 def test_keep_audio_keeps_none_when_the_vault_transcript_has_no_row(vault, tmp_path):
     from unittest.mock import patch
 
-    from wisper_transcribe.web import jobs
+    from wisper_transcribe.web.jobs import artifacts
 
     _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Unregistered")
@@ -394,7 +394,7 @@ def test_keep_audio_keeps_none_when_the_vault_transcript_has_no_row(vault, tmp_p
     wav.write_bytes(b"RIFF")
     job = _job(wav)
     with patch("wisper_transcribe.audio_utils.encode_flac", side_effect=_fake_encode):
-        jobs._keep_audio(job, md)
+        artifacts._keep_audio(job, md)
     assert job.input_path == ""
     assert not list((vault / "Transcripts").glob("*.flac"))
     assert ts.audio_target(md) is None
@@ -918,7 +918,7 @@ def test_excerpts_for_a_vault_transcript_are_cut_into_the_data_dir(vault, tmp_pa
     import types
     from unittest.mock import patch
 
-    from wisper_transcribe.web import jobs
+    from wisper_transcribe.web.jobs import artifacts
 
     _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Session 1")
@@ -929,8 +929,8 @@ def test_excerpts_for_a_vault_transcript_are_cut_into_the_data_dir(vault, tmp_pa
     def fake_ffmpeg(cmd, **_kw):
         Path(cmd[-1]).write_bytes(b"ID3")
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run", side_effect=fake_ffmpeg):
-        jobs._extract_speaker_excerpts(job, md, aligned_segments=[seg], diarization_segments=[])
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run", side_effect=fake_ffmpeg):
+        artifacts._extract_speaker_excerpts(job, md, aligned_segments=[seg], diarization_segments=[])
     assert sorted(p.name for p in _files(tid).iterdir()) == [
         "Session 1_excerpt_SPEAKER_00.mp3", "Session 1_excerpt_SPEAKER_00.txt"]
     assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == ["Session 1.md"]
@@ -942,13 +942,13 @@ def test_excerpts_are_not_cut_for_an_unregistered_vault_transcript(vault, tmp_pa
     import types
     from unittest.mock import patch
 
-    from wisper_transcribe.web import jobs
+    from wisper_transcribe.web.jobs import artifacts
 
     _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Loose")
     seg = types.SimpleNamespace(speaker="SPEAKER_00", start=0.0, end=5.0, text="Hi")
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as run:
-        jobs._extract_speaker_excerpts(_job(tmp_path / "a.wav"), md, aligned_segments=[seg],
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as run:
+        artifacts._extract_speaker_excerpts(_job(tmp_path / "a.wav"), md, aligned_segments=[seg],
                                        diarization_segments=[])
     run.assert_not_called()
     assert sorted(p.name for p in (vault / "Transcripts").iterdir()) == ["Loose.md"]

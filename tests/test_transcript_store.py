@@ -375,7 +375,7 @@ def _src_lines():
 # (file, text on the line) pairs allowed to call .write_text() directly.
 _WRITE_TEXT_ALLOWED = {
     ("web/app.py", "_sj.write_text"),                   # server.json runtime pointer
-    ("web/jobs.py", "Path(job.live_output_path).write_text("),  # live draft, appended line by line
+    ("web/jobs/live.py", "Path(job.live_output_path).write_text("),  # live draft, appended line by line
     ("db.py", "path.write_text("),                        # migration import report
 }
 
@@ -986,8 +986,8 @@ def test_recording_transcript_in_the_data_dir_has_no_audio_row_and_keeps_combine
             DiarizationSegment(start=0.0, end=1.0, speaker="SPEAKER_00")]
         return md
 
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process), \
-            patch("wisper_transcribe.web.jobs._extract_speaker_excerpts"):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process), \
+            patch("wisper_transcribe.web.jobs.transcription._extract_speaker_excerpts"):
         queue._run_job(job)
 
     assert job.status == "completed"

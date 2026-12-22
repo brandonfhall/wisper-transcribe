@@ -816,7 +816,8 @@ def test_extract_speaker_excerpts_registers_clips_with_sanitised_labels(out):
     from unittest.mock import MagicMock, patch
 
     from wisper_transcribe.models import AlignedSegment
-    from wisper_transcribe.web.jobs import COMPLETED, Job, _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import COMPLETED, Job
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
 
     md = _touch(out / "s01.md")
     tid = ts.register(out / "s01.md", origin="job")
@@ -829,7 +830,7 @@ def test_extract_speaker_excerpts_registers_clips_with_sanitised_labels(out):
         Path(cmd[-1]).write_bytes(b"mp3")
         return MagicMock(returncode=0)
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run", side_effect=fake_ffmpeg):
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run", side_effect=fake_ffmpeg):
         _extract_speaker_excerpts(job, md, aligned_segments=aligned)
 
     owner = fr.Owner("transcript", tid)
@@ -842,14 +843,15 @@ def test_extract_speaker_excerpts_skips_a_clip_ffmpeg_did_not_write(out):
     from unittest.mock import patch
 
     from wisper_transcribe.models import AlignedSegment
-    from wisper_transcribe.web.jobs import COMPLETED, Job, _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import COMPLETED, Job
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
 
     md = _touch(out / "s01.md")
     tid = ts.register(out / "s01.md", origin="job")
     job = Job(id="j1", status=COMPLETED, created_at=datetime.now(),
               input_path=str(_touch(out / "in.mp3")), kwargs={}, output_path=str(md))
     aligned = [AlignedSegment(start=0.0, end=5.0, text="Hello", speaker="SPEAKER_00")]
-    with patch("wisper_transcribe.web.jobs.subprocess.run", side_effect=OSError("no ffmpeg")):
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run", side_effect=OSError("no ffmpeg")):
         _extract_speaker_excerpts(job, md, aligned_segments=aligned)
     owner = fr.Owner("transcript", tid)
     assert _row(owner, "excerpt", "SPEAKER_00") is None
@@ -1159,9 +1161,9 @@ _WRITE_SITES = [
     ("transcript_store.py", "_register_summary", "add_if_owned"),
     ("transcript_sidecar.py", "write_sidecar", "add_if_owned"),
     ("transcript_store.py", "set_audio", "file_registry.add("),
-    ("web/jobs.py", "_extract_speaker_excerpts", "add_if_owned"),
-    ("web/jobs.py", "_do_llm_work", "add_if_owned"),
-    ("web/jobs.py", "_run_live_job", "add_if_owned"),
+    ("web/jobs/artifacts.py", "_extract_speaker_excerpts", "add_if_owned"),
+    ("web/jobs/llm.py", "_do_llm_work", "add_if_owned"),
+    ("web/jobs/live.py", "run_live_job", "add_if_owned"),
     ("cli/llm_cmds.py", "refine", "add_if_owned"),
     ("cli/llm_cmds.py", "summarize", "add_if_owned"),
     ("speaker_manager.py", "enroll_speaker", "add_if_owned"),
