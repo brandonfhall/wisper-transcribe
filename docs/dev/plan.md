@@ -166,8 +166,8 @@ Each phase is committed separately and **pauses for PM review**. **Docs are upda
 | File | Change |
 |---|---|
 | config.py | Add `torch_device_string()`; extend `get_device()`. `resolve_compute_type()` unchanged (CT2-only). |
-| cli.py:29 | Add `"intel"` to `--device` `click.Choice`. |
-| cli.py:202-208 | `setup` command: add `"intel": "Intel Arc GPU (XPU/OpenVINO)"` label + note (transcription=OpenVINO, diarization=XPU). |
+| cli/transcribe_cmd.py | Add `"intel"` to `--device` `click.Choice`. |
+| cli/setup_cmd.py | `setup` command: add `"intel": "Intel Arc GPU (XPU/OpenVINO)"` label + note (transcription=OpenVINO, diarization=XPU). |
 | web/routes/config.py:28 | Add `"intel"` to the device choices array. |
 | docs/configuration.md, docs/cli-reference.md | Document the `intel` device value. |
 
@@ -370,7 +370,7 @@ CMD ["--help"]
 
 Representative branch points (most handled via the `auto`-resolve + `torch_device_string` helper, so few need bespoke logic):
 
-- **Choice lists:** cli.py:29, web/routes/config.py:28 — add `"intel"`.
+- **Choice lists:** cli/transcribe_cmd.py, web/routes/config.py:28 — add `"intel"`.
 - **Detection/resolve:** config.py:148 (`get_device`), pipeline.py:375 & pipeline.py:594 (`auto`→`get_device`, already generic), transcriber.py:167.
 - **Backend dispatch:** transcriber.py:171 (add intel branch beside MLX).
 - **torch `.to(device)`:** diarizer.py:120, speaker_manager.py:118-120 — route through `torch_device_string`.

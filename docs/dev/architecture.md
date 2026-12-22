@@ -29,7 +29,10 @@ Current-state technical reference: what each part does and why it is built that 
 
 ```
 src/wisper_transcribe/
-├── cli.py               Click entry points; delegates to pipeline/managers. Setup wizard, server command, --debug/--verbose
+├── cli/                 Click entry points; delegate to pipeline/managers. One module per command group, registered on `main` by `cli/__init__.py`
+│   ├── _root.py         `main` group, UTF-8 stdio, database errors as clean messages
+│   ├── _llm.py          LLM client and model listing shared by commands; call as `_llm.<name>()` so one patch target covers them all
+│   └── *_cmd(s).py      transcribe, server, setup, config, speaker (+ enroll), campaign, transcript (+ fix), llm (refine/summarize), record, search, db, storage
 ├── pipeline.py          Orchestrator: process_file(), process_folder(), CLI enrollment prompts
 ├── transcriber.py       faster-whisper wrapper, lazy model cache, CUDA DLL path fix, MLX dispatch
 ├── ml_worker.py         Warm spawned child for the four GPU functions; thread-local delegation and Stop → terminate (see "Job cancellation / ML worker")
@@ -283,7 +286,7 @@ speechbrain 1.0's guard against lazy-loading optional integrations checks for `"
 `transcriber.load_model()` finds `cublas64_12.dll` in PyTorch's `nvidia-cublas` package or the CUDA Toolkit and adds it via `os.add_dll_directory()`; CTranslate2 can't load without it.
 
 ### UTF-8 stdio
-`cli.py` (at import) and `web/app.py` reconfigure `sys.stdout`/`stderr` to UTF-8 with `errors="replace"`. Legacy Windows code pages can't encode the box-drawing and arrow characters written via `tqdm.write()`, which otherwise crashes a successful job. `app.py` repeats it because `uvicorn --reload` imports the app in a fresh subprocess that never runs `cli.py`.
+`cli/_root.py` (at import) and `web/app.py` reconfigure `sys.stdout`/`stderr` to UTF-8 with `errors="replace"`. Legacy Windows code pages can't encode the box-drawing and arrow characters written via `tqdm.write()`, which otherwise crashes a successful job. `app.py` repeats it because `uvicorn --reload` imports the app in a fresh subprocess that never runs `cli.py`.
 
 ### tqdm monitor thread
 `tqdm.monitor_interval = 0` is set in `app.py` and per job in `jobs.py` (`--reload` imports the app in a fresh subprocess). Otherwise tqdm's `TMonitor` daemon thread hangs Ctrl+C on Python 3.14.
@@ -359,7 +362,7 @@ Cancel only sets `job._cancel_event`, and the job thread can't notice until its 
 - **Delegation is thread-local.** The job runner wraps the call in `ml_worker.delegating(worker, cancel_event, on_log, on_bar)`, cleared in `finally`. Each guarded function starts with `delegated_call(...)`: active → send to the worker and return; else → run locally.
 - **Waiting stays in the job thread.** `MLWorker.call()` polls the result with a short timeout, drains the log/bar queue each pass, and checks `cancel_event` and the child's liveness. Logs go to `tqdm.write` so `jobs`' capture still records them; bars set `job.progress`. On cancel: `terminate()` → `join(timeout)` → `kill()` if alive → mark dead → `InterruptedError`, which the existing runner path turns into Cancelled. No helper/drain thread: `capturing_write` must run on the job's own thread, or it raises.
 - **Errors:** the child sends the exception's type name and message. The parent re-raises `RuntimeError`, `ValueError`, `FileNotFoundError`, `MemoryError`, and `ImportError` by name, and a plain `RuntimeError` for anything else (torch/pyannote exceptions often don't unpickle). A child that exits without replying raises `RuntimeError("ML worker exited unexpectedly")`; the next call respawns.
-- **Shutdown:** `JobQueue.stop()` cancels the worker task; the `asyncio.CancelledError` path in `_worker` sets `job._cancel_event` before `MLWorker.stop()`. The event lets an LLM job inside `cancel_scope` return on its own within ~1 s; job threads run in the default executor and are joined at interpreter exit, so an unstopped LLM stream blocks exit. `app.py`'s lifespan already calls `job_queue.stop()`, and `cli.py`'s `server` passes `timeout_graceful_shutdown=3` to `uvicorn.run` so the open job-page SSE streams don't hold graceful shutdown open. The child never outlives the server.
+- **Shutdown:** `JobQueue.stop()` cancels the worker task; the `asyncio.CancelledError` path in `_worker` sets `job._cancel_event` before `MLWorker.stop()`. The event lets an LLM job inside `cancel_scope` return on its own within ~1 s; job threads run in the default executor and are joined at interpreter exit, so an unstopped LLM stream blocks exit. `app.py`'s lifespan already calls `job_queue.stop()`, and `cli/server_cmd.py` passes `timeout_graceful_shutdown=3` to `uvicorn.run` so the open job-page SSE streams don't hold graceful shutdown open. The child never outlives the server.
 - **`parallel_stages` is ignored while delegating:** the worker runs the stages one after another, and its pool would start from the server (outside the warm worker) so Stop couldn't kill it. `_transcribe_and_diarize()` checks `ml_worker.active()` before choosing the parallel path.
 - **Cost:** the first delegated call after start or a cancel loads its models in the child (seconds to tens of seconds). The server process doesn't hold models for these jobs.
 

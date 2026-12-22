@@ -18,8 +18,8 @@ from wisper_transcribe.cli import main
 
 from . import _seed
 # Import these before any autouse patch replaces them in the module namespace.
-from wisper_transcribe.cli import _get_ollama_models as _real_get_ollama_models
-from wisper_transcribe.cli import _get_lmstudio_models as _real_get_lmstudio_models
+from wisper_transcribe.cli._llm import _get_ollama_models as _real_get_ollama_models
+from wisper_transcribe.cli._llm import _get_lmstudio_models as _real_get_lmstudio_models
 
 
 # ---------------------------------------------------------------------------
@@ -32,8 +32,8 @@ from wisper_transcribe.cli import _get_lmstudio_models as _real_get_lmstudio_mod
 @pytest.fixture(autouse=True)
 def mock_local_llm_queries():
     """Block all real Ollama/LM Studio queries for every test in this module."""
-    with patch("wisper_transcribe.cli._get_ollama_models", return_value=[]), \
-         patch("wisper_transcribe.cli._get_lmstudio_models", return_value=[]):
+    with patch("wisper_transcribe.cli._llm._get_ollama_models", return_value=[]), \
+         patch("wisper_transcribe.cli._llm._get_lmstudio_models", return_value=[]):
         yield
 
 
@@ -58,7 +58,7 @@ def _make_fake_profile(tmp_path: Path, name: str, display_name: str = "", role: 
 # ---------------------------------------------------------------------------
 
 def test_ensure_utf8_stdio_reconfigures_both_streams():
-    from wisper_transcribe.cli import _ensure_utf8_stdio
+    from wisper_transcribe.cli._root import _ensure_utf8_stdio
 
     fake_out, fake_err = MagicMock(), MagicMock()
     with patch("sys.stdout", fake_out), patch("sys.stderr", fake_err):
@@ -71,7 +71,7 @@ def test_ensure_utf8_stdio_reconfigures_both_streams():
 def test_ensure_utf8_stdio_swallows_missing_reconfigure():
     """A stream without .reconfigure() (e.g. a test harness's capture
     object) must not crash startup."""
-    from wisper_transcribe.cli import _ensure_utf8_stdio
+    from wisper_transcribe.cli._root import _ensure_utf8_stdio
 
     class _NoReconfigure:
         pass
@@ -81,7 +81,7 @@ def test_ensure_utf8_stdio_swallows_missing_reconfigure():
 
 
 def test_ensure_utf8_stdio_handles_none_streams():
-    from wisper_transcribe.cli import _ensure_utf8_stdio
+    from wisper_transcribe.cli._root import _ensure_utf8_stdio
 
     with patch("sys.stdout", None), patch("sys.stderr", None):
         _ensure_utf8_stdio()  # must not raise
@@ -702,7 +702,7 @@ def test_transcribe_folder_includes_video_files(tmp_path):
          patch("wisper_transcribe.pipeline.process_folder") as mock_folder:
         mock_folder.side_effect = None
         # Drive folder logic directly to avoid process_folder mock swallowing it
-        from wisper_transcribe.cli import _audio_extensions
+        from wisper_transcribe.cli.transcribe_cmd import _audio_extensions
         found = {f.suffix.lower() for f in tmp_path.iterdir()
                  if f.suffix.lower() in _audio_extensions()}
 
@@ -750,7 +750,7 @@ def test_config_llm_ollama_pick_by_number(tmp_path, monkeypatch):
     fake_models = [("gemma4:e4b", "9.6 GB"), ("mistral-nemo:latest", "7.1 GB")]
     # New order: provider → endpoint → model-number
     user_input = "ollama\nhttp://localhost:11434\n1\n"
-    with patch("wisper_transcribe.cli._get_ollama_models", return_value=fake_models):
+    with patch("wisper_transcribe.cli._llm._get_ollama_models", return_value=fake_models):
         result = CliRunner().invoke(main, ["config", "llm"], input=user_input)
     assert result.exit_code == 0, result.output
     assert "gemma4:e4b" in result.output
@@ -765,7 +765,7 @@ def test_config_llm_ollama_pick_by_name(tmp_path, monkeypatch):
     fake_models = [("gemma4:e4b", "9.6 GB"), ("mistral-nemo:latest", "7.1 GB")]
     # New order: provider → endpoint → model-name
     user_input = "ollama\nhttp://localhost:11434\nmistral-nemo:latest\n"
-    with patch("wisper_transcribe.cli._get_ollama_models", return_value=fake_models):
+    with patch("wisper_transcribe.cli._llm._get_ollama_models", return_value=fake_models):
         result = CliRunner().invoke(main, ["config", "llm"], input=user_input)
     assert result.exit_code == 0, result.output
 
@@ -778,7 +778,7 @@ def test_config_llm_ollama_no_models_falls_back_to_text(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     # New order: provider → endpoint → model
     user_input = "ollama\nhttp://localhost:11434\nllama3.1:8b\n"
-    with patch("wisper_transcribe.cli._get_ollama_models", return_value=[]):
+    with patch("wisper_transcribe.cli._llm._get_ollama_models", return_value=[]):
         result = CliRunner().invoke(main, ["config", "llm"], input=user_input)
     assert result.exit_code == 0, result.output
 
@@ -791,7 +791,7 @@ def test_config_llm_lmstudio_wizard(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     fake_models = [("phi-3", "")]
     user_input = "lmstudio\nhttp://localhost:1234\n1\n"
-    with patch("wisper_transcribe.cli._get_lmstudio_models", return_value=fake_models):
+    with patch("wisper_transcribe.cli._llm._get_lmstudio_models", return_value=fake_models):
         result = CliRunner().invoke(main, ["config", "llm"], input=user_input)
     assert result.exit_code == 0, result.output
 
@@ -806,7 +806,7 @@ def test_config_llm_lmstudio_no_models_falls_back_to_text(tmp_path, monkeypatch)
     """When _get_lmstudio_models returns [], falls back to plain text prompt."""
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     user_input = "lmstudio\nhttp://localhost:1234\nmy-model\n"
-    with patch("wisper_transcribe.cli._get_lmstudio_models", return_value=[]):
+    with patch("wisper_transcribe.cli._llm._get_lmstudio_models", return_value=[]):
         result = CliRunner().invoke(main, ["config", "llm"], input=user_input)
     assert result.exit_code == 0, result.output
 
@@ -932,7 +932,7 @@ def test_refine_dry_run_does_not_modify_file(tmp_path, monkeypatch):
         {"original": "Kira", "corrected": "Kyra"},
         {"original": "Golarian", "corrected": "Golarion"},
     ]}
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         # Ensure the CLI sees hotwords from config.
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra, Golarion"])
         result = CliRunner().invoke(main, ["refine", str(transcript), "--no-color"])
@@ -956,7 +956,7 @@ def test_refine_apply_writes_backup_and_updates_file(tmp_path, monkeypatch):
     fake_client.complete_json.return_value = {"changes": [
         {"original": "Kira", "corrected": "Kyra"},
     ]}
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(main, ["refine", str(transcript), "--apply", "--no-color"])
 
@@ -986,7 +986,7 @@ def test_refine_unknown_task_surfaces_suggestions(tmp_path, monkeypatch):
             "suggested_name": "Bob", "confidence": 0.9, "reason": "greeting",
         }]},
     ]
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(
             main, ["refine", str(transcript), "--tasks", "vocabulary,unknown", "--no-color"]
@@ -1047,7 +1047,7 @@ def test_summarize_writes_sidecar_file(tmp_path, monkeypatch):
     fake_client.provider = "anthropic"
     fake_client.model = "claude-sonnet-4-6"
     fake_client.complete_json.return_value = _SUMMARY_PAYLOAD
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         result = CliRunner().invoke(main, ["summarize", str(transcript)])
 
     assert result.exit_code == 0, result.output
@@ -1086,7 +1086,7 @@ def test_summarize_with_refine_applies_and_summarizes(tmp_path, monkeypatch):
         {"changes": [{"original": "Kira", "corrected": "Kyra"}]},
         _SUMMARY_PAYLOAD,
     ]
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(
             main, ["summarize", str(transcript), "--refine"]
@@ -1120,7 +1120,7 @@ def test_summarize_refine_failure_falls_through(tmp_path, monkeypatch):
         LLMUnavailableError("ollama unreachable"),
         _SUMMARY_PAYLOAD,
     ]
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(
             main, ["summarize", str(transcript), "--refine"]
@@ -1144,7 +1144,7 @@ def test_summarize_custom_output_path(tmp_path, monkeypatch):
     fake_client.provider = "mock"
     fake_client.model = "m1"
     fake_client.complete_json.return_value = _SUMMARY_PAYLOAD
-    with patch("wisper_transcribe.cli._get_llm_client", return_value=fake_client):
+    with patch("wisper_transcribe.cli._llm._get_llm_client", return_value=fake_client):
         result = CliRunner().invoke(
             main, ["summarize", str(transcript), "--output", str(out)]
         )
@@ -1566,7 +1566,7 @@ def test_cli_campaign_keep_both_uses_the_timestamp(tmp_path, monkeypatch):
     captured = {}
     with patch("wisper_transcribe.pipeline.process_file",
                side_effect=lambda path, **kw: (captured.update(kw), tmp_path / "s.md")[1]), \
-         patch("wisper_transcribe.cli._keep_both_suffix", return_value="2026-10-05 0142"):
+         patch("wisper_transcribe.cli.transcribe_cmd._keep_both_suffix", return_value="2026-10-05 0142"):
         result = CliRunner().invoke(
             main, ["transcribe", str(audio), "--campaign", "game", "--keep-both"])
     assert result.exit_code == 0, result.output
@@ -1576,7 +1576,7 @@ def test_cli_campaign_keep_both_uses_the_timestamp(tmp_path, monkeypatch):
     (folder / "session (2026-10-05 0142).md").write_text("prior")
     with patch("wisper_transcribe.pipeline.process_file",
                side_effect=lambda path, **kw: (captured.update(kw), tmp_path / "s.md")[1]), \
-         patch("wisper_transcribe.cli._keep_both_suffix", return_value="2026-10-05 0142"):
+         patch("wisper_transcribe.cli.transcribe_cmd._keep_both_suffix", return_value="2026-10-05 0142"):
         result = CliRunner().invoke(
             main, ["transcribe", str(audio), "--campaign", "game", "--keep-both"])
     assert result.exit_code == 0, result.output
@@ -2118,7 +2118,7 @@ def test_storage_trim_organizes_sessions_into_campaign_folders(tmp_path, monkeyp
 
 
 def test_storage_trim_move_count_names_journals_apart():
-    from wisper_transcribe.cli import _move_count
+    from wisper_transcribe.cli.storage_cmds import _move_count
     from wisper_transcribe.storage_trim import ORGANIZE, Action
 
     def act(note=""):
