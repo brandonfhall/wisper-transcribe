@@ -4,7 +4,6 @@
       "Bash(curl -sL -H 'User-Agent: Mozilla/5.0 \\(Macintosh; Intel Mac OS X 10_15_7\\) AppleWebKit/537.36 \\(KHTML, like Gecko\\) Chrome/124.0.0.0 Safari/537.36' 'https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;0,6..72,500;1,6..72,400;1,6..72,500&family=JetBrains+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap' -o /tmp/gfonts.css)",
       "Bash(.venv/bin/python -c \"import pytailwindcss; print\\(pytailwindcss.__version__\\)\")",
       "Bash(.venv/bin/python -m pytailwindcss --version)",
-      "Bash(grep -E 'geist.*latin|newsreader.*latin|jetbrains.*latin|instrument.*latin' /tmp/font_faces.css | grep -v 'ext' | head -40)",
       "Read(//private/tmp/**)",
       "Bash(sed -n '293,320p' /Users/brandon/VSCode/wisper-transcribe/src/wisper_transcribe/web/routes/record.py)",
       "Bash(sed -n '130,165p' /Users/brandon/VSCode/wisper-transcribe/src/wisper_transcribe/web/routes/transcripts.py)",
