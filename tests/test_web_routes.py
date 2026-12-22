@@ -339,7 +339,8 @@ def test_job_page_stream_starts_after_rendered_lines(client, tmp_path):
     client.app.state.job_queue._jobs[job.id] = job
 
     page = client.get(f"/transcribe/jobs/{job.id}").text
-    assert f"/transcribe/jobs/{job.id}/stream?after=8" in page
+    data = _job_page_data(page)
+    assert (data["jobId"], data["logAfter"]) == (job.id, "8")
 
     job.status = COMPLETED  # so the streams below end
 
@@ -2981,7 +2982,7 @@ def test_job_detail_journal_pending_bakes_slug_into_js(client, tmp_path, monkeyp
 
     resp = client.get(f"/transcribe/jobs/{job.id}")
     assert resp.status_code == 200
-    assert 'JOURNAL_SLUG = "my-game"' in resp.text
+    assert 'data-journal-slug="my-game"' in resp.text
 
 
 
@@ -3003,7 +3004,7 @@ def _campaign_job(job_type: str, status: str):
 
 
 @pytest.mark.parametrize("job_type", ["campaign_summary", "campaign_recap", "speaker_relabel"])
-def test_job_detail_campaign_job_running_bakes_slug_into_js(client, tmp_path, monkeypatch, job_type):
+def test_job_detail_campaign_job_running_passes_slug_to_js(client, tmp_path, monkeypatch, job_type):
     """A campaign job watched to the end swaps its Stop button for a link
     back to the campaign; the page JS needs the slug to build it."""
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
@@ -3012,7 +3013,7 @@ def test_job_detail_campaign_job_running_bakes_slug_into_js(client, tmp_path, mo
 
     resp = client.get(f"/transcribe/jobs/{job.id}")
     assert resp.status_code == 200
-    assert 'CAMPAIGN_SLUG = "my-game"' in resp.text
+    assert 'data-campaign-slug="my-game"' in resp.text
 
 
 def test_job_detail_transcription_job_has_no_campaign_slug(client, tmp_path, monkeypatch):
@@ -3021,7 +3022,7 @@ def test_job_detail_transcription_job_has_no_campaign_slug(client, tmp_path, mon
     client.app.state.job_queue._jobs[job.id] = job
 
     resp = client.get(f"/transcribe/jobs/{job.id}")
-    assert "CAMPAIGN_SLUG = null" in resp.text
+    assert 'data-campaign-slug=""' in resp.text
 
 
 def test_job_detail_completed_relabel_links_back_to_campaign(client, tmp_path, monkeypatch):
@@ -4089,6 +4090,12 @@ def test_campaign_page_marks_missing_transcripts(client, tmp_path):
     assert f'name="transcript_id" value="{gone_id}"' in html
 
 
+def _job_page_data(html: str) -> dict:
+    """The job page script's ``dataset``, as the browser would build it."""
+    from ._page_scripts import script_dataset
+    return script_dataset(html, "job_detail.js")
+
+
 @pytest.mark.parametrize("will_align", [True, False])
 def test_job_detail_align_step_only_when_aligning(client, will_align):
     # Inject a pending job directly: a submitted one would be picked up by the
@@ -4103,7 +4110,7 @@ def test_job_detail_align_step_only_when_aligning(client, will_align):
     with patch("wisper_transcribe.web.jobs.Job.will_align", new=will_align):
         html = client.get(f"/transcribe/jobs/{job.id}").text
     assert ('id="step_align"' in html) is will_align
-    assert ("'align'," in html) is will_align
+    assert ("align" in _job_page_data(html)["steps"].split()) is will_align
 
 
 # Minimal DOM + EventSource for running the job page's script under Node:
@@ -4114,7 +4121,7 @@ const els = {};
 const el = id => els[id] || (els[id] = {style: {}, textContent: '', innerHTML: '',
   scrollTop: 0, scrollHeight: 0, insertBefore() {}, appendChild() {}});
 let n = 0;
-globalThis.document = {getElementById: el, createElement: () => el('_new' + n++),
+globalThis.document = {currentScript: {dataset: %DATASET%}, getElementById: el, createElement: () => el('_new' + n++),
                        createTextNode: () => ({})};
 let es;
 globalThis.EventSource = class { constructor() { es = this; } addEventListener() {} close() {} };
@@ -4155,7 +4162,8 @@ def test_job_detail_bar_never_moves_backwards_through_diarize_stages(client):
     with patch("wisper_transcribe.web.jobs.Job.will_align", new=True):
         html = client.get(f"/transcribe/jobs/{job.id}").text
     steps = re.findall(r'id="step_([a-z]+)"', html)
-    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    from ._page_scripts import PAGES_DIR
+    script = (PAGES_DIR / "job_detail.js").read_text(encoding="utf-8")
     events = [
         {"type": "log", "message": "Model  : large-v3-turbo (cuda, float16)"},
         _bar("  Transcribing", 100, "s"),
@@ -4169,6 +4177,7 @@ def test_job_detail_bar_never_moves_backwards_through_diarize_stages(client):
         _bar("  Aligning words", 50, "seg"),
     ]
     harness = (_JOB_PAGE_HARNESS.replace("%SCRIPT%", script)
+               .replace("%DATASET%", json.dumps(_job_page_data(html)))
                .replace("%EVENTS%", json.dumps(events)))
     run = subprocess.run([node, "-"], input=harness, capture_output=True,
                          text=True, encoding="utf-8", timeout=30)
@@ -4588,7 +4597,9 @@ def test_transcripts_page_has_bulk_actions_wired_to_routes(client, tmp_path, mon
     assert f'class="transcript-select" value="{tid}"' in resp.text
     assert 'action="/transcripts/bulk-delete"' in resp.text
     assert 'action="/transcripts/bulk-campaign"' in resp.text
-    assert "input.name = 'transcript_id'" in resp.text
+    from ._page_scripts import PAGES_DIR
+    script = (PAGES_DIR / "transcripts.js").read_text(encoding="utf-8")
+    assert "input.name = 'transcript_id'" in script
     assert '<option value="game">Game</option>' in resp.text
 
     resp = client.post("/transcripts/bulk-campaign", data={"transcript_id": [str(tid)], "campaign": "game"},

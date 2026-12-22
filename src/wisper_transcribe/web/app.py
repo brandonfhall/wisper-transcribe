@@ -18,7 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
 
-from ..tailwind import build_css
+from .. import tailwind
 from .jobs import JobQueue
 
 # Disable tqdm's TMonitor thread: its atexit join hangs Ctrl+C on Python 3.14,
@@ -61,7 +61,7 @@ def _build_tailwind() -> None:
         return  # already up-to-date
 
     try:
-        build_css(_INPUT_CSS, _OUTPUT_CSS).check_returncode()
+        tailwind.build_css(_INPUT_CSS, _OUTPUT_CSS).check_returncode()
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         # Non-fatal: serve the existing CSS if the build fails
         import warnings
@@ -169,9 +169,8 @@ except Exception:
     __version__ = "unknown"
 
 
-# script-src allows 'unsafe-inline' because templates still contain inline
-# <script> blocks and onclick handlers; moving them to app.js would allow a
-# nonce-based policy.
+# script-src allows 'unsafe-inline' because templates still use onclick and
+# other on* handlers; page scripts themselves are files in static/pages/.
 _CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "

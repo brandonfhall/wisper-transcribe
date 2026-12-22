@@ -60,6 +60,25 @@ def _isolated_temp_dir(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_tailwind_build(monkeypatch):
+    """The web app rebuilds tailwind.min.css on startup when input.css is
+    newer. In tests that would run the real binary once per TestClient, with
+    every xdist worker writing the same tracked file."""
+    import subprocess
+
+    from wisper_transcribe import tailwind
+
+    real = tailwind.build_css
+
+    def build_css(input_css=tailwind.INPUT_CSS, output_css=tailwind.OUTPUT_CSS):
+        if output_css == tailwind.OUTPUT_CSS:
+            return subprocess.CompletedProcess([], 0, "", "")
+        return real(input_css, output_css)
+
+    monkeypatch.setattr(tailwind, "build_css", build_css)
+
+
+@pytest.fixture(autouse=True)
 def _no_output_env_guard(monkeypatch):
     """The unmerged-build guard needs WISPER_OUTPUT_DIR, which the tests
     above deliberately leave unset. Guard tests turn it back on."""
