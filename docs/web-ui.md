@@ -148,12 +148,12 @@ Only one recording — Discord or local — can run at a time.
 
 The bot joins a voice channel, records each participant on their own track plus a mixed track, and hands the result to the normal transcription pipeline. Setup (bot token, invite, Java 25) is in [docker.md](docker.md#discord-recording-bot).
 
-- Save a guild/channel pair as a preset from the Record page.
+- Save a guild/channel pair as a preset from the Record page. Picking a **Quick-connect preset** fills in the server and channel, which you can still change before starting. If the bot can't list that channel, the raw IDs are shown instead.
 - Pick the server and voice channel from dropdowns (fetched from Discord); the raw guild/channel IDs remain available behind **Enter IDs manually**, and are used automatically if the channel list can't be fetched (`no_token` sends you to the Config page).
 - The Record page shows who is talking in real time.
 - **Live preview:** as with local recording, lines appear a few seconds after each pause, on the Record page and the recording's page. Each line is named after the Discord user loudest during it: a user bound to a profile shows that name, anyone else **Speaker 1**, **Speaker 2**, and so on. Crosstalk can put a line under the wrong name. The **Noise floor** slider works here too: raise it if background noise from someone's mic turns into stray lines. The full transcript after **Transcribe** decides who said what.
 
-**Auto-enrollment:** Discord users not yet bound to a campaign member are listed under "Unknown Speakers" on the recording's detail page. Enter a name and click **Enroll** to create a profile from their track; the Discord ID is then bound in the campaign roster, so future sessions tag them automatically. Entering the name of someone who already has a profile links them instead: their name, role, and notes stay, and the track is blended into their voiceprint.
+**Auto-enrollment:** Discord users not yet bound to a campaign member are listed under "Unknown Speakers" on the recording's detail page. Enter a name and click **Enroll** to create a profile from their track; the Discord ID is then bound in the campaign roster, so future sessions tag them automatically. Entering the name of someone who already has a profile links them instead: their name, role, and notes stay, and the track is blended into their voiceprint. To fix or remove a wrong link, edit the member's **Discord user ID** on the Campaign page.
 
 ### Local (mic + system audio)
 

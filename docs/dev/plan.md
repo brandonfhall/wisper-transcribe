@@ -12,19 +12,11 @@ With the web server in Docker Desktop (Mac or Windows) and `./data` bind-mounted
 
 **Status:** guarded, not fixed. The runtime lease (`db.py`, `runtime_leases`) makes the second runtime refuse to start when the container is inside Docker Desktop's VM; it is advisory (two processes starting in the same second could both pass). Documented in `docs/docker.md` ("One way of running at a time"). A real fix would need a lock that crosses the VM (e.g. routing host CLI writes through the container's server API).
 
-### Record page: Quick-connect preset radios do nothing
+### A campaign member's role is only visible from the CLI
 
-The Discord form on `/record` lists saved presets as `preset_index` radios, but no script reads them and `POST /record/start` has no `preset_index` parameter, so picking one leaves the guild and channel unchanged. The Studio redesign (2026-05-13) dropped the old `applyPreset()`, which copied the preset's IDs into the fields. The channel picker's `wanted()` already uses a preset's channel as the default when its guild is selected.
+`campaign_members.role` is set by `POST /campaigns/{slug}/members` and `wisper campaigns add-member --role`, and only `wisper campaigns show` prints it. The Campaign page and every LLM prompt use the profile's global role.
 
-**Decision needed:** (a) a radio change fills the guild/channel fields and the picker selects, as `applyPreset()` did; (b) `POST /record/start` honours `preset_index` over the fields, which is simple and testable but can't be undone without a reload; or (c) drop the radios and keep presets as picker defaults.
-
-### Campaign page: no way to change or clear a member's Discord ID
-
-`POST /campaigns/{slug}/members/{key}/discord-id` works (and validates), but no page posts to it: the Studio redesign (2026-05-13) dropped the members table's "Discord user ID" field. A recording's **Enroll** binds an unknown Discord speaker, and links an existing profile when given its name, but a wrong binding can't be corrected: a bound user never appears as unknown again.
-
-**Decision needed:** restore an ID field (or an "unlink" action) on each member row of the Campaign page, or drop the route.
-
-The same redesign dropped the Add member form's per-campaign **role** field, and the member list shows the profile's global role instead. `POST /campaigns/{slug}/members` and `wisper campaigns add-member --role` still set it, and only `wisper campaigns show` prints it. Restore it alongside the Discord ID, or drop the column. (The **character** field is back: it feeds the campaign vocabulary.)
+**Decision needed:** drop the column (a migration, which deletes saved values), or show and edit it on the Campaign page.
 
 ## Manual verification owed
 
@@ -77,6 +69,27 @@ Design in `architecture.md`. Open items:
 - **Ruled out for now:** Sortformer (4-speaker cap), DiariZen (CC-BY-NC), NVIDIA Nemotron diarization (no independent validation). Revisit only if community-1 plateaus on the measurement set.
 
 ---
+
+## Character names per campaign (planned — not started)
+
+Show a player as the character they play in that campaign: the same person can be Ryll in one campaign and Thodath in another.
+
+**What exists:** `campaign_members.character` holds one name per member per campaign, edited on the Campaign page. Only the vocabulary reads it (`vocabulary.campaign_terms`). Everything else shows the profile's `display_name`.
+
+**Why it isn't a template change:** the display name is written into the Markdown (`**Name**:` lines and the `speakers` frontmatter). Renaming (`formatter.update_speaker_names`), the enrollment wizard, `transcript_speakers`, search, unknown-speaker matching (`refine.py`), and summary links all match on that text.
+
+**Recommended approach:** keep the player's name as the stored identity and apply the character name on top.
+
+1. **LLM output:** give the roster lines in `summarize.py`, `journal.py`, and `campaign_digest.py` the campaign's character ("Alice plays Ryll") and tell the model to narrate by character. Smallest step, and it makes recaps read as the story. Existing summaries change only when regenerated.
+2. **Web pages:** the transcript page, live preview, and recording page show the character, with the player's name beside it or on hover. Editing and enrollment keep using the player's name.
+3. **Markdown files (optional):** write the character into the file, for reading in Obsidian. This needs the character stored per transcript speaker, so rename and enrollment can still find the player, and a rewrite of the campaign's files when a character changes.
+
+**Decisions needed:**
+
+- Do the Markdown files themselves show the character (step 3), or only the web pages and summaries?
+- Character alone, or "Ryll (Alice)"?
+- When a player's character changes mid-campaign, do old sessions keep the old name? If so, the character has to be stored per session, not only per member.
+- What does the DM show as? An empty character falls back to the player's name.
 
 ## Live recording — feature requests
 
