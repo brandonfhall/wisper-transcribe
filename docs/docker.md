@@ -118,7 +118,7 @@ Record Discord voice channel sessions directly from the web UI. The bot joins yo
 4. Copy the bot token — set it as `DISCORD_BOT_TOKEN` in your `.env` file
 5. **Invite the bot** to your server: go to **OAuth2 → URL Generator**, select `bot` + `applications.commands`, bot permissions: **View Channels**, **Connect**, **Speak**. Paste the generated URL in a browser.
 
-**Additional requirement:** Java 25+ ([Adoptium](https://adoptium.net/) or `apt-get install openjdk-25-jre-headless`) — required for the JDA sidecar that handles Discord's DAVE E2EE voice protocol.
+**Additional requirement:** Java 25+ ([Adoptium](https://adoptium.net/) or `apt-get install openjdk-25-jre-headless`) — required for the JDA sidecar that handles Discord's DAVE E2EE voice protocol. The Docker image includes both. For a local install, build the sidecar once with `cd discord-bot && gradle shadowJar` (needs a Java 25 JDK); wisper finds it in `discord-bot/build/libs/`, or set `WISPER_SIDECAR_JAR`. On Windows, use Docker or WSL: the connection to the sidecar needs Unix sockets, which Python doesn't offer there.
 
 ### Usage
 
@@ -130,7 +130,7 @@ Record Discord voice channel sessions directly from the web UI. The bot joins yo
 
 To find an ID, enable Developer Mode in Discord, then right-click the server or channel → *Copy ID*.
 
-The bot joins per session (not always-on) and rejoins automatically after transient disconnects. In Docker, recordings are stored in `./recordings/`.
+The bot joins per session (not always-on) and rejoins automatically after transient disconnects, or if the sidecar stops, up to five times in a row. If it is kicked, the channel is deleted, or it loses permission, the session ends; the Record page says why, and **Recover recording** on the recording's page makes what was captured usable. In Docker, recordings are stored in `./recordings/`.
 
 > **CLI equivalent:** `wisper record start --voice-channel <ID> --campaign <slug>` — see [cli-reference.md](cli-reference.md) for all `wisper record` subcommands.
 

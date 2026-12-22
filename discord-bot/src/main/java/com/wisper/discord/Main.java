@@ -7,9 +7,13 @@ import net.dv8tion.jda.api.audio.AudioModuleConfig;
 import net.dv8tion.jda.api.audio.AudioReceiveHandler;
 import net.dv8tion.jda.api.audio.CombinedAudio;
 import net.dv8tion.jda.api.audio.UserAudio;
+import net.dv8tion.jda.api.audio.hooks.ConnectionListener;
+import net.dv8tion.jda.api.audio.hooks.ConnectionStatus;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
+import net.dv8tion.jda.api.events.session.ShutdownEvent;
+import net.dv8tion.jda.api.exceptions.InvalidTokenException;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.managers.AudioManager;
 import net.dv8tion.jda.api.requests.GatewayIntent;
@@ -35,7 +39,8 @@ import java.nio.file.Path;
  *   1. Connects to the Unix socket the Python side is listening on.
  *   2. Logs into Discord, joins the target voice channel.
  *   3. Routes per-user + combined decoded PCM to the socket.
- *   4. On disconnect, writes a __ctrl__ frame and exits.
+ *   4. When it can't go on, writes a __ctrl__ frame saying why and exits.
+ *      Python decides from the code whether to rejoin.
  *
  * Shutdown triggers: stdin close (Python process exit), SIGTERM,
  * or unrecoverable disconnect.
@@ -43,6 +48,13 @@ import java.nio.file.Path;
 public final class Main extends ListenerAdapter {
 
     private static final Logger log = LoggerFactory.getLogger(Main.class);
+
+    // Codes sent to Python (discord_bot.py _PERMANENT ends the session;
+    // anything else is retried). Discord's own numbers where one fits.
+    private static final int BAD_TOKEN = 4004;
+    private static final int NOT_FOUND = 4011;
+    private static final int REMOVED = 4014;
+    private static final int GATEWAY_LOST = 4015;
 
     private final String token;
     private final String guildId;
@@ -52,6 +64,7 @@ public final class Main extends ListenerAdapter {
     private SocketWriter socket;
     private JDA jda;
     private volatile boolean running = true;
+    private volatile int closeCode = 0; // 0 = asked to stop
 
     public Main(String token, String guildId, String voiceChannelId, Path socketPath) {
         this.token = token;
@@ -69,13 +82,19 @@ public final class Main extends ListenerAdapter {
         var audioConfig = new AudioModuleConfig()
                 .withDaveSessionFactory(new JDaveSessionFactory());
 
-        jda = JDABuilder.createDefault(token)
-                .enableIntents(GatewayIntent.GUILD_VOICE_STATES)
-                .setMemberCachePolicy(MemberCachePolicy.VOICE)
-                .setStatus(OnlineStatus.INVISIBLE)
-                .setAudioModuleConfig(audioConfig)
-                .addEventListeners(this)
-                .build();
+        try {
+            jda = JDABuilder.createDefault(token)
+                    .enableIntents(GatewayIntent.GUILD_VOICE_STATES)
+                    .setMemberCachePolicy(MemberCachePolicy.VOICE)
+                    .setStatus(OnlineStatus.INVISIBLE)
+                    .setAudioModuleConfig(audioConfig)
+                    .addEventListeners(this)
+                    .build();
+        } catch (InvalidTokenException e) {
+            log.error("Discord rejected the bot token");
+            shutdown(BAD_TOKEN);
+            return;
+        }
 
         log.info("JDA connecting to Discord...");
 
@@ -93,7 +112,15 @@ public final class Main extends ListenerAdapter {
             }
         }
 
-        shutdown(0);
+        shutdown(closeCode);
+    }
+
+    /** End the session and tell Python why. The first reason wins. */
+    private synchronized void giveUp(int code) {
+        if (running) {
+            closeCode = code;
+            running = false;
+        }
     }
 
     private void watchStdin() {
@@ -126,14 +153,14 @@ public final class Main extends ListenerAdapter {
         Guild guild = jda.getGuildById(guildId);
         if (guild == null) {
             log.error("Guild not found: {}", guildId);
-            running = false;
+            giveUp(NOT_FOUND);
             return;
         }
 
         VoiceChannel vc = guild.getVoiceChannelById(voiceChannelId);
         if (vc == null) {
             log.error("Voice channel not found: {}", voiceChannelId);
-            running = false;
+            giveUp(NOT_FOUND);
             return;
         }
 
@@ -173,8 +200,27 @@ public final class Main extends ListenerAdapter {
             }
         });
 
+        // JDA reconnects by itself after network trouble. The statuses it won't
+        // recover from end us: NOT_CONNECTED (closed without a reason) is worth
+        // a rejoin, the rest mean kicked, channel deleted or permission lost.
+        audioManager.setConnectionListener(new ConnectionListener() {
+            @Override
+            public void onStatusChange(@NotNull ConnectionStatus status) {
+                log.info("Voice connection: {}", status);
+                if (!status.shouldReconnect()) {
+                    giveUp(status == ConnectionStatus.NOT_CONNECTED ? GATEWAY_LOST : REMOVED);
+                }
+            }
+        });
+
         audioManager.openAudioConnection(vc);
         log.info("Voice connection opened — recording started");
+    }
+
+    /** JDA ended for good without being asked to. */
+    @Override
+    public void onShutdown(@NotNull ShutdownEvent event) {
+        giveUp(event.getCode() == BAD_TOKEN ? BAD_TOKEN : GATEWAY_LOST);
     }
 
     // ── Shutdown ────────────────────────────────────────────────────────────

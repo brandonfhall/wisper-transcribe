@@ -11,7 +11,7 @@
 | `WISPER_DEBUG` | Set to `1` to disable warning suppression and see raw dependency output |
 | `WISPER_NO_FOLDER_DIALOG` | Set to `1` to hide the Campaign folder page's **Browse…** button, which opens your system's folder window on the computer running wisper |
 | `DISCORD_BOT_TOKEN` | Discord bot token for the recording bot (see [docker.md](docker.md)) |
-| `WISPER_SIDECAR_JAR` | Absolute path to the JDA sidecar fat JAR (`discord-bot-all.jar`). Overrides the default search path. Useful when the JAR is not in the standard repo or Docker location. |
+| `WISPER_SIDECAR_JAR` | Absolute path to the JDA sidecar fat JAR (`discord-bot-all.jar`). Overrides the default search path (`discord-bot/`, then Gradle's `discord-bot/build/libs/`). Useful when the JAR is not in the standard repo or Docker location. |
 | `ANTHROPIC_API_KEY` | Anthropic API key for `refine` / `summarize` — takes precedence over stored config |
 | `OPENAI_API_KEY` | OpenAI API key — takes precedence over stored config |
 | `GOOGLE_API_KEY` | Google (Gemini) API key — takes precedence over stored config |

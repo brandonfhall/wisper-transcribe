@@ -106,7 +106,7 @@ Walks you through provider (Ollama / Ollama Cloud / LM Studio / Anthropic / Open
 - [ffmpeg](https://ffmpeg.org/download.html) on your PATH
 - A free [HuggingFace token](https://huggingface.co/settings/tokens)
 - GPU recommended but not required (CPU works, just slower). On a GPU (CUDA or Apple Silicon), forced word alignment is on by default and downloads a ~1.7 GB model on first use.
-- **Discord recording bot:** Java 25+ ([Adoptium](https://adoptium.net/) or `apt-get install openjdk-25-jre-headless`)
+- **Discord recording bot:** Java 25+ ([Adoptium](https://adoptium.net/) or `apt-get install openjdk-25-jre-headless`) and the sidecar program; not on native Windows. See [docker.md](docker.md#discord-recording-bot).
 
 **Windows CUDA:**
 - Install ffmpeg via `winget install Gyan.FFmpeg.Shared`

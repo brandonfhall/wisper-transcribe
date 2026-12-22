@@ -2541,3 +2541,30 @@ def test_trimmed_recording_retranscribe_submits_combined_wav(client):
 
     assert call.args[0] == str(tmp_path / "recordings" / rec.id / "combined.wav")
     assert call.kwargs["overwrite"] is True
+
+
+# ---------------------------------------------------------------------------
+# Why Discord recording can't start or ended
+# ---------------------------------------------------------------------------
+
+def test_a_discord_start_that_cannot_work_says_why(client, monkeypatch):
+    from wisper_transcribe.web.discord_bot import DISCORD_ERRORS, SidecarError
+
+    c, _ = client
+    monkeypatch.setattr("wisper_transcribe.web.discord_bot.sidecar_problem",
+                        lambda: SidecarError("discord_no_java", "/private/path detail"))
+    api = c.post("/api/record/start", json={"voice_channel_id": "1", "guild_id": "2"})
+    assert api.status_code == 503
+    assert api.json() == {"detail": DISCORD_ERRORS["discord_no_java"]}
+
+    page = c.post("/record/start", data={"voice_channel_id": "1", "guild_id": "2"},
+                  follow_redirects=False)
+    assert page.headers["location"] == "/record?error=discord_no_java"
+    assert "needs Java 25" in c.get(page.headers["location"]).text
+
+
+def test_the_record_page_says_why_the_last_discord_session_failed(client):
+    c, _ = client
+    assert "rejected the bot token" not in c.get("/record").text
+    c.app.state.bot_manager.last_error = "discord_bad_token"
+    assert "rejected the bot token" in c.get("/record").text
