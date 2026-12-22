@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
@@ -343,13 +345,41 @@ def _move_md(transcript_id: int, old_md: Path, target_md: Path, data_dir: Option
     return "moved", False
 
 
+@dataclass(frozen=True)
+class _JournalLink:
+    """A session's journal entry and its campaign's stale flag. Leaving a
+    campaign deletes the entry (a trigger), so a refused move puts it back."""
+
+    campaign_id: int
+    folded_at: str
+    stale_before: Optional[str]
+    stale_after: Optional[str]
+
+
+def _journal_entry(conn: sqlite3.Connection, transcript_id: int):
+    """``(campaign_id, folded_at, journal_stale_since)`` of the session's journal entry."""
+    return conn.execute(
+        "SELECT je.campaign_id, je.folded_at, c.journal_stale_since FROM journal_entries je "
+        "JOIN campaigns c ON c.id = je.campaign_id WHERE je.transcript_id = ?",
+        (transcript_id,)).fetchone()
+
+
+def _stale_since(conn: sqlite3.Connection, campaign_id: int) -> Optional[str]:
+    row = conn.execute("SELECT journal_stale_since FROM campaigns WHERE id = ?",
+                       (campaign_id,)).fetchone()
+    return row[0] if row is not None else None
+
+
 def _revert_move(transcript_id: int, *, old_cid: Optional[int], old_stem: str,
                  old_pos: Optional[int], new_cid: Optional[int], new_stem: str,
+                 journal: Optional[_JournalLink],
                  data_dir: Optional[Path]) -> int:
-    """Undo step 5's assignment after a failed file move, compare-and-swapped.
+    """Undo the row change's assignment after a failed file move, compare-and-swapped.
 
     Only a row still at ``(new_cid, new_stem)`` is reverted. The old position is
     kept when its slot is free, else the row is appended; the root has none.
+    ``journal`` restores the journal entry the assignment dropped, and the stale
+    flag if nothing else has set it since.
     Returns the rows changed (0 when the swap lost a race or the old name was
     taken, or an ``IntegrityError``).
     """
@@ -371,6 +401,14 @@ def _revert_move(transcript_id: int, *, old_cid: Optional[int], old_stem: str,
                  "nc": new_cid, "ns": new_stem})
         except sqlite3.IntegrityError:
             return 0
+        if cur.rowcount and journal is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO journal_entries (transcript_id, campaign_id, folded_at) "
+                "VALUES (?, ?, ?)", (transcript_id, journal.campaign_id, journal.folded_at))
+            conn.execute(
+                "UPDATE campaigns SET journal_stale_since = ? "
+                "WHERE id = ? AND journal_stale_since IS ?",
+                (journal.stale_before, journal.campaign_id, journal.stale_after))
         return cur.rowcount
 
 
@@ -403,6 +441,149 @@ def _recheck_clash(conn: sqlite3.Connection, transcript_id: int, target_cid: Opt
     return clash_file, existing_id
 
 
+# ---------------------------------------------------------------------------
+# Overwrite: set the old session aside, move, then delete it
+# ---------------------------------------------------------------------------
+
+#: Added to a session's name while another session takes it. The set-aside
+#: session keeps its row and every file, so nothing is lost if the move fails.
+ASIDE_SUFFIX = " (being overwritten)"
+_ASIDE_RE = re.compile(rf"^(?P<stem>.+){re.escape(ASIDE_SUFFIX)}(?: \(\d+\))?$", re.DOTALL)
+
+
+def _set_stem_quietly(conn: sqlite3.Connection, transcript_id: int, stem: str) -> None:
+    """Change a stem without marking the journal stale (a trigger does that):
+    a set-aside name is temporary."""
+    entry = _journal_entry(conn, transcript_id)
+    conn.execute("UPDATE transcripts SET stem = ? WHERE id = ?", (stem, transcript_id))
+    if entry is not None:
+        conn.execute("UPDATE campaigns SET journal_stale_since = ? WHERE id = ?",
+                     (entry[2], entry[0]))
+
+
+def _rename_session(transcript_id: int, new_stem: str, *, all_or_nothing: bool,
+                    data_dir: Optional[Path], output: Path) -> bool:
+    """Rename a session and its files for Overwrite. False when it kept its name.
+
+    A ``.md`` that can't be renamed undoes the rename. So does any companion
+    with ``all_or_nothing``; without it that file keeps its old name, still
+    registered to the session. A missing ``.md`` has only its record renamed.
+    """
+    try:
+        with db.transaction(data_dir) as conn:
+            loc = _locate_in(conn, transcript_id, output)
+            if loc is None or not loc.dir.is_dir():
+                return False
+            old_stem, old_md = loc.stem, loc.md
+            new_md = loc.dir / f"{new_stem}.md"
+            has_md = old_md.is_file()
+            _set_stem_quietly(conn, transcript_id, new_stem)
+            row = file_registry.file_for(file_registry.Owner("transcript", transcript_id),
+                                         "transcript", conn=conn, data_dir=data_dir,
+                                         output_dir=output)
+            if not has_md and row is not None:
+                file_registry.repoint(row, new_md, conn=conn, data_dir=data_dir,
+                                      output_dir=output)
+    except sqlite3.IntegrityError:
+        return False
+
+    def undo() -> None:
+        with db.transaction(data_dir) as conn:
+            _set_stem_quietly(conn, transcript_id, old_stem)
+
+    if has_md and nfc(old_md.name) != nfc(new_md.name):
+        try:
+            result, _had_row = _move_md(transcript_id, old_md, new_md, data_dir, output)
+        except BaseException:
+            undo()
+            raise
+        if result != "moved":
+            undo()
+            return False
+    kept = rename_companions(transcript_id, old_stem, new_stem, src_dir=loc.dir,
+                             output_dir=output, data_dir=data_dir)
+    if kept and all_or_nothing:
+        _rename_session(transcript_id, old_stem, all_or_nothing=False,
+                        data_dir=data_dir, output=output)
+        return False
+    return True
+
+
+def _put_back(transcript_id: int, stem: str, *, data_dir: Optional[Path], output: Path) -> bool:
+    """Give a set-aside session its name back, unless something else has it now."""
+    with db.connection(data_dir) as conn:
+        loc = _locate_in(conn, transcript_id, output)
+        if loc is None or _recheck_clash(conn, transcript_id, loc.campaign_id, loc.dir, stem,
+                                         loc, output) != (None, None):
+            return False
+    return _rename_session(transcript_id, stem, all_or_nothing=False,
+                           data_dir=data_dir, output=output)
+
+
+def restore_set_aside(data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> int:
+    """Rename back every session an interrupted Overwrite left set aside.
+
+    One whose name is taken (the overwriting session did arrive) keeps the
+    set-aside name for the user to delete: nothing is deleted here. Startup
+    calls this through ``reconcile(sweep=True)``. Returns how many were renamed.
+    """
+    output = Path(output_dir) if output_dir is not None else get_output_root()
+    restored = 0
+    with LOCATION_LOCK:
+        with db.connection(data_dir) as conn:
+            aside = [(r[0], m["stem"]) for r in conn.execute("SELECT id, stem FROM transcripts")
+                     if (m := _ASIDE_RE.match(r[1]))]
+        for tid, stem in aside:
+            try:
+                if _put_back(tid, stem, data_dir=data_dir, output=output):
+                    restored += 1
+                    log.info("Restored %r after an interrupted overwrite", stem)
+            except Exception:
+                log.exception("Could not restore session %s after an interrupted overwrite", tid)
+    return restored
+
+
+def _overwrite(transcript_id: int, campaign_slug: Optional[str], existing_id: int,
+               run: Callable[[], MoveOutcome], *, data_dir: Optional[Path],
+               output: Path) -> MoveOutcome:
+    """Run a move or rename that replaces session ``existing_id``.
+
+    The old session is renamed aside, ``run`` does the move, and only then is
+    the old one deleted. Any other outcome renames it back, so a refused move
+    loses neither session. Call with ``LOCATION_LOCK`` held.
+    """
+    with db.connection(data_dir) as conn:
+        ids = _move_busy_ids(conn, transcript_id, campaign_slug, output,
+                             extra_transcript_id=existing_id)
+        if ids:
+            return MoveOutcome("busy", busy=ids)
+        mover = _locate_in(conn, transcript_id, output)
+        old = _locate_in(conn, existing_id, output)
+        if mover is None or old is None:
+            return MoveOutcome("invalid")
+        if not mover.md.is_file():
+            # Nothing would take the old session's place.
+            return MoveOutcome("locked", detail="source_missing")
+        aside = next_free_stem(old.dir, old.stem + ASIDE_SUFFIX, old.campaign_id, conn=conn)
+    if not _rename_session(existing_id, aside, all_or_nothing=True,
+                           data_dir=data_dir, output=output):
+        return MoveOutcome("locked")
+    replaced = False
+    try:
+        outcome = run()
+        # A partial with nothing in ``kept`` is a move that couldn't be undone.
+        replaced = outcome.status == "moved" or (outcome.status == "partial" and bool(outcome.kept))
+    finally:
+        if not replaced:
+            _put_back(existing_id, old.stem, data_dir=data_dir, output=output)
+    if not replaced:
+        return outcome
+    if delete_transcript(existing_id, data_dir=data_dir, output_dir=output) == "kept":
+        return MoveOutcome("partial", new_stem=outcome.new_stem,
+                           kept=[*outcome.kept, old.dir / f"{aside}.md"])
+    return outcome
+
+
 def move_transcript(transcript_id: int, campaign_slug: Optional[str], *,
                     clash: Literal["ask", "overwrite", "keep_both", "skip"] = "ask",
                     data_dir: Optional[Path] = None,
@@ -415,8 +596,9 @@ def move_transcript(transcript_id: int, campaign_slug: Optional[str], *,
     reverted with a compare-and-swap on the whole assignment; a companion that
     can't move stays registered, and the result is ``partial``. ``clash``
     chooses the clash behaviour: ``ask``/``skip`` return ``clash`` unchanged,
-    ``keep_both`` appends `` (2)``, ``overwrite`` deletes the clashing session
-    first (only when it is a registered transcript).
+    ``keep_both`` appends `` (2)``, ``overwrite`` replaces the clashing session
+    (only when it is a registered transcript), deleting it once the move has
+    succeeded (:func:`_overwrite`).
     """
     output = Path(output_dir) if output_dir is not None else get_output_root()
     check = check_move(transcript_id, campaign_slug, data_dir=data_dir, output_dir=output)
@@ -432,107 +614,116 @@ def move_transcript(transcript_id: int, campaign_slug: Optional[str], *,
     elif check.status != "ok":
         return _outcome_from_check(check, transcript_id, campaign_slug, data_dir, output)
 
+    with LOCATION_LOCK:
+        if check.status == "clash" and clash == "overwrite" and check.existing_id is not None:
+            existing_id = check.existing_id
+            return _overwrite(
+                transcript_id, campaign_slug, existing_id,
+                lambda: _move_locked(transcript_id, campaign_slug, check, False, existing_id,
+                                     data_dir, output),
+                data_dir=data_dir, output=output)
+        return _move_locked(transcript_id, campaign_slug, check, check.status == "clash", None,
+                            data_dir, output)
+
+
+def _move_locked(transcript_id: int, campaign_slug: Optional[str], check: MoveCheck,
+                 keep_both: bool, overwriting: Optional[int], data_dir: Optional[Path],
+                 output: Path) -> MoveOutcome:
+    """:func:`move_transcript` once the clash is decided, under ``LOCATION_LOCK``.
+    ``overwriting`` is the set-aside session, which must stay free of jobs."""
     files_move = check.files_move
     dst_dir = check.dst_dir
+    with db.connection(data_dir) as conn:
+        target_cid = _target_cid(conn, campaign_slug)
+    if campaign_slug is not None and target_cid is None:
+        return MoveOutcome("invalid")
 
-    with LOCATION_LOCK:
+    # Step 2: the target folder (or the root) when there is a file to move.
+    if files_move:
+        if target_cid is not None:
+            from .campaign_folders import ensure_folder
+            from .campaign_paths import (
+                FolderMissingError,
+                FolderPendingError,
+                FolderTakenError,
+                RootUnavailableError,
+            )
+            try:
+                dst_dir = ensure_folder(target_cid, data_dir=data_dir, output_dir=output)
+            except FolderPendingError:
+                return MoveOutcome("folder_taken", detail="folder_pending")
+            except FolderMissingError:
+                return MoveOutcome("folder_taken", detail="folder_missing")
+            except FolderTakenError:
+                return MoveOutcome("folder_taken")
+            except RootUnavailableError:
+                return MoveOutcome("unavailable", detail="campaign_root")
+            except FileNotFoundError:
+                return MoveOutcome("unavailable")
+        else:
+            dst_dir = output
+            if not dst_dir.is_dir():
+                return MoveOutcome("unavailable")
+
+    # Step 3: keep both picks a free name in the target folder.
+    new_stem = check.stem
+    if keep_both:
         with db.connection(data_dir) as conn:
-            target_cid = _target_cid(conn, campaign_slug)
-        if campaign_slug is not None and target_cid is None:
+            new_stem = next_free_stem(dst_dir, check.stem, target_cid, conn=conn)
+
+    # Step 4: one transaction, re-checking busy and clash under the write lock.
+    with db.transaction(data_dir) as conn:
+        ids = _move_busy_ids(conn, transcript_id, campaign_slug, output,
+                             extra_transcript_id=overwriting)
+        if ids:
+            return MoveOutcome("busy", busy=ids)
+        loc = _locate_in(conn, transcript_id, output)
+        if loc is None:
             return MoveOutcome("invalid")
+        clash_file, existing_id = _recheck_clash(
+            conn, transcript_id, target_cid, dst_dir, new_stem, loc, output)
+        if clash_file is not None or existing_id is not None:
+            modified = _modified_local(clash_file) if clash_file is not None else None
+            return MoveOutcome("clash", new_stem=new_stem, clash_modified=modified,
+                               overwrite_allowed=existing_id is not None)
+        old = conn.execute(
+            "SELECT campaign_id, stem, position FROM transcripts WHERE id = ?",
+            (transcript_id,)).fetchone()
+        old_cid, old_stem, old_pos = old[0], old[1], old[2]
+        old_dir, old_md = loc.dir, loc.md
+        if target_cid is None:
+            new_pos = None
+        else:
+            new_pos = conn.execute(
+                "SELECT coalesce(max(position), -1) + 1 FROM transcripts WHERE campaign_id = ?",
+                (target_cid,)).fetchone()[0]
+        entry = _journal_entry(conn, transcript_id)
+        _assign(conn, transcript_id, target_cid, new_pos, stem=new_stem)
+        journal = None if entry is None else _JournalLink(
+            entry[0], entry[1], entry[2], _stale_since(conn, entry[0]))
 
-        # Step 2: the target folder (or the root) when there is a file to move.
-        if files_move:
-            if target_cid is not None:
-                from .campaign_folders import ensure_folder
-                from .campaign_paths import (
-                    FolderMissingError,
-                    FolderPendingError,
-                    FolderTakenError,
-                    RootUnavailableError,
-                )
-                try:
-                    dst_dir = ensure_folder(target_cid, data_dir=data_dir, output_dir=output)
-                except FolderPendingError:
-                    return MoveOutcome("folder_taken", detail="folder_pending")
-                except FolderMissingError:
-                    return MoveOutcome("folder_taken", detail="folder_missing")
-                except FolderTakenError:
-                    return MoveOutcome("folder_taken")
-                except RootUnavailableError:
-                    return MoveOutcome("unavailable", detail="campaign_root")
-                except FileNotFoundError:
-                    return MoveOutcome("unavailable")
-            else:
-                dst_dir = output
-                if not dst_dir.is_dir():
-                    return MoveOutcome("unavailable")
-
-        # Step 3: overwrite deletes the clashing session first.
-        if check.status == "clash" and clash == "overwrite" and check.existing_id is not None:
-            with db.transaction(data_dir) as conn:
-                ids = _move_busy_ids(conn, transcript_id, campaign_slug, output,
-                                     extra_transcript_id=check.existing_id)
-                if ids:
-                    return MoveOutcome("busy", busy=ids)
-            if delete_transcript(check.existing_id, data_dir=data_dir, output_dir=output) == "kept":
-                return MoveOutcome("locked")
-
-        # Step 4: keep both picks a free name in the target folder.
-        new_stem = check.stem
-        if check.status == "clash" and clash == "keep_both":
-            with db.connection(data_dir) as conn:
-                new_stem = next_free_stem(dst_dir, check.stem, target_cid, conn=conn)
-
-        # Step 5: one transaction, re-checking busy and clash under the write lock.
-        with db.transaction(data_dir) as conn:
-            ids = _move_busy_ids(conn, transcript_id, campaign_slug, output)
-            if ids:
-                return MoveOutcome("busy", busy=ids)
-            loc = _locate_in(conn, transcript_id, output)
-            if loc is None:
-                return MoveOutcome("invalid")
-            clash_file, existing_id = _recheck_clash(
-                conn, transcript_id, target_cid, dst_dir, new_stem, loc, output)
-            if clash_file is not None or existing_id is not None:
-                modified = _modified_local(clash_file) if clash_file is not None else None
-                return MoveOutcome("clash", new_stem=new_stem, clash_modified=modified,
-                                   overwrite_allowed=existing_id is not None)
-            old = conn.execute(
-                "SELECT campaign_id, stem, position FROM transcripts WHERE id = ?",
-                (transcript_id,)).fetchone()
-            old_cid, old_stem, old_pos = old[0], old[1], old[2]
-            old_dir, old_md = loc.dir, loc.md
-            if target_cid is None:
-                new_pos = None
-            else:
-                new_pos = conn.execute(
-                    "SELECT coalesce(max(position), -1) + 1 FROM transcripts WHERE campaign_id = ?",
-                    (target_cid,)).fetchone()[0]
-            _assign(conn, transcript_id, target_cid, new_pos, stem=new_stem)
-
-        # Step 6: the files follow the rows.
-        if not files_move:
-            return MoveOutcome("moved", new_stem=new_stem)
-        target_md = dst_dir / f"{new_stem}.md"
-        result, had_row = _move_md(transcript_id, old_md, target_md, data_dir, output)
-        if result in ("error", "conflict", "missing"):
-            if result == "missing" and had_row:
-                file_registry.add(old_md, kind="transcript",
-                                  owner=file_registry.Owner("transcript", transcript_id),
-                                  data_dir=data_dir, output_dir=output)
-            changed = _revert_move(transcript_id, old_cid=old_cid, old_stem=old_stem,
-                                   old_pos=old_pos, new_cid=target_cid, new_stem=new_stem,
-                                   data_dir=data_dir)
-            if changed:
-                detail = "source_missing" if result == "missing" else None
-                return MoveOutcome("locked", detail=detail, kept=[old_md])
-            return MoveOutcome("partial", new_stem=new_stem)
-        kept = rename_companions(transcript_id, old_stem, new_stem, src_dir=old_dir,
-                                 dst_dir=dst_dir, output_dir=output, data_dir=data_dir)
-        if kept:
-            return MoveOutcome("partial", new_stem=new_stem, kept=kept)
+    # Step 5: the files follow the rows.
+    if not files_move:
         return MoveOutcome("moved", new_stem=new_stem)
+    target_md = dst_dir / f"{new_stem}.md"
+    result, had_row = _move_md(transcript_id, old_md, target_md, data_dir, output)
+    if result in ("error", "conflict", "missing"):
+        if result == "missing" and had_row:
+            file_registry.add(old_md, kind="transcript",
+                              owner=file_registry.Owner("transcript", transcript_id),
+                              data_dir=data_dir, output_dir=output)
+        changed = _revert_move(transcript_id, old_cid=old_cid, old_stem=old_stem,
+                               old_pos=old_pos, new_cid=target_cid, new_stem=new_stem,
+                               journal=journal, data_dir=data_dir)
+        if changed:
+            detail = "source_missing" if result == "missing" else None
+            return MoveOutcome("locked", detail=detail, kept=[old_md])
+        return MoveOutcome("partial", new_stem=new_stem)
+    kept = rename_companions(transcript_id, old_stem, new_stem, src_dir=old_dir,
+                             dst_dir=dst_dir, output_dir=output, data_dir=data_dir)
+    if kept:
+        return MoveOutcome("partial", new_stem=new_stem, kept=kept)
+    return MoveOutcome("moved", new_stem=new_stem)
 
 
 def move_files_home(transcript_id: int, *, data_dir: Optional[Path] = None,
@@ -667,10 +858,6 @@ def rename_transcript(transcript_id: int, new_name: str, *,
         if loc is None:
             return MoveOutcome("invalid")
         campaign_slug = _slug_of(conn, loc.campaign_id)
-        current_cid = loc.campaign_id
-        old_dir = loc.dir
-        old_md = loc.md
-        missing = loc.missing
 
     check = check_move(transcript_id, campaign_slug, new_stem=cleaned,
                        data_dir=data_dir, output_dir=output)
@@ -687,57 +874,73 @@ def rename_transcript(transcript_id: int, new_name: str, *,
 
     with LOCATION_LOCK:
         if check.status == "clash" and clash == "overwrite" and check.existing_id is not None:
-            with db.transaction(data_dir) as conn:
-                ids = _move_busy_ids(conn, transcript_id, campaign_slug, output,
-                                     extra_transcript_id=check.existing_id)
-                if ids:
-                    return MoveOutcome("busy", busy=ids)
-            if delete_transcript(check.existing_id, data_dir=data_dir, output_dir=output) == "kept":
-                return MoveOutcome("locked")
+            existing_id = check.existing_id
+            return _overwrite(
+                transcript_id, campaign_slug, existing_id,
+                lambda: _rename_locked(transcript_id, cleaned, False, existing_id,
+                                       data_dir, output),
+                data_dir=data_dir, output=output)
+        return _rename_locked(transcript_id, cleaned, check.status == "clash", None,
+                              data_dir, output)
 
-        new_stem = cleaned
-        if check.status == "clash" and clash == "keep_both":
-            with db.connection(data_dir) as conn:
-                new_stem = next_free_stem(old_dir, cleaned, current_cid, conn=conn)
 
-        with db.transaction(data_dir) as conn:
-            ids = _move_busy_ids(conn, transcript_id, campaign_slug, output)
-            if ids:
-                return MoveOutcome("busy", busy=ids)
-            loc = _locate_in(conn, transcript_id, output)
-            if loc is None:
-                return MoveOutcome("invalid")
-            old = conn.execute("SELECT stem FROM transcripts WHERE id = ?",
-                               (transcript_id,)).fetchone()
-            old_stem = old[0]
-            old_dir, old_md = loc.dir, loc.md
-            clash_file, existing_id = _recheck_clash(
-                conn, transcript_id, current_cid, old_dir, new_stem, loc, output)
-            if clash_file is not None or existing_id is not None:
-                modified = _modified_local(clash_file) if clash_file is not None else None
-                return MoveOutcome("clash", new_stem=new_stem, clash_modified=modified,
-                                   overwrite_allowed=existing_id is not None)
-            conn.execute("UPDATE transcripts SET stem = ? WHERE id = ?", (new_stem, transcript_id))
+def _rename_locked(transcript_id: int, cleaned: str, keep_both: bool,
+                   overwriting: Optional[int], data_dir: Optional[Path],
+                   output: Path) -> MoveOutcome:
+    """:func:`rename_transcript` once the clash is decided, under ``LOCATION_LOCK``."""
+    with db.connection(data_dir) as conn:
+        loc = _locate_in(conn, transcript_id, output)
+        if loc is None:
+            return MoveOutcome("invalid")
+        campaign_slug = _slug_of(conn, loc.campaign_id)
+        current_cid = loc.campaign_id
+        old_dir = loc.dir
+        missing = loc.missing
 
-        if missing:
-            return MoveOutcome("moved", new_stem=new_stem)
-        target_md = old_dir / f"{new_stem}.md"
-        result, had_row = _move_md(transcript_id, old_md, target_md, data_dir, output)
-        if result in ("error", "conflict", "missing"):
-            if result == "missing" and had_row:
-                file_registry.add(old_md, kind="transcript",
-                                  owner=file_registry.Owner("transcript", transcript_id),
-                                  data_dir=data_dir, output_dir=output)
-            changed = _revert_stem(transcript_id, old_stem=old_stem, new_stem=new_stem,
-                                   data_dir=data_dir)
-            if changed:
-                return MoveOutcome("locked", kept=[old_md])
-            return MoveOutcome("partial", new_stem=new_stem)
-        kept = rename_companions(transcript_id, old_stem, new_stem, src_dir=old_dir,
-                                 output_dir=output, data_dir=data_dir)
-        if kept:
-            return MoveOutcome("partial", new_stem=new_stem, kept=kept)
+    new_stem = cleaned
+    if keep_both:
+        with db.connection(data_dir) as conn:
+            new_stem = next_free_stem(old_dir, cleaned, current_cid, conn=conn)
+
+    with db.transaction(data_dir) as conn:
+        ids = _move_busy_ids(conn, transcript_id, campaign_slug, output,
+                             extra_transcript_id=overwriting)
+        if ids:
+            return MoveOutcome("busy", busy=ids)
+        loc = _locate_in(conn, transcript_id, output)
+        if loc is None:
+            return MoveOutcome("invalid")
+        old = conn.execute("SELECT stem FROM transcripts WHERE id = ?",
+                           (transcript_id,)).fetchone()
+        old_stem = old[0]
+        old_dir, old_md = loc.dir, loc.md
+        clash_file, existing_id = _recheck_clash(
+            conn, transcript_id, current_cid, old_dir, new_stem, loc, output)
+        if clash_file is not None or existing_id is not None:
+            modified = _modified_local(clash_file) if clash_file is not None else None
+            return MoveOutcome("clash", new_stem=new_stem, clash_modified=modified,
+                               overwrite_allowed=existing_id is not None)
+        conn.execute("UPDATE transcripts SET stem = ? WHERE id = ?", (new_stem, transcript_id))
+
+    if missing:
         return MoveOutcome("moved", new_stem=new_stem)
+    target_md = old_dir / f"{new_stem}.md"
+    result, had_row = _move_md(transcript_id, old_md, target_md, data_dir, output)
+    if result in ("error", "conflict", "missing"):
+        if result == "missing" and had_row:
+            file_registry.add(old_md, kind="transcript",
+                              owner=file_registry.Owner("transcript", transcript_id),
+                              data_dir=data_dir, output_dir=output)
+        changed = _revert_stem(transcript_id, old_stem=old_stem, new_stem=new_stem,
+                               data_dir=data_dir)
+        if changed:
+            return MoveOutcome("locked", kept=[old_md])
+        return MoveOutcome("partial", new_stem=new_stem)
+    kept = rename_companions(transcript_id, old_stem, new_stem, src_dir=old_dir,
+                             output_dir=output, data_dir=data_dir)
+    if kept:
+        return MoveOutcome("partial", new_stem=new_stem, kept=kept)
+    return MoveOutcome("moved", new_stem=new_stem)
 
 
 def rename_companions(transcript_id: int, old_stem: str, new_stem: str, *,

@@ -105,7 +105,7 @@ def campaigns_delete(slug: str, yes: bool, delete_transcripts: bool):
         raise click.ClickException(
             f"Campaign {safe!r} was kept: {len(outcome.kept)} session(s) didn't "
             f"{'delete' if delete_transcripts else 'move'} ({names}). "
-            "Close the file in another program and retry."
+            "Close any file open in another program, reconnect the campaign's drive, and retry."
         )
     if outcome.status == "busy":
         raise click.ClickException(_CAMPAIGN_CODE_MESSAGES["busy"])
@@ -178,7 +178,7 @@ def campaigns_set_folder(slug: str, path: Optional[str], subfolder: Optional[str
         raise click.ClickException(ROOT_ERROR_MESSAGES.get(outcome.status, outcome.status))
     click.echo(f"Moved {outcome.moved} file(s); the campaign's folder is now {outcome.directory}.")
     for kept in outcome.kept:
-        click.echo(f"  Couldn't delete the old copy of {kept.name}; it is still at {kept}.")
+        click.echo(f"  Left in the old folder: {kept}")
 
 
 @campaigns.command("show")

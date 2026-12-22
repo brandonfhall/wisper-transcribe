@@ -381,7 +381,40 @@ def _row_for_path(conn: sqlite3.Connection, md_path: Path, *,
     return row[0]
 
 
+def _forget_old_audio(conn: sqlite3.Connection, tid: int, source: Path, job_keeps_audio: bool,
+                      data_dir: Optional[Path], output: Path) -> None:
+    """Drop the links to audio that a transcript's new text wasn't made from.
+
+    A recording stays linked only when ``source`` is one of its files. Without
+    ``job_keeps_audio`` nothing records the new audio, so an ``audio`` row for
+    any other file is dropped too; the file stays on disk.
+    """
+    rec = conn.execute("SELECT id FROM recordings WHERE transcript_id = ?", (tid,)).fetchone()
+    if rec is not None:
+        folder = os.path.realpath(db._data_dir(data_dir) / "recordings" / rec["id"])
+        if not Path(os.path.realpath(source)).is_relative_to(folder):
+            conn.execute("UPDATE recordings SET transcript_id = NULL WHERE id = ?", (rec["id"],))
+    if job_keeps_audio:
+        return
+    owner = file_registry.Owner("transcript", tid)
+    row = file_registry.file_for(owner, "audio", conn=conn, data_dir=data_dir, output_dir=output)
+    if row is not None and not _same_file(row.path, source):
+        file_registry.forget_kind(owner, "audio", conn=conn, data_dir=data_dir, output_dir=output)
+
+
+def audio_is_copy(audio: Path, combined: Path) -> bool:
+    """Whether a transcript's own audio is a copy of its recording's track,
+    judged by length. True when either length can't be read."""
+    from .audio_utils import get_duration
+
+    try:
+        return abs(get_duration(Path(audio)) - get_duration(Path(combined))) <= 2.0
+    except Exception:
+        return True
+
+
 def register(md_path: Path, *, origin: Literal["job", "reconcile"],
+             source: Optional[Path] = None, job_keeps_audio: bool = True,
              data_dir: Optional[Path] = None) -> Optional[int]:
     """Record that the ``.md`` at ``md_path`` exists. Returns the row id, or None.
 
@@ -393,6 +426,11 @@ def register(md_path: Path, *, origin: Literal["job", "reconcile"],
     app just wrote the file (an existing, journaled transcript then marks that
     campaign's journal stale), ``"reconcile"`` when it was found on disk. None
     means nothing was registered (the file is in no transcript folder).
+
+    ``source`` is the audio a job transcribed: a recording or audio copy linked
+    to the overwritten text is unlinked when it isn't that one
+    (:func:`_forget_old_audio`). ``job_keeps_audio`` is False for a CLI run,
+    which stores no audio copy of its own.
     """
     if origin not in ("job", "reconcile"):
         raise ValueError(f"invalid origin: {origin!r}")
@@ -418,6 +456,8 @@ def register(md_path: Path, *, origin: Literal["job", "reconcile"],
                 "WHERE id IN (SELECT campaign_id FROM journal_entries WHERE transcript_id = ?)",
                 (db.now_utc(), tid),
             )
+            if source is not None:
+                _forget_old_audio(conn, tid, Path(source), job_keeps_audio, data_dir, output)
             # The old run's speakers describe the old text. A web job writes
             # fresh ones (write_sidecar) right after; a CLI overwrite has none.
             conn.execute("DELETE FROM transcript_speakers WHERE transcript_id = ?", (tid,))
@@ -429,7 +469,10 @@ def register(md_path: Path, *, origin: Literal["job", "reconcile"],
                                    owner=file_registry.Owner("transcript", tid),
                                    conn=conn, data_dir=data_dir, output_dir=output)
     if stale_sidecar is not None:
-        stale_sidecar.unlink(missing_ok=True)
+        try:
+            stale_sidecar.unlink(missing_ok=True)
+        except OSError:  # held open on Windows; the new run replaces it
+            log.warning("Could not delete the old %s", stale_sidecar.name, exc_info=True)
     # The app just wrote this file: index it now. Files found on disk
     # (reconcile) are left to the backfill, so no request parses them.
     if origin == "job":
@@ -465,6 +508,7 @@ def _companion_paths(loc: Located, conn: Optional[sqlite3.Connection] = None) ->
     from the stem.
     """
     output_dir = get_output_root()
+    r = file_registry.roots(conn, output_dir=output_dir)
     stem = loc.stem
     paths: list[Path] = []
     seen: set[str] = set()
@@ -473,9 +517,17 @@ def _companion_paths(loc: Located, conn: Optional[sqlite3.Connection] = None) ->
         key = os.path.normcase(os.path.abspath(path))
         if key not in seen:
             seen.add(key)
-            paths.append(path)
+            if not owned_elsewhere(path):
+                paths.append(path)
 
     recordings = Path(os.path.realpath(db._data_dir(None) / "recordings"))
+
+    def owned_elsewhere(path: Path) -> bool:
+        """Registered to something else: a name can be reused by another session."""
+        if conn is None:
+            return False
+        return any(file_registry._owner_of(row) != file_registry.Owner("transcript", loc.id)
+                   for row in file_registry.rows_at(conn, path, r))
 
     def in_recordings(path: Path) -> bool:
         return Path(os.path.realpath(path)).is_relative_to(recordings)
@@ -530,6 +582,15 @@ def delete_blocked(transcript_id: int, data_dir: Optional[Path] = None) -> bool:
                                 campaign_slugs={row[1]} - {None}))
 
 
+def _out_of_reach(loc: Located, r: "file_registry.Roots") -> bool:
+    """Whether the place ``loc``'s ``.md`` lives in is offline (an unplugged
+    drive, an unsynced vault): the file may still exist there."""
+    for campaign_id, folder in r.campaigns.items():
+        if _dirs_equal(loc.dir, folder, False):
+            return campaign_id in r.unavailable
+    return not r.output.is_dir()
+
+
 def delete_transcript(transcript_id: int, data_dir: Optional[Path] = None,
                       output_dir: Optional[Path] = None) -> Literal["deleted", "kept", "absent"]:
     """Delete a transcript, its links, and its companion files.
@@ -542,12 +603,18 @@ def delete_transcript(transcript_id: int, data_dir: Optional[Path] = None,
     no row; Needs attention lists them.
 
     Returns ``"absent"`` when there is no such row, ``"kept"`` when the ``.md``
-    couldn't be unlinked (the row stays too), else ``"deleted"``.
+    couldn't be unlinked or its folder is offline (nothing is deleted), else
+    ``"deleted"``.
     """
+    output = Path(output_dir) if output_dir is not None else get_output_root()
     with db.connection(data_dir) as conn:
         loc = locate(transcript_id, conn=conn, data_dir=data_dir, output_dir=output_dir)
         if loc is None:
             return "absent"
+        if not loc.md.is_file() and _out_of_reach(
+                loc, file_registry.roots(conn, data_dir=data_dir, output_dir=output)):
+            log.warning("Not deleting %s: its folder isn't available", loc.md.name)
+            return "kept"
         companions = _companion_paths(loc, conn)
     md = loc.md
     try:

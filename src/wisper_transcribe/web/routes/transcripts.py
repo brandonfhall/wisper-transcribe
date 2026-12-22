@@ -253,6 +253,8 @@ def _move_error_code(outcome: "transcript_moves.MoveOutcome") -> str:
     """The ``?error=`` code for a refused move or rename."""
     if outcome.detail in ("campaign_root", "folder_unavailable"):
         return "campaign_root_unavailable"
+    if outcome.detail == "source_missing":
+        return "source_missing"
     if outcome.status == "folder_taken" and outcome.detail in ("folder_pending", "folder_missing"):
         return "rename_pending" if outcome.detail == "folder_pending" else "folder_missing"
     return _MOVE_ERROR_CODES.get(outcome.status, "move_failed")
@@ -495,13 +497,17 @@ def _campaign_folder_names() -> set[str]:
 async def bulk_delete_transcripts(request: Request) -> HTMLResponse:
     """Delete multiple transcripts (and their summary sidecars) in one request."""
     form = await request.form()
-    busy = 0
+    busy = kept = 0
     for tid in _parse_transcript_ids(form.getlist("transcript_id")):
         if transcript_store.delete_blocked(tid):
             busy += 1
-            continue
-        transcript_store.delete_transcript(tid)
-    location = f"/transcripts?error=delete_busy&busy={busy}" if busy else "/transcripts"
+        elif transcript_store.delete_transcript(tid) == "kept":
+            kept += 1
+    location = "/transcripts"
+    if kept:
+        location = f"/transcripts?error=delete_kept&kept={kept}&busy={busy}"
+    elif busy:
+        location = f"/transcripts?error=delete_busy&busy={busy}"
     return HTMLResponse(content="", status_code=303, headers={"Location": location})
 
 
@@ -795,7 +801,8 @@ async def delete_transcript(request: Request, transcript_id: int) -> HTMLRespons
         return loc
     if transcript_store.delete_blocked(loc.id):
         return RedirectResponse(url=f"/transcripts/{loc.id}?error=busy", status_code=303)
-    transcript_store.delete_transcript(loc.id)
+    if transcript_store.delete_transcript(loc.id) == "kept":
+        return RedirectResponse(url="/transcripts?error=delete_kept&kept=1", status_code=303)
     return HTMLResponse(
         content="",
         status_code=303,
@@ -1089,6 +1096,12 @@ async def retranscribe(request: Request, transcript_id: int):
     md_path = loc.md
     out_dir = get_output_root()
     rec = recording_for_transcript(loc.id)
+    own_audio = loc.companions.get(("audio", ""))
+    if (rec is not None and rec.combined_path is not None and own_audio is not None
+            and own_audio.is_file()
+            and not await run_in_threadpool(
+                transcript_store.audio_is_copy, own_audio, rec.combined_path)):
+        rec = None  # the text came from an upload that replaced the recording's transcript
     if rec is not None:
         from wisper_transcribe.web.routes.record import _submit_recording_transcription
 

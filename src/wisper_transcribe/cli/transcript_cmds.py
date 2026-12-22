@@ -181,6 +181,8 @@ def _report_move(outcome, stem: str, target_slug: Optional[str]) -> None:
         )
     elif outcome.status == "reserved":
         raise click.ClickException("That name is the campaign journal's.")
+    elif outcome.status == "locked" and outcome.detail == "source_missing":
+        raise click.ClickException(f"The file of {stem!r} is missing; nothing was moved or replaced.")
     elif outcome.status == "locked":
         raise click.ClickException("A file is open in another program; nothing was moved.")
     else:

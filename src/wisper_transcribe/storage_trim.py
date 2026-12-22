@@ -415,8 +415,12 @@ def _convert(loc, action: Action, output: Path, data: Path, report: TrimReport) 
 def _drop_copy(loc, action: Action, output: Path, data: Path, report: TrimReport) -> None:
     from . import recording_manager, transcript_store
 
-    if action.recording_id is None or recording_manager.existing_combined_path(
-            action.recording_id, data) is None:
+    combined = (recording_manager.existing_combined_path(action.recording_id, data)
+                if action.recording_id is not None else None)
+    if combined is None:
+        return
+    if not transcript_store.audio_is_copy(action.path, combined):
+        report.errors.append(f"{action.path.name}: kept, it isn't a copy of the recording")
         return
     before = _size(action.path)
     try:

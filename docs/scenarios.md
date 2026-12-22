@@ -197,7 +197,7 @@ Moving a session between campaigns, or renaming it, moves its `.md` and every re
 
 When only a companion is left behind, the session still works everywhere: it reads as **misplaced** under **Needs attention** on the Transcripts page, because a file isn't in the session's folder. Close the program holding it and click **Move files** for that session (or run `wisper storage trim --apply`) to finish the move. The file keeps its registered name and is found wherever it is in the meantime.
 
-A move or rename is refused while a job is pending or running for the session, its campaign, or a recording of it; finish or cancel the job and try again. The clash prompt (when a name is already taken) offers **Overwrite** only for a session wisper owns; a file it doesn't own can only be kept as a new copy.
+A move or rename is refused while a job is pending or running for the session, its campaign, or a recording of it; finish or cancel the job and try again. The clash prompt (when a name is already taken) offers **Overwrite** only for a session wisper owns; a file it doesn't own can only be kept as a new copy. The old session is deleted only once the new one is in place. If wisper stops halfway, the old one may show as `<name> (being overwritten)`: the next start gives it its name back, or leaves it for you to delete if the new session has that name.
 
 ---
 

@@ -6,10 +6,7 @@ from typing import Optional
 
 import click
 
-from .. import file_registry
-from .. import transcript_locations
-from ..atomic_files import atomic_write_text
-from ..transcript_store import save_summary, save_transcript
+from ..transcript_store import save_summary
 from . import _llm
 from ._root import main
 
@@ -108,12 +105,11 @@ def refine(transcript: Path, tasks_raw: str, provider: Optional[str],
                    f"A backup {transcript.name}.bak will be created first.")
         return
 
-    from ..transcript_store import backup_target
-    backup = backup_target(transcript)
-    atomic_write_text(backup, original)
-    file_registry.add_if_owned(
-        backup, kind="backup", owner=transcript_locations.owner_for_path(transcript))
-    save_transcript(transcript, refined_md)
+    from ..refine import apply_edits_to_file
+    _text, backup = apply_edits_to_file(transcript, applied_edits)
+    if backup is None:
+        click.echo("\nNothing left to change: the transcript was edited meanwhile.")
+        return
     click.echo(f"\nWrote {transcript}. Backup at {backup}.")
 
 
@@ -198,15 +194,11 @@ def summarize(transcript: Path, provider: Optional[str], model: Optional[str],
             refined_md, applied_edits = current_md, []
 
         if applied_edits and refined_md != current_md:
-            from ..transcript_store import backup_target
-            backup = backup_target(transcript)
-            atomic_write_text(backup, current_md)
-            file_registry.add_if_owned(
-                backup, kind="backup", owner=transcript_locations.owner_for_path(transcript))
-            save_transcript(transcript, refined_md)
-            click.echo(f"Refine applied {len(applied_edits)} edit(s). "
-                       f"Backup: {backup}")
-            current_md = refined_md
+            from ..refine import apply_edits_to_file
+            current_md, backup = apply_edits_to_file(transcript, applied_edits)
+            if backup is not None:
+                click.echo(f"Refine applied {len(applied_edits)} edit(s). "
+                           f"Backup: {backup}")
             refined_flag = True
         elif applied_edits:
             # Edits returned but after apply they produced identical text —

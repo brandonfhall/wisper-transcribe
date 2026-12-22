@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -71,6 +72,13 @@ from .models import SpeakerProfile
 from .transcript_locations import find_by_stem
 
 log = logging.getLogger(__name__)
+
+#: How often a fold is tried when the journal is edited during the LLM call.
+_FOLD_ATTEMPTS = 3
+
+# Held while a fold commits and moves its pending file, and by sync_journal,
+# which would otherwise take that file for a crash's leftover.
+_FILE_LOCK = threading.RLock()
 
 
 # Strip a wrapping markdown code fence with any (or no) language tag — e.g.
@@ -329,6 +337,11 @@ def sync_journal(slug: str, data_dir: Optional[Path] = None) -> None:
     the user edited. Does nothing while the folder is unclaimed, a legacy
     journal is still waiting, or the output root or campaign folder is absent.
     """
+    with _FILE_LOCK:
+        _sync_journal(slug, data_dir)
+
+
+def _sync_journal(slug: str, data_dir: Optional[Path]) -> None:
     safe = _validate_campaign_slug(slug)
     if safe is None:
         return
@@ -517,6 +530,10 @@ def _user_prompt(current_body: str, session_stem: str, summary_md: str,
 # Orchestration
 # ---------------------------------------------------------------------------
 
+class _JournalEdited(Exception):
+    """The journal was edited while a session was being folded into it."""
+
+
 def update_journal(slug: str, client: LLMClient,
                    profiles: dict[str, SpeakerProfile], *,
                    session_stem: Optional[str] = None,
@@ -534,15 +551,34 @@ def update_journal(slug: str, client: LLMClient,
     succeeded, so a failure leaves it untouched. Rebuilds use it for their
     first fold.
 
+    A journal edited during the LLM call (in Obsidian, say) is folded again
+    from the edited text, so the edit is kept.
+
     Raises:
         ValueError: invalid slug.
         KeyError: campaign not found.
+        RuntimeError: the journal was edited during every one of
+            ``_FOLD_ATTEMPTS`` tries; the edits stand and nothing was folded.
         FileNotFoundError: the target session has no ``.summary.md`` sidecar.
         JournalLocationError: the journal's folder or output root is unusable
             (``journal_folder_taken``, ``journal_output_unavailable``,
             ``journal_legacy_pending``).
         LLMUnavailableError / LLMResponseError: provider failure (propagated).
     """
+    for _ in range(_FOLD_ATTEMPTS):
+        try:
+            return _fold_session(slug, client, profiles, session_stem=session_stem,
+                                 data_dir=data_dir, fresh=fresh)
+        except _JournalEdited:
+            log.info("The journal of %s was edited during the update; folding again", slug)
+    raise RuntimeError("The journal kept changing while this session was being folded in; "
+                       "run the update again.")
+
+
+def _fold_session(slug: str, client: LLMClient, profiles: dict[str, SpeakerProfile], *,
+                  session_stem: Optional[str], data_dir: Optional[Path],
+                  fresh: bool) -> Optional[JournalResult]:
+    """One attempt at :func:`update_journal`."""
     safe = _validate_campaign_slug(slug)
     if safe is None:
         raise ValueError(f"Invalid campaign slug: {slug!r}")
@@ -595,8 +631,26 @@ def update_journal(slug: str, client: LLMClient,
     rendered = render_journal(safe, new_body,
                               getattr(client, "provider", ""),
                               getattr(client, "model", ""))
-    from .atomic_files import nfc, replace_file
     jpath.parent.mkdir(parents=True, exist_ok=True)
+    with _FILE_LOCK:
+        _commit_fold(safe, target, rendered, jpath, base_sha, fresh, data_dir, output)
+
+    journaled = journaled_stems(safe, data_dir)
+    return JournalResult(
+        path=jpath,
+        folded=target,
+        journaled_sessions=journaled,
+        provider=getattr(client, "provider", ""),
+        model=getattr(client, "model", ""),
+    )
+
+
+def _commit_fold(safe: str, target: str, rendered: str, jpath: Path, base_sha: Optional[str],
+                 fresh: bool, data_dir: Optional[Path], output: Path) -> None:
+    """Record a fold and put the new journal in place, holding ``_FILE_LOCK``.
+    Raises :class:`_JournalEdited` when the journal isn't the one that was folded."""
+    from .atomic_files import nfc, replace_file
+
     pending_file = _pending_path(jpath)
     atomic_write_text(pending_file, rendered)
     new_sha = _sha256(pending_file)
@@ -609,11 +663,10 @@ def update_journal(slug: str, client: LLMClient,
             ).fetchone()
             if campaign is None:
                 raise KeyError(f"Campaign {safe!r} not found")
-            if campaign["journal_sha256"] != base_sha:
-                raise RuntimeError(
-                    "The journal changed while this session was being folded in; "
-                    "run the update again."
-                )
+            on_disk = _sha256(jpath) if jpath.exists() else None
+            # A fresh journal replaces whatever is there.
+            if campaign["journal_sha256"] != base_sha or (not fresh and on_disk != base_sha):
+                raise _JournalEdited()
             member = conn.execute(
                 "SELECT id FROM transcripts WHERE campaign_id = ? AND stem = ?",
                 (campaign["id"], nfc(target)),
@@ -637,7 +690,11 @@ def update_journal(slug: str, client: LLMClient,
         pending_file.unlink(missing_ok=True)
         raise
 
-    if not replace_file(pending_file, jpath):
+    if not pending_file.exists():
+        # Another wisper process took it for a leftover, or already moved it.
+        if not jpath.exists() or _sha256(jpath) != new_sha:
+            atomic_write_text(jpath, rendered)
+    elif not replace_file(pending_file, jpath):
         # Windows: the journal is held open (e.g. by Obsidian) past every retry.
         log.warning("%s is locked by another program; writing it in place", jpath.name)
         jpath.write_bytes(pending_file.read_bytes())
@@ -655,15 +712,6 @@ def update_journal(slug: str, client: LLMClient,
                 conn=conn, data_dir=data_dir, output_dir=output)
     except sqlite3.Error:
         log.warning("Could not register %s", jpath, exc_info=True)
-
-    journaled = journaled_stems(safe, data_dir)
-    return JournalResult(
-        path=jpath,
-        folded=target,
-        journaled_sessions=journaled,
-        provider=getattr(client, "provider", ""),
-        model=getattr(client, "model", ""),
-    )
 
 
 # ---------------------------------------------------------------------------

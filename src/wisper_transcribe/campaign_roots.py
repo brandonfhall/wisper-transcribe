@@ -13,11 +13,13 @@ location is committed, and roots on different drives work:
 1. ``root_move_pending`` with ``root_path_pending``/``subfolder_pending`` is
    committed first. While it is set the campaign owns neither folder: it is
    not scanned, written, or renamed.
-2. Each file is copied to its new place through a verified temp file. A file
-   already there with the same contents (a resumed move) is kept.
+2. Each file is copied to its new place through a verified temp file. A copy
+   already there from an interrupted move is kept, or replaced if the original
+   changed since. A file edited during the copying is copied again.
 3. One transaction re-points every row and sets the campaign's root, clearing
    the pending columns. That is the commit point.
-4. The old files are deleted, then the old folder if it is empty. A campaign
+4. The old files are deleted (one edited at the last moment is copied again
+   first), then the old folder if it is empty. A campaign
    root itself is never deleted or created above the subfolder.
 
 A failure before step 3 deletes the copies and clears the pending state. A
@@ -79,8 +81,9 @@ ROOT_ERROR_MESSAGES = {
 @dataclass
 class RootMove:
     """What :func:`set_root` did: ``status`` is ``moved``, or a refusal code
-    from :data:`ROOT_ERROR_MESSAGES`. ``kept`` names old files that were moved
-    but couldn't be deleted afterwards."""
+    from :data:`ROOT_ERROR_MESSAGES`. ``kept`` names what is left in the old
+    folder: moved files whose original couldn't be deleted, and notes added
+    while the move ran."""
 
     status: str
     moved: int = 0
@@ -247,6 +250,10 @@ def set_root(slug: str, root: Optional[str], subfolder: Optional[str] = None, *,
     if create and new_root is not None:
         Path(new_root).mkdir(parents=True, exist_ok=True)
 
+    # Notes added to the folder since the last scan move too: only registered files do.
+    from .transcript_reconcile import reconcile
+    reconcile(output, data_dir)
+
     with db.transaction(data_dir) as conn:
         cur = conn.execute(
             "UPDATE campaigns SET root_move_pending = 1, root_path_pending = ?, "
@@ -284,6 +291,7 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
             return _abort(campaign_id, [], "output_unavailable", data_dir)
 
         made: list[Path] = []
+        copied: dict[int, tuple[int, int]] = {}  # file id -> the original's stats when copied
         try:
             new_dir.mkdir(exist_ok=True)
         except OSError:
@@ -294,17 +302,29 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
                 continue
             if not os.path.lexists(p.row.path):
                 continue  # already gone: its row moves and reads missing there too
-            if os.path.lexists(p.dst):
-                if not _same_contents(p.row.path, p.dst):
-                    return _abort(campaign_id, made, "clash", data_dir)
+            if _same_path(p.row.path, p.dst):
                 continue
-            try:
-                p.dst.parent.mkdir(parents=True, exist_ok=True)
-                file_registry.copy_verified(p.row.path, p.dst)
-            except OSError:
-                log.warning("Could not copy %s", p.row.path.name, exc_info=True)
+            if os.path.lexists(p.dst):
+                stats = _stats(p.row.path)
+                if _same_contents(p.row.path, p.dst):
+                    made.append(p.dst)
+                    if stats is not None:
+                        copied[p.row.id] = stats
+                    continue
+                if _stats(p.dst) != (p.row.size, p.row.mtime_ns):
+                    return _abort(campaign_id, made, "clash", data_dir)
+                # An interrupted move's copy of an older version of this file.
+            if not _copy(p, copied):
                 return _abort(campaign_id, made, "failed", data_dir)
             made.append(p.dst)
+
+        # Files edited while the others were copied. The commit checks again.
+        for _ in range(_RECOPY_ROUNDS):
+            edited = [p for p in plans if _edited(p, copied)]
+            if not edited:
+                break
+            if not all(_copy(p, copied) for p in edited):
+                return _abort(campaign_id, made, "failed", data_dir)
 
         try:
             with db.transaction(data_dir) as conn:
@@ -313,6 +333,8 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
                     raise _Changed()
                 if active_jobs(conn, campaign_ids={campaign_id}, campaign_slugs={c2["slug"]}):
                     raise _Busy()
+                if any(_edited(p, copied) for p in plans):
+                    raise _Edited()
                 for p in plans:
                     file_registry.repoint_stored(conn, p.row.id, p.root, p.rel)
                 conn.execute(
@@ -322,8 +344,13 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
                     "WHERE id = ?", (campaign_id,))
         except _Busy:
             return _abort(campaign_id, made, "busy", data_dir)
+        except _Edited:
+            return _abort(campaign_id, made, "failed", data_dir)
         except _Changed:
-            _delete(made)
+            # Another process took this move over. Files it finished moving are
+            # the campaign's now; only copies nothing points at are leftovers.
+            _delete([path for path in made if not file_registry.is_registered(
+                path, data_dir=data_dir, output_dir=output)])
             return RootMove("pending")
         except sqlite3.IntegrityError:
             log.warning("Could not commit the root move for campaign %s", campaign_id,
@@ -332,7 +359,8 @@ def _finish(campaign_id: int, *, data_dir: Optional[Path], output: Path) -> Root
 
         kept = [p.row.path for p in plans
                 if p.copy and os.path.lexists(p.row.path)
-                and not _same_path(p.row.path, p.dst) and not _unlink(p.row.path)]
+                and not _same_path(p.row.path, p.dst) and not _delete_original(p, copied)]
+        kept += _new_notes(old_dir, new_dir, {p.row.path for p in plans})
         rmdir_if_empty(c["folder"], output_dir=output, root_path=c["root_path"],
                        subfolder=c["subfolder"])
         for p in plans:
@@ -351,6 +379,66 @@ class _Busy(Exception):
 
 class _Changed(Exception):
     pass
+
+
+class _Edited(Exception):
+    pass
+
+
+#: How often files edited during a move are copied again before it gives up.
+_RECOPY_ROUNDS = 5
+
+
+def _stats(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def _copy(p: _Plan, copied: dict[int, tuple[int, int]]) -> bool:
+    """Copy one file and note the version copied. The stats are read first, so
+    an edit during the copy shows up in :func:`_edited`."""
+    stats = _stats(p.row.path)
+    if stats is None:
+        return True  # deleted meanwhile: its row moves and reads missing
+    try:
+        p.dst.parent.mkdir(parents=True, exist_ok=True)
+        file_registry.copy_verified(p.row.path, p.dst)
+    except OSError:
+        log.warning("Could not copy %s", p.row.path.name, exc_info=True)
+        return False
+    copied[p.row.id] = stats
+    return True
+
+
+def _edited(p: _Plan, copied: dict[int, tuple[int, int]]) -> bool:
+    """Whether a copied file's original has changed since it was copied."""
+    before = copied.get(p.row.id)
+    return before is not None and _stats(p.row.path) not in (before, None)
+
+
+def _delete_original(p: _Plan, copied: dict[int, tuple[int, int]]) -> bool:
+    """Delete a moved file's original, bringing over a last-moment edit first.
+    False when the original stays."""
+    if p.row.id not in copied:
+        return False  # it wasn't there to copy: don't delete what appeared since
+    if _edited(p, copied) and not _copy(p, copied):
+        return False
+    return _unlink(p.row.path)
+
+
+def _new_notes(old_dir: Path, new_dir: Path, moved: set[Path]) -> list[Path]:
+    """Notes added to the old folder while it was being moved. The folder isn't
+    scanned any more, so the caller names them to the user."""
+    if _same_path(old_dir, new_dir):
+        return []
+    try:
+        return sorted(path for path in old_dir.glob("*.md")
+                      if path.is_file() and path not in moved)
+    except OSError:
+        return []
 
 
 def _same_path(a: Path, b: Path) -> bool:

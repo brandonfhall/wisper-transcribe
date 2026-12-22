@@ -267,6 +267,9 @@ def delete_campaign(slug: str, *, delete_transcripts: bool = False,
             "SELECT folder, root_path, subfolder FROM campaigns WHERE id = ?", (cid,)).fetchone()
         if active_jobs(conn, campaign_ids={cid}, campaign_slugs={slug}):
             return DeleteOutcome("busy")
+    if ids and not (campaign_paths.root_available(root_path) if root_path else output.is_dir()):
+        # Its files can't be reached, so nothing is deleted or moved.
+        return DeleteOutcome("kept", [stems[tid] for tid in ids])
 
     if delete_transcripts:
         from .transcript_store import delete_transcript

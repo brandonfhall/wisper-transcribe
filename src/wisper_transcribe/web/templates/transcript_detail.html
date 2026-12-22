@@ -61,6 +61,7 @@
     'busy': "A job is running for this session or its campaign; try again when it finishes.",
     'reserved': "That name is this campaign's journal; choose another.",
     'locked': "A file is open in another program, so nothing moved. Close it and try again.",
+    'source_missing': "This session's file is missing, so nothing was moved or replaced.",
     'move_failed': "The move didn't finish; see Needs attention on the Transcripts page.",
   } %}
   {% set err = retranscribe_errors.get(request.query_params.get('error')) %}

@@ -22,7 +22,7 @@ from .campaign_paths import (
 from .config import get_output_root
 from .search_index import check_freshness, mark_stale, request_backfill
 from .transcript_locations import _dir_key, _resolved_dir, _stem_row
-from .transcript_moves import rename_companions
+from .transcript_moves import rename_companions, restore_set_aside
 from .transcript_store import _point_transcript_row, ensure_row
 
 log = logging.getLogger(__name__)
@@ -420,7 +420,8 @@ def reconcile(output_dir: Optional[Path] = None, data_dir: Optional[Path] = None
 
     Rows are never deleted here. A moved or renamed transcript's companion
     files follow it after the transaction commits. With ``sweep`` (server
-    startup), also delete stale atomic-write temp files from every scanned
+    startup), also rename back sessions an interrupted Overwrite set aside
+    (:func:`transcript_moves.restore_set_aside`) and delete stale atomic-write temp files from every scanned
     directory; files with no transcript are never deleted, only listed
     (:func:`needs_attention`). Only cheap work: no file is parsed.
 
@@ -438,6 +439,8 @@ def reconcile(output_dir: Optional[Path] = None, data_dir: Optional[Path] = None
     if not LOCATION_LOCK.acquire(blocking=blocking):
         return counts
     try:
+        if sweep:
+            restore_set_aside(data_dir, output)
         scan = _scan(output, data_dir)
         with db.transaction(data_dir) as conn:
             # Another process may have renamed a folder or moved a root since
@@ -489,6 +492,8 @@ def _match_renamed(conn: sqlite3.Connection, md: Path, stem: str, stats: tuple[i
     ):
         if (r["size"], r["mtime_ns"]) != stats:
             continue
+        if r["campaign_id"] in scan.pending_cids:
+            return None  # its folder is offline or moving, so its .md may well exist
         old_md = scan.registered.get(r["id"])
         if old_md is not None and (_dir_key(old_md.parent, fold), nfc(old_md.stem)) in scan.files:
             continue  # it still has an .md on disk

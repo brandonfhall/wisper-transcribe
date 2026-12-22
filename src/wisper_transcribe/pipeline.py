@@ -596,22 +596,28 @@ def _attribute_speakers(
 
 def _write_and_register(
     out_path: Path, content: str, *, overwrite: bool, campaign: Optional[str],
+    source: Optional[Path] = None, job_keeps_audio: bool = True,
 ) -> None:
     """Write the transcript, then register it (the ``.md`` first, then the row).
 
     The folder it landed in decides its campaign; an output outside the
-    transcripts folder is left untracked.
+    transcripts folder is left untracked. ``source`` and ``job_keeps_audio`` go
+    to :func:`transcript_store.register`.
+
+    Stop is honoured by the last ``progress.log`` before the write. Nothing
+    reports between the write and the caller storing the speakers and audio,
+    so a transcript is never left on disk by a job that says "Cancelled".
     """
     from .transcript_store import TranscriptExistsError, register
     from .atomic_files import atomic_write_text
     from .transcript_locations import dir_campaign
     if out_path.exists() and not overwrite:
         raise TranscriptExistsError(out_path.stem)  # appeared while we worked
+    progress.log(f"  Writing {out_path.name}")
     atomic_write_text(out_path, content)
-    progress.log(f"  Wrote {out_path.name}")
 
     if dir_campaign(out_path.parent)[0]:
-        register(out_path, origin="job")
+        register(out_path, origin="job", source=source, job_keeps_audio=job_keeps_audio)
     elif campaign:
         progress.log(
             f"  Note: {out_path.parent} isn't the transcripts folder; "
@@ -756,7 +762,8 @@ def process_file(
             metadata=metadata,
             include_timestamps=settings.include_timestamps,
         )
-        _write_and_register(out_path, content, overwrite=overwrite, campaign=campaign)
+        _write_and_register(out_path, content, overwrite=overwrite, campaign=campaign,
+                            source=path, job_keeps_audio=job_id is not None)
         return out_path
     finally:
         if wav_path != path:

@@ -264,8 +264,13 @@ def relabel_campaign(
                 targets[label] = f"Unknown Speaker {counter}"
                 counter += 1
 
-        current = resolve_current_names(e.md_path, e.diar, e.segments)
-        sources = e.diar.get("speaker_map_source") or {}
+        # Re-read: matching takes minutes, and a name typed meanwhile wins.
+        latest = _load_sidecar(e.md_path) if e.md_path.exists() else None
+        if latest is None:
+            item.skipped = "no speaker data"
+            continue
+        current = resolve_current_names(e.md_path, latest, e.segments)
+        sources = latest.get("speaker_map_source") or {}
         renames = {
             label: target for label, target in targets.items()
             if is_relabelable(label, current.get(label, label), sources)

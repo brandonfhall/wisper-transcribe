@@ -445,10 +445,11 @@ def _rename_with_retry(old_dir: Path, new_dir: Path, *, retries: int) -> bool:
 
 
 def _all_belong_to(old_dir: Path, new_dir: Path, data_dir: Optional[Path], output: Path) -> bool:
-    """Whether ``new_dir`` holds only clutter and files registered under ``old/``.
+    """Whether ``new_dir`` is the campaign's folder ``old/``, already renamed.
 
-    A folder holding a file name wisper doesn't know under the old prefix is a
-    folder the user made, and is left alone.
+    It is when it holds any file registered under ``old/``, whatever else the
+    user keeps there, or nothing but clutter. A folder with only unknown files
+    is one the user made, and is left alone.
     """
     from . import file_registry
 
@@ -459,10 +460,9 @@ def _all_belong_to(old_dir: Path, new_dir: Path, data_dir: Optional[Path], outpu
             for r in conn.execute("SELECT rel_path FROM files WHERE root = 'output'")
             if file_registry._key(r["rel_path"].partition("/")[0], True) == want_prefix
         }
-    for name in os.listdir(new_dir):
-        if not is_clutter(name) and file_registry._key(name, True) not in registered:
-            return False
-    return True
+    present = {file_registry._key(name, True) for name in os.listdir(new_dir)
+               if not is_clutter(name)}
+    return not present or bool(present & registered)
 
 
 def _swap_rename(campaign_id: int, old: str, new: str, slug: str, without_folder: bool,

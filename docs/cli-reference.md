@@ -159,7 +159,8 @@ wisper transcribe <path>
   --overwrite              Re-process files that already have output. Without it an existing
                            transcript is skipped ("already processed (in campaign 'x')"); with it
                            the transcript keeps its campaign place, and a folded journal is
-                           marked as needing a rebuild. With --campaign, replaces a same-named
+                           marked as needing a rebuild. The old session's audio
+                           is unlinked but stays on disk. With --campaign, replaces a same-named
                            session in the campaign's folder, keeping its identity.
   --keep-both              With --campaign: a name already in the campaign writes this run as a
                            new copy named after the run's start time, e.g.
@@ -243,11 +244,11 @@ wisper campaigns reorder d-d-mondays s02 --down         # move a session one pos
 wisper campaigns reorder d-d-mondays --set "s01,s02,s03" # replace the whole order in one shot
 ```
 
-`delete` exits 1 and prints the sessions when any of them can't be deleted or moved (a file open in another program): the campaign is kept with what's left. Without `--delete-transcripts` the campaign's journal, combined summary, and recaps and its folder stay on disk; creating a campaign of that name again re-claims them.
+`delete` exits 1 and prints the sessions when any of them can't be deleted or moved (a file open in another program, or a drive that isn't available): the campaign is kept with what's left. Without `--delete-transcripts` the campaign's journal, combined summary, and recaps and its folder stay on disk; creating a campaign of that name again re-claims them.
 
 `rename` changes the display name, the slug, the campaign's folder on disk, and its journal file together. A rename that can't finish (a file open in another program) prints a notice and stays pending; `wisper campaigns show` reports `Rename pending → <folder>`, and the Transcripts page's Needs attention panel offers Retry.
 
-`set-folder` keeps a campaign somewhere other than your transcripts folder, such as next to your own notes in an Obsidian vault. wisper writes only into one subfolder of the folder you give (`Transcripts` unless you pass `--subfolder`) and never reads or changes anything else there. The folder must already exist and can't be inside your transcripts folder or wisper's data folder, or overlap another campaign's folder. The subfolder must be absent, empty, or hold only this campaign's own files. The campaign's sessions, summaries, journal, and recaps move into the subfolder, so it holds only Markdown; each session's audio, speaker data (`_diar.json`), speaker clips, and `.md.bak` backup move to wisper's data folder (`transcript-files/<id>/`). Files are copied and checked before the originals are deleted, so a folder on another drive works, and nothing changes if a copy fails. `--clear` moves everything back. A job running for the campaign refuses the move. The web UI's **Change folder** page (Campaign page) does the same: **Browse…** opens your system's folder window when the browser is on the computer running wisper, and its folder tree is limited to folders under `campaign_roots`. When the folder is unavailable (an unplugged drive, a sync app offline), `wisper campaigns show` says so and the campaign's sessions are left alone until it is back: nothing is flagged missing.
+`set-folder` keeps a campaign somewhere other than your transcripts folder, such as next to your own notes in an Obsidian vault. wisper writes only into one subfolder of the folder you give (`Transcripts` unless you pass `--subfolder`) and never reads or changes anything else there. The folder must already exist and can't be inside your transcripts folder or wisper's data folder, or overlap another campaign's folder. The subfolder must be absent, empty, or hold only this campaign's own files. The campaign's sessions, summaries, journal, and recaps move into the subfolder, so it holds only Markdown; each session's audio, speaker data (`_diar.json`), speaker clips, and `.md.bak` backup move to wisper's data folder (`transcript-files/<id>/`). Files are copied and checked before the originals are deleted, so a folder on another drive works, and nothing changes if a copy fails. Edits saved during the move are kept; anything left in the old folder is listed. `--clear` moves everything back. A job running for the campaign refuses the move. The web UI's **Change folder** page (Campaign page) does the same: **Browse…** opens your system's folder window when the browser is on the computer running wisper, and its folder tree is limited to folders under `campaign_roots`. When the folder is unavailable (an unplugged drive, a sync app offline), `wisper campaigns show` says so and the campaign's sessions are left alone until it is back: nothing is flagged missing.
 
 `--character` names the character a member plays in this campaign. Character names join the campaign's vocabulary, so Whisper spells them right in this campaign's transcriptions, live preview, and Refine. The rest of the campaign's vocabulary (places, NPCs) is set in the Campaign page's **Vocabulary** box; see [web-ui.md](web-ui.md#campaign-vocabulary).
 
@@ -358,7 +359,7 @@ wisper transcripts rename session12 session-13              # rename a transcrip
 ```
 
 - `session12` is the transcript stem (filename without `.md`).
-- `move` and `rename` move the `.md` and its companion files (summary, sidecar, excerpts, audio, backup) together. A clash with an existing file prints its last-modified time and exits 1 unless `--keep-both` (`<name> (2)`) or `--overwrite` is given; `--overwrite` is offered only for a registered session.
+- `move` and `rename` move the `.md` and its companion files (summary, sidecar, excerpts, audio, backup) together. A clash with an existing file prints its last-modified time and exits 1 unless `--keep-both` (`<name> (2)`) or `--overwrite` is given; `--overwrite` is offered only for a registered session, which is deleted once the new one is in place; if the move fails, both sessions stay.
 - A name in several campaigns is refused unless `--from <slug>` (for `move`) or `--campaign <slug>` (for `rename`) picks the source.
 - A transcript can belong to at most one campaign at a time.
 - When a transcript or file needs a decision (a missing transcript, a file gone from disk, a file with no transcript), the listing ends with "N items need attention; see the Transcripts page".
@@ -417,7 +418,7 @@ wisper refine session05.md --provider anthropic         # override default provi
 
 Options: `--tasks`, `--provider {ollama,ollama-cloud,lmstudio,anthropic,openai,google}`, `--model NAME`, `--endpoint URL` (ollama/lmstudio), `--dry-run/--apply`, `--no-color`.
 
-Safety: YAML frontmatter is never sent to the LLM and is preserved byte-for-byte. If the provider can't be reached or rejects the API key, the command exits with an error and the transcript is untouched. If it drops partway through, the edits found so far are kept, with a warning.
+Safety: YAML frontmatter is never sent to the LLM and is preserved byte-for-byte. If the provider can't be reached or rejects the API key, the command exits with an error and the transcript is untouched. If it drops partway through, the edits found so far are kept, with a warning. `--apply` corrects the file as it is when the LLM finishes, so edits you save meanwhile stay.
 
 ---
 
@@ -561,7 +562,7 @@ wisper storage trim --apply --device cpu
   - A video or a large WAV shrinks to about 90 MB per hour of audio.
   - An already-compressed audio file (MP3, M4A, Opus) can grow: a 64 kbps MP3 becomes about 3 times larger. Every transcript then keeps the same lossless format.
   - The summary reports the net change, which can be more space used.
-- **Delete recording copies.** A transcript made from a recording uses the recording's combined track (`combined.flac`, or a legacy `combined.wav`), so its own copy is deleted. A `<recording-id>.wav` in the transcripts folder that no transcript uses is deleted too.
+- **Delete recording copies.** A transcript made from a recording uses the recording's combined track (`combined.flac`, or a legacy `combined.wav`), so its own copy is deleted (audio of a different length isn't a copy, and is kept). A `<recording-id>.wav` in the transcripts folder that no transcript uses is deleted too.
 - **Convert recording combined audio to FLAC.** Each recording whose combined file is still a legacy `combined.wav` is encoded to `combined.flac` (about half the size, lossless) and the WAV is deleted. The WAV is verified first and the FLAC's frame count must equal it, so a truncated or unreadable WAV is left alone and reported. A second run finds nothing to convert.
 - **Trim recordings.** Segment and per-user audio is removed once the recording's combined track is verified complete.
 

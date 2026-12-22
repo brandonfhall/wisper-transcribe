@@ -5,11 +5,10 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from wisper_transcribe import file_registry, progress
-from wisper_transcribe.atomic_files import atomic_write_text
+from wisper_transcribe import progress
 from wisper_transcribe.config import load_config
 from wisper_transcribe.llm.cancel import cancel_scope
-from wisper_transcribe.transcript_store import save_summary, save_transcript
+from wisper_transcribe.transcript_store import save_summary
 
 from .model import (
     COMPLETED,
@@ -234,12 +233,12 @@ def _do_llm_work(
     md = transcript_path.read_text(encoding="utf-8")
 
     if do_refine:
-        from wisper_transcribe.refine import refine_transcript
+        from wisper_transcribe.refine import apply_edits_to_file, refine_transcript
         from wisper_transcribe.vocabulary import refine_terms
         hotwords, character_names = refine_terms(transcript_path, profiles, cfg)
         job.append_log(f"Refining vocabulary in {transcript_path.name} ...")
         try:
-            refined_md, edits, _unresolved = refine_transcript(
+            _refined, edits, _unresolved = refine_transcript(
                 md,
                 client=client,
                 hotwords=hotwords,
@@ -251,19 +250,14 @@ def _do_llm_work(
             job.append_log(f"Refine failed: {exc}")
             if not soft_fail:
                 raise
-            refined_md, edits = md, []
-        if edits and refined_md != md:
-            from wisper_transcribe import transcript_locations
-            from wisper_transcribe.transcript_store import backup_target
-            backup = backup_target(transcript_path)
-            atomic_write_text(backup, md)
-            file_registry.add_if_owned(
-                backup, kind="backup", owner=transcript_locations.owner_for_path(transcript_path))
-            save_transcript(transcript_path, refined_md)
+            edits = []
+        backup = None
+        if edits:
+            md, backup = apply_edits_to_file(transcript_path, edits)
+        if backup is not None:
             job.append_log(
                 f"Applied {len(edits)} edit(s). Backup: {backup.name}"
             )
-            md = refined_md
         else:
             job.append_log("No vocabulary changes needed.")
         job.output_path = str(transcript_path)
