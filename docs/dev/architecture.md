@@ -311,6 +311,14 @@ Silenced: the `lightning`/`pytorch_lightning` logger family and `torch`. Also se
 
 They coexist only because of the one-job-at-a-time invariant: layer 2 wraps one job at a time and chains at most one level over layer 1. Check all three before changing any of them.
 
+### Pipeline stages (`process_file()`)
+`process_file()` only sequences the stages, each a helper in `pipeline.py`:
+
+1. `_resolve_settings()` turns arguments plus config into a frozen `_RunSettings`; later stages never read config for a run option.
+2. `_transcribe_and_diarize()` picks the sequential or `parallel_stages` path. Diarization is `None` without a HuggingFace token or with `--no-diarize`.
+3. `_attribute_speakers()` runs forced alignment and `align()`, then names speakers through `_interactive_enroll()` or `_match_enrolled_speakers()`.
+4. `_write_and_register()` re-checks for a clash, writes the `.md`, and registers it.
+
 ### Config resolution (`process_file()`)
 `None` is the only "unset" marker: `model_size`, `language`, `include_timestamps`, and `vad_filter` fall through `None` → config → hardcoded fallback. An explicit value always wins, even one equal to the fallback.
 
@@ -352,7 +360,7 @@ Cancel only sets `job._cancel_event`, and the job thread can't notice until its 
 - **Waiting stays in the job thread.** `MLWorker.call()` polls the result with a short timeout, drains the log/bar queue each pass, and checks `cancel_event` and the child's liveness. Logs go to `tqdm.write` so `jobs`' capture still records them; bars set `job.progress`. On cancel: `terminate()` → `join(timeout)` → `kill()` if alive → mark dead → `InterruptedError`, which the existing runner path turns into Cancelled. No helper/drain thread: `capturing_write` must run on the job's own thread, or it raises.
 - **Errors:** the child sends the exception's type name and message. The parent re-raises `RuntimeError`, `ValueError`, `FileNotFoundError`, `MemoryError`, and `ImportError` by name, and a plain `RuntimeError` for anything else (torch/pyannote exceptions often don't unpickle). A child that exits without replying raises `RuntimeError("ML worker exited unexpectedly")`; the next call respawns.
 - **Shutdown:** `JobQueue.stop()` cancels the worker task; the `asyncio.CancelledError` path in `_worker` sets `job._cancel_event` before `MLWorker.stop()`. The event lets an LLM job inside `cancel_scope` return on its own within ~1 s; job threads run in the default executor and are joined at interpreter exit, so an unstopped LLM stream blocks exit. `app.py`'s lifespan already calls `job_queue.stop()`, and `cli.py`'s `server` passes `timeout_graceful_shutdown=3` to `uvicorn.run` so the open job-page SSE streams don't hold graceful shutdown open. The child never outlives the server.
-- **`parallel_stages` is ignored while delegating:** the worker runs the stages one after another, and its pool would start from the server (outside the warm worker) so Stop couldn't kill it. `process_file` checks `ml_worker.active()` before choosing the parallel path.
+- **`parallel_stages` is ignored while delegating:** the worker runs the stages one after another, and its pool would start from the server (outside the warm worker) so Stop couldn't kill it. `_transcribe_and_diarize()` checks `ml_worker.active()` before choosing the parallel path.
 - **Cost:** the first delegated call after start or a cancel loads its models in the child (seconds to tens of seconds). The server process doesn't hold models for these jobs.
 
 ### Parallel folder processing (`--workers N`)

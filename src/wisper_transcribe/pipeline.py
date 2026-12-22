@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import subprocess
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -379,6 +380,287 @@ def _prompt_speaker_name(
             return raw
 
 
+@dataclass(frozen=True)
+class _RunSettings:
+    """One run's settings, after config lookup and hardware detection."""
+
+    model_size: str
+    device: str
+    language: Optional[str]
+    include_timestamps: bool
+    compute_type: str
+    vad_filter: bool
+    initial_prompt: Optional[str]
+    hotwords: Optional[list[str]]
+    num_speakers: Optional[int]
+    min_speakers: Optional[int]
+    max_speakers: Optional[int]
+    use_mlx: str
+    forced_alignment: str
+    parallel_stages: bool
+    similarity_threshold: float
+
+    def transcribe_kwargs(self) -> dict:
+        return dict(
+            model_size=self.model_size,
+            device=self.device,
+            language=self.language,
+            compute_type=self.compute_type,
+            vad_filter=self.vad_filter,
+            initial_prompt=self.initial_prompt,
+            hotwords=self.hotwords,
+            use_mlx=self.use_mlx,
+        )
+
+    def diarize_kwargs(self, hf_token: str) -> dict:
+        return dict(
+            hf_token=hf_token,
+            device=self.device,
+            num_speakers=self.num_speakers,
+            min_speakers=self.min_speakers,
+            max_speakers=self.max_speakers,
+        )
+
+
+def _resolve_settings(
+    config: dict,
+    *,
+    model_size: Optional[str],
+    device: str,
+    language: Optional[str],
+    include_timestamps: Optional[bool],
+    no_diarize: bool,
+    num_speakers: Optional[int],
+    min_speakers: Optional[int],
+    max_speakers: Optional[int],
+    compute_type: str,
+    vad_filter: Optional[bool],
+    initial_prompt: Optional[str],
+    hotwords: Optional[list[str]],
+    campaign: Optional[str],
+    forced_alignment: Optional[str],
+) -> _RunSettings:
+    """Fill the arguments left unset from config (see :func:`process_file`)."""
+    if device == "auto":
+        device = get_device()
+    if model_size is None:
+        model_size = config.get("model", "large-v3-turbo")
+    if language is None:
+        language = config.get("language", "en")
+    if language == "auto":
+        language = None
+    if include_timestamps is None:
+        include_timestamps = config.get("timestamps", True)
+    if compute_type == "auto":
+        compute_type = config.get("compute_type", "auto")
+    if vad_filter is None:
+        vad_filter = config.get("vad_filter", True)
+    # The job's own terms, then the campaign's vocabulary and characters,
+    # then the global list (vocabulary.hotwords_for).
+    from .vocabulary import hotwords_for
+    hotwords = hotwords_for(campaign, extra=hotwords, config=config) or None
+    if hotwords:
+        tqdm.write(f"  Vocabulary: {len(hotwords)} term(s)")
+    if (
+        not no_diarize
+        and num_speakers is None
+        and min_speakers is None
+        and max_speakers is None
+    ):
+        min_speakers = config.get("min_speakers")
+        max_speakers = config.get("max_speakers")
+    if forced_alignment is None:
+        forced_alignment = config.get("forced_alignment", "auto")
+
+    return _RunSettings(
+        model_size=model_size,
+        device=device,
+        language=language,
+        include_timestamps=include_timestamps,
+        compute_type=compute_type,
+        vad_filter=vad_filter,
+        initial_prompt=initial_prompt,
+        hotwords=hotwords,
+        num_speakers=num_speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        use_mlx=config.get("use_mlx", "auto"),
+        forced_alignment=forced_alignment,
+        parallel_stages=config.get("parallel_stages", False),
+        similarity_threshold=config.get("similarity_threshold", DEFAULT_SIMILARITY_THRESHOLD),
+    )
+
+
+def _log_run_header(path: Path, out_path: Path, settings: _RunSettings) -> None:
+    from .config import resolve_compute_type
+    from .transcriber import _is_mlx_available
+
+    resolved_ct = resolve_compute_type(settings.compute_type, settings.device)
+    tqdm.write("")
+    tqdm.write("─" * 60)
+    tqdm.write(f"  Input  : {path}")
+    tqdm.write(f"  Output : {out_path}")
+    # Show MLX backend label when it will be used; otherwise show CTranslate2 compute type.
+    if settings.device == "mps" and settings.use_mlx != "false" and _is_mlx_available():
+        tqdm.write(f"  Model  : {settings.model_size} (mps, mlx)")
+    else:
+        tqdm.write(f"  Model  : {settings.model_size} ({settings.device}, {resolved_ct})")
+    tqdm.write("─" * 60)
+
+
+def _transcribe_and_diarize(
+    wav_path: Path, settings: _RunSettings, hf_token: str,
+) -> tuple[list[TranscriptionSegment], Optional[list]]:
+    """Run both models on *wav_path*. Diarization is ``None`` without a token."""
+    # parallel_stages is ignored while the four GPU calls are delegated to
+    # ml_worker: the worker runs the stages one after another, and its pool
+    # would start from the server (outside the warm worker) so Stop couldn't
+    # kill it.
+    from .ml_worker import active as _ml_active
+    if settings.parallel_stages and hf_token and _ml_active() is None:
+        return _run_parallel_transcribe_diarize(
+            wav_path, settings.transcribe_kwargs(), settings.diarize_kwargs(hf_token)
+        )
+
+    segments = transcribe(wav_path, **settings.transcribe_kwargs())
+    if not hf_token:
+        return segments, None
+    from .diarizer import diarize
+    return segments, diarize(wav_path, **settings.diarize_kwargs(hf_token))
+
+
+def _match_enrolled_speakers(
+    wav_path: Path,
+    diarization: list,
+    unique_speakers: list[str],
+    settings: _RunSettings,
+    campaign: Optional[str],
+    result_store: Optional[dict],
+) -> tuple[dict[str, str], list[dict]]:
+    """Name the detected speakers from the enrolled voice profiles.
+
+    Returns ``(speaker_map, speaker_metadata)``; with no match at all, both use
+    the raw diarization labels.
+    """
+    from .speaker_manager import load_profiles, match_speakers, stale_profile_keys
+
+    profile_filter: Optional[set] = None
+    if campaign:
+        from .campaign_manager import get_campaign_profile_keys
+        profile_filter = get_campaign_profile_keys(campaign)
+        tqdm.write(f"  Campaign filter: {campaign} ({len(profile_filter)} member(s))")
+    stale = stale_profile_keys({
+        k: p for k, p in load_profiles().items()
+        if profile_filter is None or k in profile_filter
+    })
+    if stale:
+        tqdm.write(
+            f"  Skipped {len(stale)} voice profile(s) from an older speaker model "
+            f"({', '.join(stale)}); re-enroll them to match again."
+        )
+    match_scores: dict[str, tuple[str, float]] = {}
+    # Only web jobs keep embeddings (in the sidecar, for the campaign relabel
+    # pass); CLI runs skip the extra extraction.
+    label_embeddings: Optional[dict] = {} if result_store is not None else None
+    matches = match_speakers(
+        audio_path=wav_path,
+        diarization_segments=diarization,
+        data_dir=None,
+        device=settings.device,
+        threshold=settings.similarity_threshold,
+        profile_filter=profile_filter,
+        allow_many_to_one=(settings.num_speakers is None),
+        scores=match_scores,
+        embeddings=label_embeddings,
+    )
+    if label_embeddings:
+        result_store["speaker_embeddings"] = label_embeddings
+    if not matches:
+        # No profiles yet — use raw labels
+        return ({s: s for s in unique_speakers},
+                [{"name": label, "role": ""} for label in unique_speakers])
+
+    tqdm.write("  Speaker matches:")
+    for label, name in sorted(matches.items()):
+        tqdm.write(f"    {label} → {name}{_score_note(name, match_scores.get(label))}")
+    # Several labels can match one person: list each name once, in order.
+    return matches, [{"name": name, "role": ""} for name in dict.fromkeys(matches.values())]
+
+
+def _attribute_speakers(
+    wav_path: Path,
+    segments: list[TranscriptionSegment],
+    diarization: list,
+    settings: _RunSettings,
+    *,
+    campaign: Optional[str],
+    enroll_speakers: bool,
+    play_audio: bool,
+    result_store: Optional[dict],
+) -> tuple[list, dict[str, str], list[dict]]:
+    """Give each segment a speaker, then name the speakers.
+
+    Returns ``(aligned_segments, speaker_map, speaker_metadata)``.
+    """
+    from .aligner import align
+
+    if result_store is not None:
+        result_store["diarization_segments"] = list(diarization)
+    if forced_alignment_enabled(settings.forced_alignment, settings.device):
+        # Main process in both paths: needs only the WAV and segments.
+        from .word_alignment import align_words
+        segments, _ = align_words(wav_path, segments, settings.device, settings.language)
+    aligned_segments = align(segments, diarization)
+    if result_store is not None:
+        result_store["aligned_segments"] = list(aligned_segments)
+
+    first_heard: dict[str, float] = {}
+    for seg in aligned_segments:
+        if seg.speaker != "UNKNOWN":
+            first_heard[seg.speaker] = min(seg.start, first_heard.get(seg.speaker, seg.start))
+    unique_speakers = sorted(first_heard, key=first_heard.__getitem__)
+
+    if enroll_speakers:
+        speaker_map, speaker_metadata = _interactive_enroll(
+            wav_path=wav_path,
+            aligned_segments=aligned_segments,
+            diarization=diarization,
+            unique_speakers=unique_speakers,
+            device=settings.device,
+            play_audio=play_audio,
+            similarity_threshold=settings.similarity_threshold,
+        )
+    else:
+        speaker_map, speaker_metadata = _match_enrolled_speakers(
+            wav_path, diarization, unique_speakers, settings, campaign, result_store)
+    return aligned_segments, speaker_map, speaker_metadata
+
+
+def _write_and_register(
+    out_path: Path, content: str, *, overwrite: bool, campaign: Optional[str],
+) -> None:
+    """Write the transcript, then register it (the ``.md`` first, then the row).
+
+    The folder it landed in decides its campaign; an output outside the
+    transcripts folder is left untracked.
+    """
+    from .transcript_store import (
+        TranscriptExistsError, atomic_write_text, dir_campaign, register,
+    )
+    if out_path.exists() and not overwrite:
+        raise TranscriptExistsError(out_path.stem)  # appeared while we worked
+    atomic_write_text(out_path, content)
+    tqdm.write(f"  Wrote {out_path.name}")
+
+    if dir_campaign(out_path.parent)[0]:
+        register(out_path, origin="job")
+    elif campaign:
+        tqdm.write(
+            f"  Note: {out_path.parent} isn't the transcripts folder; "
+            "the transcript isn't tracked."
+        )
+
+
 def process_file(
     path: Path,
     output_dir: Optional[Path] = None,
@@ -439,44 +721,25 @@ def process_file(
     job can't report success on a transcript it didn't write. The check runs
     again just before writing, since a long job can race another writer.
     """
-    from .config import resolve_compute_type
-
     path = Path(path)
     config = load_config()
-
-    if device == "auto":
-        device = get_device()
-    if model_size is None:
-        model_size = config.get("model", "large-v3-turbo")
-    if language is None:
-        language = config.get("language", "en")
-    if language == "auto":
-        language = None
-    if include_timestamps is None:
-        include_timestamps = config.get("timestamps", True)
-    if compute_type == "auto":
-        compute_type = config.get("compute_type", "auto")
-    if vad_filter is None:
-        vad_filter = config.get("vad_filter", True)
-    # The job's own terms, then the campaign's vocabulary and characters,
-    # then the global list (vocabulary.hotwords_for).
-    from .vocabulary import hotwords_for
-    hotwords = hotwords_for(campaign, extra=hotwords, config=config) or None
-    if hotwords:
-        tqdm.write(f"  Vocabulary: {len(hotwords)} term(s)")
-    if (
-        not no_diarize
-        and num_speakers is None
-        and min_speakers is None
-        and max_speakers is None
-    ):
-        min_speakers = config.get("min_speakers")
-        max_speakers = config.get("max_speakers")
-
-    use_mlx: str = config.get("use_mlx", "auto")
-    if forced_alignment is None:
-        forced_alignment = config.get("forced_alignment", "auto")
-    parallel_stages: bool = config.get("parallel_stages", False)
+    settings = _resolve_settings(
+        config,
+        model_size=model_size,
+        device=device,
+        language=language,
+        include_timestamps=include_timestamps,
+        no_diarize=no_diarize,
+        num_speakers=num_speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        compute_type=compute_type,
+        vad_filter=vad_filter,
+        initial_prompt=initial_prompt,
+        hotwords=hotwords,
+        campaign=campaign,
+        forced_alignment=forced_alignment,
+    )
 
     check_ffmpeg()
     validate_audio(path)
@@ -494,171 +757,30 @@ def process_file(
                    "(use --overwrite to re-run)")
         return out_path
 
-    resolved_ct = resolve_compute_type(compute_type, device)
-    tqdm.write("")
-    tqdm.write("─" * 60)
-    tqdm.write(f"  Input  : {path}")
-    tqdm.write(f"  Output : {out_path}")
-    # Show MLX backend label when it will be used; otherwise show CTranslate2 compute type.
-    from .transcriber import _is_mlx_available
-    _will_use_mlx = device == "mps" and use_mlx != "false" and _is_mlx_available()
-    if _will_use_mlx:
-        tqdm.write(f"  Model  : {model_size} (mps, mlx)")
-    else:
-        tqdm.write(f"  Model  : {model_size} ({device}, {resolved_ct})")
-    tqdm.write("─" * 60)
-
+    _log_run_header(path, out_path, settings)
     wav_path = convert_to_wav(path)
 
     # Deleted in the finally below; the sidecar records the original input.
     try:
-
-        # Resolve the HF token before any model runs so we know whether diarization
-        # is possible. This is needed up-front in the parallel path.
-        hf_token = ""
-        if not no_diarize:
-            hf_token = get_hf_token(config)
-
-        # Decide whether to run transcription + diarization concurrently.
-        # Ignored while the four GPU calls are delegated to ml_worker: the
-        # worker runs the stages one after another, and its pool would start
-        # from the server (outside the warm worker) so Stop couldn't kill it.
-        from .ml_worker import active as _ml_active
-        _run_parallel = (
-            parallel_stages and not no_diarize and bool(hf_token)
-            and _ml_active() is None
-        )
-
-        diarization = None
-        if _run_parallel:
-            transcribe_kw = dict(
-                model_size=model_size,
-                device=device,
-                language=language,
-                compute_type=compute_type,
-                vad_filter=vad_filter,
-                initial_prompt=initial_prompt,
-                hotwords=hotwords,
-                use_mlx=use_mlx,
-            )
-            diarize_kw = dict(
-                hf_token=hf_token,
-                device=device,
-                num_speakers=num_speakers,
-                min_speakers=min_speakers,
-                max_speakers=max_speakers,
-            )
-            segments, diarization = _run_parallel_transcribe_diarize(
-                wav_path, transcribe_kw, diarize_kw
-            )
-        else:
-            segments: list[TranscriptionSegment] = transcribe(
-                wav_path,
-                model_size=model_size,
-                device=device,
-                language=language,
-                compute_type=compute_type,
-                vad_filter=vad_filter,
-                initial_prompt=initial_prompt,
-                hotwords=hotwords,
-                use_mlx=use_mlx,
-            )
-
+        # Resolved before any model runs: without a token there's no diarization.
+        hf_token = "" if no_diarize else get_hf_token(config)
+        segments, diarization = _transcribe_and_diarize(wav_path, settings, hf_token)
         duration = get_duration(wav_path)
-        aligned_segments = segments
+
         speaker_map: Optional[dict[str, str]] = None
         speaker_metadata: list[dict] = []
-
-        if not no_diarize:
-            from .aligner import align
-
-            if diarization is None and hf_token:
-                # Sequential path: diarize now (parallel path already populated diarization).
-                from .diarizer import diarize
-                diarization = diarize(
-                    wav_path,
-                    hf_token=hf_token,
-                    device=device,
-                    num_speakers=num_speakers,
-                    min_speakers=min_speakers,
-                    max_speakers=max_speakers,
-                )
-
-            if diarization is not None:
-                if _result_store is not None:
-                    _result_store["diarization_segments"] = list(diarization)
-                if forced_alignment_enabled(forced_alignment, device):
-                    # Main process in both paths: needs only the WAV and segments.
-                    from .word_alignment import align_words
-                    segments, _ = align_words(wav_path, segments, device, language)
-                aligned_segments = align(segments, diarization)
-                if _result_store is not None:
-                    _result_store["aligned_segments"] = list(aligned_segments)
-
-                unique_speakers = sorted(
-                    {seg.speaker for seg in aligned_segments if seg.speaker != "UNKNOWN"},
-                    key=lambda label: min(s.start for s in aligned_segments if s.speaker == label),
-                )
-
-                if enroll_speakers:
-                    speaker_map, speaker_metadata = _interactive_enroll(
-                        wav_path=wav_path,
-                        aligned_segments=aligned_segments,
-                        diarization=diarization,
-                        unique_speakers=unique_speakers,
-                        device=device,
-                        play_audio=play_audio,
-                        similarity_threshold=config.get("similarity_threshold", DEFAULT_SIMILARITY_THRESHOLD),
-                    )
-                else:
-                    from .speaker_manager import load_profiles, match_speakers, stale_profile_keys
-                    profile_filter: Optional[set] = None
-                    if campaign:
-                        from .campaign_manager import get_campaign_profile_keys
-                        profile_filter = get_campaign_profile_keys(campaign)
-                        tqdm.write(f"  Campaign filter: {campaign} ({len(profile_filter)} member(s))")
-                    stale = stale_profile_keys({
-                        k: p for k, p in load_profiles().items()
-                        if profile_filter is None or k in profile_filter
-                    })
-                    if stale:
-                        tqdm.write(
-                            f"  Skipped {len(stale)} voice profile(s) from an older speaker model "
-                            f"({', '.join(stale)}); re-enroll them to match again."
-                        )
-                    match_scores: dict[str, tuple[str, float]] = {}
-                    # Only web jobs keep embeddings (in the sidecar, for the
-                    # campaign relabel pass); CLI runs skip the extra extraction.
-                    label_embeddings: Optional[dict] = {} if _result_store is not None else None
-                    matches = match_speakers(
-                        audio_path=wav_path,
-                        diarization_segments=diarization,
-                        data_dir=None,
-                        device=device,
-                        threshold=config.get("similarity_threshold", DEFAULT_SIMILARITY_THRESHOLD),
-                        profile_filter=profile_filter,
-                        allow_many_to_one=(num_speakers is None),
-                        scores=match_scores,
-                        embeddings=label_embeddings,
-                    )
-                    if label_embeddings:
-                        _result_store["speaker_embeddings"] = label_embeddings
-                    if matches:
-                        speaker_map = matches
-                        tqdm.write("  Speaker matches:")
-                        for label, name in sorted(matches.items()):
-                            tqdm.write(f"    {label} → {name}{_score_note(name, match_scores.get(label))}")
-                        # Build speaker metadata from matched names (deduplicated, preserving order)
-                        seen: set[str] = set()
-                        for name in matches.values():
-                            if name not in seen:
-                                seen.add(name)
-                                speaker_metadata.append({"name": name, "role": ""})
-                    else:
-                        # No profiles yet — use raw labels
-                        speaker_map = {s: s for s in unique_speakers}
-                        for label in unique_speakers:
-                            speaker_metadata.append({"name": label, "role": ""})
+        if diarization is not None:
+            segments, speaker_map, speaker_metadata = _attribute_speakers(
+                wav_path, segments, diarization, settings,
+                campaign=campaign,
+                enroll_speakers=enroll_speakers,
+                play_audio=play_audio,
+                result_store=_result_store,
+            )
+        if _result_store is not None:
+            # Persist the label -> name map the formatter uses, for the web
+            # enrollment wizard.
+            _result_store["speaker_map"] = dict(speaker_map) if speaker_map else {}
 
         metadata = {
             "title": title or out_stem.replace("_", " ").replace("-", " ").title(),
@@ -670,37 +792,13 @@ def process_file(
         if job_id:
             metadata["job_id"] = job_id
 
-        if _result_store is not None:
-            # Persist the label -> name map the formatter uses, for the web
-            # enrollment wizard.
-            _result_store["speaker_map"] = dict(speaker_map) if speaker_map else {}
-
         content = to_markdown(
-            aligned_segments,
+            segments,
             speaker_map=speaker_map,
             metadata=metadata,
-            include_timestamps=include_timestamps,
+            include_timestamps=settings.include_timestamps,
         )
-
-        from .transcript_store import (
-            TranscriptExistsError, atomic_write_text, dir_campaign, register,
-        )
-        if out_path.exists() and not overwrite:
-            raise TranscriptExistsError(out_path.stem)  # appeared while we worked
-        atomic_write_text(out_path, content)
-        tqdm.write(f"  Wrote {out_path.name}")
-
-        # Register it (the .md first, then the row). The folder it landed in
-        # decides its campaign; an output outside the transcripts folder is
-        # left untracked.
-        if dir_campaign(out_path.parent)[0]:
-            register(out_path, origin="job")
-        elif campaign:
-            tqdm.write(
-                f"  Note: {out_path.parent} isn't the transcripts folder; "
-                "the transcript isn't tracked."
-            )
-
+        _write_and_register(out_path, content, overwrite=overwrite, campaign=campaign)
         return out_path
     finally:
         if wav_path != path:
