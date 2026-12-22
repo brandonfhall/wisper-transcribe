@@ -129,7 +129,7 @@ def _no_ml_worker():
     ``ml_worker`` is now True, so patching the module switch (not just the
     config) is what actually guarantees no delegation. Tests that exercise
     delegation patch ``_ml_worker_enabled``/``_delegation`` themselves."""
-    with patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=False):
+    with patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=False):
         yield
 
 

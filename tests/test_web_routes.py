@@ -1380,7 +1380,7 @@ def test_speakers_enroll_submit_enqueues_standalone_job(app, client, tmp_path, m
     # wins, _run_standalone_enroll fails (no ffmpeg in CI) and its finally
     # deletes the upload before our assertions run (flaked on CI 3.14).
     # Neutralise the runner so the on-disk state is deterministic either way.
-    monkeypatch.setattr(JobQueue, "_run_enroll_job", lambda self, job: None)
+    monkeypatch.setattr("wisper_transcribe.web.jobs.queue.run_enroll_job", lambda job, worker: None)
 
     monkeypatch.setattr(_tempfile, "tempdir", str(tmp_path))
     try:
@@ -4397,7 +4397,7 @@ def _run_upload_job(call):
     queue = JobQueue()
     job = queue.submit(*call.args, **call.kwargs)
     with patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=lambda p, **kw: Path(p)), \
-         patch("wisper_transcribe.web.jobs.process_file", side_effect=_process):
+         patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process):
         queue._run_job(job)
     return job
 

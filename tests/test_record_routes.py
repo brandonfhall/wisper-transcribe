@@ -1614,7 +1614,7 @@ def test_enroll_unknown_speaker_enqueues_job(client):
 
     # Neutralise the runner so the live worker (this fixture runs the app
     # lifespan) can't race the assertions below.
-    with patch.object(JobQueue, "_run_enroll_job", lambda self, job: None):
+    with patch("wisper_transcribe.web.jobs.queue.run_enroll_job", lambda job, worker: None):
         resp = c.post(
             f"/recordings/{rec.id}/enroll",
             data={"discord_user_id": "999999999999999999", "profile_name": "Bob"},
@@ -1852,7 +1852,7 @@ def _run_handed_off_job(call, out_dir, *, fail=False):
 
     queue = JobQueue()
     job = queue.submit(*call.args, **call.kwargs)
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process):
         try:
             queue._run_job(job)
         except RuntimeError:

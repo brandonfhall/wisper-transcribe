@@ -448,7 +448,7 @@ def test_cli_campaigns_recap_unknown_campaign(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# JobQueue worker: _run_digest_job
+# JobQueue worker: run_digest_job
 # ---------------------------------------------------------------------------
 
 
@@ -460,7 +460,7 @@ def _run_digest(tmp_path, out_dir, monkeypatch, job, client):
     monkeypatch.setattr(llm_mod, "get_client", lambda *a, **k: client)
     q = jobs_mod.JobQueue()
     try:
-        q._run_digest_job(job)
+        q._run_job(job)
     except Exception as exc:  # the worker would map this to a generic error
         job._raised = exc
     return q, jobs_mod
@@ -626,7 +626,7 @@ def test_digest_job_failure_maps_to_a_generic_error():
     job = jobs_mod.Job(id="j1", status=jobs_mod.RUNNING,
                        created_at=__import__("datetime").datetime.now(),
                        input_path="", kwargs={}, job_type=jobs_mod.JOB_CAMPAIGN_SUMMARY)
-    _set = jobs_mod._set_job_error
+    _set = jobs_mod.model._set_job_error
     _set(job, RuntimeError("/secret/path/leaked"))
     assert job.error == "Summary generation failed — see server logs"
     job2 = jobs_mod.Job(id="j2", status=jobs_mod.RUNNING,

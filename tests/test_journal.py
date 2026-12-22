@@ -637,11 +637,11 @@ def test_cli_campaigns_journal_rebuild_mutually_exclusive(tmp_path, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# JobQueue worker: _run_journal_job
+# JobQueue worker: run_journal_job
 # ---------------------------------------------------------------------------
 
 def test_run_journal_job_folds_and_completes(tmp_path, out_dir, monkeypatch):
-    """_run_journal_job builds a client, folds the next session, completes."""
+    """run_journal_job builds a client, folds the next session, completes."""
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     from wisper_transcribe.web import jobs as jobs_mod
 
@@ -655,7 +655,7 @@ def test_run_journal_job_folds_and_completes(tmp_path, out_dir, monkeypatch):
 
     q = jobs_mod.JobQueue()
     job = q.submit_journal("my-game")
-    q._run_journal_job(job)
+    q._run_job(job)
 
     assert job.status == jobs_mod.COMPLETED
     assert journal.journal_path("my-game", data_dir=tmp_path).exists()
@@ -680,7 +680,7 @@ def test_run_journal_job_rebuild_resummarizes_and_completes(tmp_path, out_dir, m
     q = jobs_mod.JobQueue()
     job = q.submit_journal("my-game", rebuild=True, resummarize=True)
     assert job.kwargs["rebuild"] is True and job.kwargs["resummarize"] is True
-    q._run_journal_job(job)
+    q._run_job(job)
 
     assert job.status == jobs_mod.COMPLETED
     assert "STALE" not in (out_dir / "s1.summary.md").read_text(encoding="utf-8")
@@ -705,7 +705,7 @@ def test_run_journal_job_rebuild_refolds_existing_summaries(tmp_path, out_dir, m
 
     q = jobs_mod.JobQueue()
     job = q.submit_journal("my-game", rebuild=True)
-    q._run_journal_job(job)
+    q._run_job(job)
 
     assert job.status == jobs_mod.COMPLETED
     assert (out_dir / "s1.summary.md").read_text(encoding="utf-8") == "KEEP ME"
@@ -726,7 +726,7 @@ def test_run_journal_job_rebuild_fails_when_provider_unavailable(tmp_path, out_d
     q = jobs_mod.JobQueue()
     job = q.submit_journal("my-game", rebuild=True)
     with pytest.raises(LLMUnavailableError):
-        q._run_journal_job(job)
+        q._run_job(job)
 
     assert job.status == jobs_mod.FAILED
     assert job.error == jobs_mod.LLM_UNAVAILABLE_ERROR
@@ -746,7 +746,7 @@ def test_run_journal_job_rebuild_fails_when_nothing_folds(tmp_path, out_dir, mon
 
     q = jobs_mod.JobQueue()
     job = q.submit_journal("my-game", rebuild=True, resummarize=True)
-    q._run_journal_job(job)
+    q._run_job(job)
 
     assert job.status == jobs_mod.FAILED
     assert job.error == jobs_mod.NOTHING_FOLDED_ERROR

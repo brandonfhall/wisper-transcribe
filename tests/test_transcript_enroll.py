@@ -86,7 +86,8 @@ def _tid(md: Path) -> int:
 
 def test_sidecar_written_after_job_completes(tmp_path: Path):
     """_write_enrollment_sidecar writes a _diar.json alongside the transcript."""
-    from wisper_transcribe.web.jobs import _write_enrollment_sidecar, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _write_enrollment_sidecar
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import DiarizationSegment
     from datetime import datetime
     import uuid
@@ -144,7 +145,8 @@ def test_sidecar_includes_speaker_map_when_job_provides_it(tmp_path: Path):
     """(d) When the job carries the authoritative speaker_map (populated
     from pipeline.process_file()'s _result_store), it is persisted into the
     sidecar alongside the diarization segments."""
-    from wisper_transcribe.web.jobs import _write_enrollment_sidecar, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _write_enrollment_sidecar
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import DiarizationSegment
     from datetime import datetime
     import uuid
@@ -176,7 +178,8 @@ def test_sidecar_includes_embeddings_and_auto_source(tmp_path: Path):
     import numpy as np
 
     from wisper_transcribe.config import EMBEDDING_SPACE
-    from wisper_transcribe.web.jobs import _write_enrollment_sidecar, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _write_enrollment_sidecar
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import DiarizationSegment
     from datetime import datetime
     import uuid
@@ -231,7 +234,7 @@ def test_wizard_enroll_propagates_to_campaign(tmp_path: Path):
 
     with patch("wisper_transcribe.web.enroll_shared.enroll_profiles"), \
          patch("wisper_transcribe.speaker_registry.relabel_campaign") as mock_relabel:
-        JobQueue()._run_wizard_enroll(job)
+        JobQueue()._run_job(job)
 
     assert job.status == COMPLETED
     assert mock_relabel.call_args.args[0] == "game"
@@ -240,7 +243,8 @@ def test_wizard_enroll_propagates_to_campaign(tmp_path: Path):
 
 def test_sidecar_not_written_when_no_segments(tmp_path: Path):
     """_write_enrollment_sidecar is a no-op when diarization_segments is empty."""
-    from wisper_transcribe.web.jobs import _write_enrollment_sidecar, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _write_enrollment_sidecar
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from datetime import datetime
     import uuid
 
@@ -1052,7 +1056,8 @@ def test_legacy_backfill_uses_interval_match_not_exact_timestamp(client: TestCli
 def test_extract_speaker_excerpts_uses_raw_labels(tmp_path: Path):
     """`_extract_speaker_excerpts` must key files by raw pyannote label
     (`SPEAKER_00`), not the rendered display name from the markdown."""
-    from wisper_transcribe.web.jobs import _extract_speaker_excerpts, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import AlignedSegment
     from datetime import datetime
     import uuid
@@ -1078,7 +1083,7 @@ def test_extract_speaker_excerpts_uses_raw_labels(tmp_path: Path):
         AlignedSegment(start=20.0, end=25.0, text="Goodbye", speaker="UNKNOWN"),
     ]
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as mock_run:
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
         _extract_speaker_excerpts(job, out_md, aligned_segments=aligned)
 
@@ -1101,7 +1106,8 @@ def test_extract_speaker_excerpts_cuts_at_longest_segment(tmp_path: Path):
     misattributed interjection ("Yeah") would otherwise dominate the clip
     and play mostly someone else's voice. The persisted `.txt` snippet must
     come from that same longest segment."""
-    from wisper_transcribe.web.jobs import _extract_speaker_excerpts, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import AlignedSegment
     from datetime import datetime
     import uuid
@@ -1128,7 +1134,7 @@ def test_extract_speaker_excerpts_cuts_at_longest_segment(tmp_path: Path):
         AlignedSegment(start=20.0, end=25.0, text="Something in between.", speaker="SPEAKER_00"),
     ]
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as mock_run:
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
         _extract_speaker_excerpts(job, out_md, aligned_segments=aligned)
 
@@ -1145,7 +1151,8 @@ def test_extract_speaker_excerpts_clamps_to_short_solo_turn(tmp_path: Path):
     the clip is cut at that turn's start with `-t` strictly clamped to the
     turn's own duration -- no padding floor that would run into another
     speaker's audio."""
-    from wisper_transcribe.web.jobs import _extract_speaker_excerpts, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import AlignedSegment, DiarizationSegment
     from datetime import datetime
     import uuid
@@ -1169,7 +1176,7 @@ def test_extract_speaker_excerpts_clamps_to_short_solo_turn(tmp_path: Path):
         AlignedSegment(start=10.0, end=15.0, text="Hello there", speaker="SPEAKER_00"),
     ]
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as mock_run:
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
         _extract_speaker_excerpts(
             job, out_md, aligned_segments=aligned, diarization_segments=diarization,
@@ -1183,7 +1190,8 @@ def test_extract_speaker_excerpts_clamps_to_short_solo_turn(tmp_path: Path):
 def test_extract_speaker_excerpts_keeps_full_12s_for_long_solo_turn(tmp_path: Path):
     """When the solo diarization turn is LONGER than `_EXCERPT_SECONDS`,
     `-t` stays at the full 12s (only the start point comes from the turn)."""
-    from wisper_transcribe.web.jobs import _extract_speaker_excerpts, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import AlignedSegment, DiarizationSegment
     from datetime import datetime
     import uuid
@@ -1207,7 +1215,7 @@ def test_extract_speaker_excerpts_keeps_full_12s_for_long_solo_turn(tmp_path: Pa
         AlignedSegment(start=5.0, end=25.0, text="A long monologue happens here.", speaker="SPEAKER_00"),
     ]
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as mock_run:
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
         _extract_speaker_excerpts(
             job, out_md, aligned_segments=aligned, diarization_segments=diarization,
@@ -1223,7 +1231,8 @@ def test_extract_speaker_excerpts_text_covers_all_word_runs_in_window(tmp_path: 
     aligned word-runs that overlap the clip window, joined in time order --
     not just one segment's text -- so it matches everything audible in the
     clip. A word-run outside the window is excluded."""
-    from wisper_transcribe.web.jobs import _extract_speaker_excerpts, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import AlignedSegment, DiarizationSegment
     from datetime import datetime
     import uuid
@@ -1249,7 +1258,7 @@ def test_extract_speaker_excerpts_text_covers_all_word_runs_in_window(tmp_path: 
         AlignedSegment(start=10.0, end=11.0, text="Hello", speaker="SPEAKER_00"),
     ]
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as mock_run:
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
         _extract_speaker_excerpts(
             job, out_md, aligned_segments=aligned, diarization_segments=diarization,
@@ -1263,7 +1272,8 @@ def test_extract_speaker_excerpts_falls_back_per_label_without_diarization(tmp_p
     """A label with no diarization segments falls back to the longest-
     aligned-segment behavior (fixed 12s window) without breaking extraction
     for a sibling label that DOES have diarization data."""
-    from wisper_transcribe.web.jobs import _extract_speaker_excerpts, Job, COMPLETED
+    from wisper_transcribe.web.jobs.artifacts import _extract_speaker_excerpts
+    from wisper_transcribe.web.jobs import Job, COMPLETED
     from wisper_transcribe.models import AlignedSegment, DiarizationSegment
     from datetime import datetime
     import uuid
@@ -1289,7 +1299,7 @@ def test_extract_speaker_excerpts_falls_back_per_label_without_diarization(tmp_p
         AlignedSegment(start=30.0, end=32.0, text="Speaker one talking.", speaker="SPEAKER_01"),
     ]
 
-    with patch("wisper_transcribe.web.jobs.subprocess.run") as mock_run:
+    with patch("wisper_transcribe.web.jobs.artifacts.subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
         _extract_speaker_excerpts(
             job, out_md, aligned_segments=aligned, diarization_segments=diarization,

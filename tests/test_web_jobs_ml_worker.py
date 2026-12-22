@@ -74,7 +74,7 @@ def _fake_convert(path, out_path=None):
 
 @pytest.fixture()
 def _enabled():
-    with patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=True):
+    with patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=True):
         yield
 
 
@@ -92,7 +92,7 @@ def test_transcription_job_delegates_when_on(tmp_path, _enabled):
 
     fake = FakeMLWorker()
     q = _make_queue_with(fake)
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process):
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process):
         job = q.submit("/tmp/a.mp3", no_diarize=True, output_dir=str(tmp_path))
         q._run_job(job)
 
@@ -113,9 +113,9 @@ def test_transcription_job_does_not_delegate_when_off(tmp_path):
         seen["active"] = ml_worker.active()
         return out_md
 
-    with patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=False):
+    with patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=False):
         q = _make_queue_with(FakeMLWorker())
-        with patch("wisper_transcribe.web.jobs.process_file", side_effect=_process):
+        with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_process):
             job = q.submit("/tmp/a.mp3", no_diarize=True, output_dir=str(tmp_path))
             q._run_job(job)
 
@@ -143,7 +143,7 @@ async def test_cancel_mid_call_ends_job_cancelled_then_queue_usable(tmp_path, _e
         return tmp_path / "never.md"
 
     q = _make_queue_with(fake)
-    with patch("wisper_transcribe.web.jobs.process_file", side_effect=_blocking_process), \
+    with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_blocking_process), \
             patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=_fake_convert):
         job = q.submit(str(upload), no_diarize=True, output_dir=str(tmp_path))
         q.start()
@@ -165,7 +165,7 @@ async def test_cancel_mid_call_ends_job_cancelled_then_queue_usable(tmp_path, _e
         def _ok(path, _result_store=None, job_id=None, **kwargs):
             return good_md
 
-        with patch("wisper_transcribe.web.jobs.process_file", side_effect=_ok):
+        with patch("wisper_transcribe.web.jobs.transcription.process_file", side_effect=_ok):
             job2 = q.submit("/tmp/b.mp3", no_diarize=True, output_dir=str(tmp_path))
             while job2.finished_at is None:
                 await asyncio.sleep(0.01)
@@ -222,7 +222,7 @@ def test_enroll_job_delegates_when_on(tmp_path, out_root, _enabled):
     seen = {}
     with patch("wisper_transcribe.web.enroll_shared.enroll_profiles",
                side_effect=lambda **kw: seen.setdefault("active", ml_worker.active())):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert seen["active"] is not None and seen["active"].worker is fake
     assert job.status == "completed"
@@ -233,13 +233,13 @@ def test_enroll_job_does_not_delegate_when_off(tmp_path, out_root):
     from wisper_transcribe.web.jobs import JobQueue
 
     md = _seed_wizard(tmp_path)
-    with patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=False):
+    with patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=False):
         q = _make_queue_with(FakeMLWorker())
         job = q.submit_enroll(str(md), "session01", {"Alice": ["SPEAKER_00"]}, device="cpu")
         seen = {}
         with patch("wisper_transcribe.web.enroll_shared.enroll_profiles",
                    side_effect=lambda **kw: seen.setdefault("active", ml_worker.active())):
-            q._run_enroll_job(job)
+            q._run_job(job)
 
     assert seen["active"] is None
     assert job.status == "completed"
@@ -259,7 +259,7 @@ def test_enroll_job_cancel_ends_cancelled(tmp_path, out_root, _enabled):
     q = _make_queue_with(FakeMLWorker())
     job = q.submit_enroll(str(md), "session01", {"Alice": ["SPEAKER_00"]}, device="cpu")
     with patch("wisper_transcribe.web.enroll_shared.enroll_profiles", side_effect=_blocked):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert job.status == FAILED and job.error == "Cancelled"
 
@@ -283,7 +283,7 @@ def test_standalone_enroll_delegates_and_cancels(tmp_path, out_root, _enabled):
     with patch("wisper_transcribe.audio_utils.convert_to_wav", side_effect=lambda p: p), \
             patch("wisper_transcribe.config.get_hf_token", return_value="tok"), \
             patch("wisper_transcribe.diarizer.diarize", side_effect=_diarize):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert seen["active"] is not None and seen["active"].worker is fake
     assert job.status == FAILED and job.error == "Cancelled"
@@ -300,7 +300,7 @@ def test_recording_enroll_cancel_ends_cancelled(tmp_path, _enabled):
     )
     with patch("wisper_transcribe.speaker_manager.enroll_speaker_from_audio_dir",
                side_effect=InterruptedError("Job cancelled by user")):
-        q._run_enroll_job(job)
+        q._run_job(job)
 
     assert job.status == FAILED and job.error == "Cancelled"
 
@@ -319,7 +319,7 @@ def test_relabel_job_delegates_when_on(_enabled):
         return report
 
     with patch("wisper_transcribe.speaker_registry.relabel_campaign", side_effect=_inner):
-        q._run_relabel_job(job)
+        q._run_job(job)
 
     assert holder["active"] is not None and holder["active"].worker is fake
     assert job.status == "completed"
@@ -329,7 +329,7 @@ def test_relabel_job_does_not_delegate_when_off():
     from wisper_transcribe import ml_worker
     from types import SimpleNamespace
 
-    with patch("wisper_transcribe.web.jobs._ml_worker_enabled", return_value=False):
+    with patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=False):
         q = _make_queue_with(FakeMLWorker())
         job = q.submit_relabel("game")
         holder = {}
@@ -340,7 +340,7 @@ def test_relabel_job_does_not_delegate_when_off():
             return report
 
         with patch("wisper_transcribe.speaker_registry.relabel_campaign", side_effect=_inner):
-            q._run_relabel_job(job)
+            q._run_job(job)
 
     assert holder["active"] is None
     assert job.status == "completed"
@@ -360,7 +360,7 @@ def test_relabel_job_cancel_ends_cancelled(_enabled):
         raise InterruptedError("Job cancelled by user")
 
     with patch("wisper_transcribe.speaker_registry.relabel_campaign", side_effect=_blocked):
-        q._run_relabel_job(job)
+        q._run_job(job)
 
     assert job.status == FAILED and job.error == "Cancelled"
 
@@ -375,9 +375,9 @@ def test_llm_journal_and_live_jobs_never_delegate(_enabled, tmp_path):
 
     # LLM job: _do_llm_work is the seam.
     llm_job = q.submit_llm("/tmp/x.md", "refine")
-    with patch.object(q, "_do_llm_work",
+    with patch("wisper_transcribe.web.jobs.llm._do_llm_work",
                       side_effect=lambda **kw: seen.setdefault("llm", ml_worker.active())):
-        q._run_llm_job(llm_job)
+        q._run_job(llm_job)
     assert seen["llm"] is None
 
     # Journal job: capture at the first LLM seam.
@@ -388,7 +388,7 @@ def test_llm_journal_and_live_jobs_never_delegate(_enabled, tmp_path):
             patch("wisper_transcribe.journal.update_journal",
                   side_effect=lambda *a, **k: seen.setdefault("journal", ml_worker.active())), \
             patch("wisper_transcribe.journal.unjournalled_sessions", return_value=["s1"]):
-        q._run_journal_job(journal_job)
+        q._run_job(journal_job)
     assert seen["journal"] is None
 
     # Live job: the live loop is the seam.
@@ -396,5 +396,5 @@ def test_llm_journal_and_live_jobs_never_delegate(_enabled, tmp_path):
                              model_size="tiny", device="cpu")
     with patch("wisper_transcribe.web.live_transcribe.run_live_loop",
                side_effect=lambda *a, **k: seen.setdefault("live", ml_worker.active())):
-        q._run_live_job(live_job)
+        q._run_job(live_job)
     assert seen["live"] is None
