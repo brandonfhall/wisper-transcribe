@@ -1678,7 +1678,8 @@ def test_transcripts_list_campaign_filter(tmp_path, monkeypatch):
 
 def test_transcripts_move_assigns_campaign(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
-    from wisper_transcribe.campaign_manager import create_campaign, get_campaign_for_transcript
+    from wisper_transcribe.campaign_manager import create_campaign
+    from wisper_transcribe.transcript_locations import get_campaign_for_transcript
     create_campaign("Alpha", data_dir=tmp_path)
     _seed.seed_transcript("session01", data_dir=tmp_path)
     result = CliRunner().invoke(main, ["transcripts", "move", "session01", "--campaign", "alpha"])
@@ -1689,9 +1690,8 @@ def test_transcripts_move_assigns_campaign(tmp_path, monkeypatch):
 
 def test_transcripts_move_unlinks(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
-    from wisper_transcribe.campaign_manager import (
-        create_campaign, get_campaign_for_transcript
-    )
+    from wisper_transcribe.campaign_manager import create_campaign
+    from wisper_transcribe.transcript_locations import get_campaign_for_transcript
     create_campaign("Alpha", data_dir=tmp_path)
     _seed.move_to_campaign("session01", "alpha", data_dir=tmp_path)
     result = CliRunner().invoke(main, ["transcripts", "move", "session01", "--no-campaign"])

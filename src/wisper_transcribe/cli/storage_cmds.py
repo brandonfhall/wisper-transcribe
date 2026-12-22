@@ -63,9 +63,9 @@ def storage_trim(apply_: bool, device: str):
 
     Dry run by default. With --apply the web server must be stopped.
     """
-    from .. import campaign_folders, db, storage_trim as trim
+    from .. import campaign_rename, db, storage_trim as trim
 
-    campaign_folders.finish_pending_renames()  # before scanning the folders
+    campaign_rename.finish_pending_renames()  # before scanning the folders
 
     if apply_:
         lock = db.ServerLock()

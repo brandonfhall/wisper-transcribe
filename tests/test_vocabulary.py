@@ -117,7 +117,7 @@ def test_refine_terms_uses_the_transcripts_campaign(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_OUTPUT_DIR", str(tmp_path))
     _campaign_with_member(character="Ryll")
     _seed.seed_transcript("session-01", campaign="iron-gods", write_md=True)
-    from wisper_transcribe.transcript_store import locate
+    from wisper_transcribe.transcript_locations import locate
 
     md = locate(_seed.transcript_id("session-01")).md
     hotwords, characters = vocabulary.refine_terms(md, {}, config={"hotwords": ["Kyra"]})

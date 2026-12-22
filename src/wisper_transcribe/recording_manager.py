@@ -180,7 +180,7 @@ def _load(conn: sqlite3.Connection, data_dir: Optional[Path],
         tid = r["transcript_id"]
         transcript_path = None
         if tid is not None:
-            from .transcript_store import locate
+            from .transcript_locations import locate
             loc = locate(tid, conn=conn)
             transcript_path = loc.md if loc is not None else None
         if tid is not None:
@@ -900,8 +900,8 @@ def trim_recording_audio(recording_id: str, data_dir: Optional[Path] = None) -> 
         size = _tree_bytes(target)
         trash = _free_trash_name(rec_dir)
         try:
-            from .transcript_store import _replace
-            if not _replace(target, trash):
+            from .atomic_files import replace_file
+            if not replace_file(target, trash):
                 continue
         except OSError as exc:
             log.warning("Could not trim %s: %s", target, exc)

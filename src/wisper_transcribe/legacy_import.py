@@ -375,7 +375,7 @@ def import_diarization_sidecars(conn: sqlite3.Connection, ctx: MigrationContext)
         slim.append((path, segments if isinstance(segments, list) else []))
 
     def _slim() -> None:
-        from .transcript_store import atomic_write_text
+        from .atomic_files import atomic_write_text
         for path, segments in slim:
             atomic_write_text(path, json.dumps({"diarization_segments": segments}, indent=2))
 

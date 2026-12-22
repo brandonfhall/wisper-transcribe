@@ -18,17 +18,20 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from wisper_transcribe.campaign_manager import (
-    _validate_campaign_slug,
-    get_campaign_for_transcript,
-    load_campaigns,
-)
+from wisper_transcribe.campaign_manager import _validate_campaign_slug, load_campaigns
+from wisper_transcribe.transcript_locations import get_campaign_for_transcript
 from wisper_transcribe.config import get_data_dir, get_output_root
 from wisper_transcribe import db as _db, file_registry
 from wisper_transcribe.recording_manager import load_recordings, recording_for_transcript
 
 from . import templates
-from wisper_transcribe import transcript_store
+from wisper_transcribe import (
+    transcript_attention,
+    transcript_locations,
+    transcript_moves,
+    transcript_reconcile,
+    transcript_store,
+)
 from wisper_transcribe.web._responses import invalid_input_response
 
 router = APIRouter(prefix="/transcripts")
@@ -163,7 +166,7 @@ def _anchor_blocks(body: str) -> str:
 _AUDIO_TYPES = {".wav": "audio/wav", ".flac": "audio/flac"}
 
 
-def _playback(loc: transcript_store.Located) -> tuple[str | None, list[dict]]:
+def _playback(loc: transcript_locations.Located) -> tuple[str | None, list[dict]]:
     """The audio URL for the player (None without audio) and, for a transcript
     made from a recording, that recording's markers as ``{label, seconds}``."""
     if transcript_store.audio_path(loc.md, output_dir=get_output_root()) is None:
@@ -199,7 +202,7 @@ def _highlight(q: str) -> str | None:
     return pattern.pattern if pattern else None
 
 
-def _located_or_redirect(transcript_id: int) -> "transcript_store.Located | RedirectResponse":
+def _located_or_redirect(transcript_id: int) -> "transcript_locations.Located | RedirectResponse":
     """The :class:`Located` for ``transcript_id``, or a 303 to the list page.
 
     A row that doesn't exist redirects; a row flagged missing is returned so
@@ -207,7 +210,7 @@ def _located_or_redirect(transcript_id: int) -> "transcript_store.Located | Redi
     whose campaign folder is offline (an unplugged drive) redirects with
     ``campaign_root_unavailable``: it isn't missing, just out of reach.
     """
-    loc = transcript_store.locate(transcript_id)
+    loc = transcript_locations.locate(transcript_id)
     if loc is None:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     if (loc.campaign_id is not None and not loc.md.exists()
@@ -246,7 +249,7 @@ _MOVE_ERROR_CODES = {
 }
 
 
-def _move_error_code(outcome: "transcript_store.MoveOutcome") -> str:
+def _move_error_code(outcome: "transcript_moves.MoveOutcome") -> str:
     """The ``?error=`` code for a refused move or rename."""
     if outcome.detail in ("campaign_root", "folder_unavailable"):
         return "campaign_root_unavailable"
@@ -255,7 +258,7 @@ def _move_error_code(outcome: "transcript_store.MoveOutcome") -> str:
     return _MOVE_ERROR_CODES.get(outcome.status, "move_failed")
 
 
-def _move_outcome_redirect(tid: int, outcome: "transcript_store.MoveOutcome", *,
+def _move_outcome_redirect(tid: int, outcome: "transcript_moves.MoveOutcome", *,
                            page: Optional[str] = None) -> RedirectResponse:
     """Map a move/rename outcome to a redirect (the status table's route column)."""
     page = page or f"/transcripts/{tid}"
@@ -274,7 +277,7 @@ def _move_clash_redirect(tid: int, target_slug: Optional[str]) -> RedirectRespon
     return RedirectResponse(url=f"/transcripts/{tid}?clash=move", status_code=303)
 
 
-def _clash_context(loc: "transcript_store.Located", request: Request) -> Optional[dict]:
+def _clash_context(loc: "transcript_locations.Located", request: Request) -> Optional[dict]:
     """The clash panel for ``?clash=move`` / ``?clash=rename``, recomputed server-side.
 
     The query string only names a campaign slug or a new name; both are validated
@@ -289,7 +292,7 @@ def _clash_context(loc: "transcript_store.Located", request: Request) -> Optiona
         target_slug = _validate_campaign_slug(raw) if raw else None
         if raw and target_slug is None:
             return None
-        check = transcript_store.check_move(loc.id, target_slug)
+        check = transcript_moves.check_move(loc.id, target_slug)
         if check.status != "clash":
             return None
         campaign = load_campaigns().get(target_slug) if target_slug else None
@@ -305,7 +308,7 @@ def _clash_context(loc: "transcript_store.Located", request: Request) -> Optiona
     if cleaned is None:
         return None
     current_slug = get_campaign_for_transcript(loc.id)
-    check = transcript_store.check_move(loc.id, current_slug, new_stem=cleaned)
+    check = transcript_moves.check_move(loc.id, current_slug, new_stem=cleaned)
     if check.status != "clash":
         return None
     return {
@@ -318,13 +321,13 @@ def _clash_context(loc: "transcript_store.Located", request: Request) -> Optiona
     }
 
 
-def _misplaced_note(loc: "transcript_store.Located") -> Optional[dict]:
+def _misplaced_note(loc: "transcript_locations.Located") -> Optional[dict]:
     """Where a misplaced session's files are, and the folder they belong in."""
     if not loc.misplaced:
         return None
     root = get_output_root()
     where = ("the transcripts folder's root"
-             if transcript_store._dirs_equal(loc.dir, root, loc.fold) else loc.dir.name)
+             if transcript_locations._dirs_equal(loc.dir, root, loc.fold) else loc.dir.name)
     return {"where": where, "target": loc.expected_dir.name}
 
 
@@ -386,7 +389,7 @@ def _pending_recordings(data_dir: Path) -> tuple[list, set[str]]:
 @router.get("", response_class=HTMLResponse)
 async def transcripts_list(request: Request) -> HTMLResponse:
     out_dir = get_output_root()
-    transcript_store.reconcile(out_dir, sync="throttled", blocking=False)
+    transcript_reconcile.reconcile(out_dir, sync="throttled", blocking=False)
 
     campaigns = load_campaigns()
     campaign_slug_by_id = {c.id: slug for slug, c in campaigns.items()}
@@ -420,7 +423,7 @@ async def transcripts_list(request: Request) -> HTMLResponse:
             "pending_recordings": pending_recordings,
             "live_draft_ids": live_draft_ids,
             "attention": attention,
-            "relink_candidates": transcript_store.relink_candidates() if attention else [],
+            "relink_candidates": transcript_moves.relink_candidates() if attention else [],
         },
     )
 
@@ -430,7 +433,7 @@ def _attention_context(out_dir: "Path | None") -> Optional[dict]:
     if out_dir is None:
         out_dir = get_output_root()
     try:
-        found = transcript_store.needs_attention(out_dir)
+        found = transcript_attention.needs_attention(out_dir)
     except Exception:
         log.warning("Could not list items needing attention", exc_info=True)
         return None
@@ -447,7 +450,7 @@ def _attention_context(out_dir: "Path | None") -> Optional[dict]:
         in_output = os.sep not in rel
         # Only a scanned directory's file with a recognised companion name may
         # be deleted here; anything else is listed only.
-        deletable = (transcript_store._companion_stem(path.name) is not None
+        deletable = (transcript_attention._companion_stem(path.name) is not None
                      and (in_output or rel.split(os.sep)[0] in _campaign_folder_names()))
         unclaimed.append({
             "name": path.name if in_output else rel.replace(os.sep, "/"),
@@ -525,7 +528,7 @@ async def bulk_assign_campaign(request: Request) -> HTMLResponse:
     for tid in _parse_transcript_ids(form.getlist("transcript_id")):
         try:
             outcome = await run_in_threadpool(
-                transcript_store.move_transcript, tid, safe_slug, clash="skip")
+                transcript_moves.move_transcript, tid, safe_slug, clash="skip")
         except Exception:
             skipped += 1
             continue
@@ -550,11 +553,11 @@ async def relink_transcript(request: Request) -> RedirectResponse:
     new_id = _form_transcript_id(form.get("new_id"))
     if old_id is None or new_id is None:
         return RedirectResponse(url="/transcripts?error=relink_failed", status_code=303)
-    new_loc = transcript_store.locate(new_id)
+    new_loc = transcript_locations.locate(new_id)
     if new_loc is None:
         return RedirectResponse(url="/transcripts?error=relink_failed", status_code=303)
     try:
-        kept = transcript_store.relink(old_id, new_loc.md)
+        kept = transcript_moves.relink(old_id, new_loc.md)
     except (KeyError, ValueError):
         return RedirectResponse(url="/transcripts?error=relink_failed", status_code=303)
     notice = "?notice=relink_kept_names" if kept else ""
@@ -599,11 +602,11 @@ async def delete_unclaimed_file(request: Request) -> HTMLResponse:
             return invalid_input_response("Invalid file name")
     else:
         return invalid_input_response("Invalid file name")
-    if safe_name is None or transcript_store._companion_stem(safe_name) is None:
+    if safe_name is None or transcript_attention._companion_stem(safe_name) is None:
         return invalid_input_response("Invalid file name")
     out_dir = get_output_root()
     target = out_dir / (safe_name if folder is None else f"{folder}/{safe_name}")
-    if not transcript_store.delete_unowned_file(Path(target), output_dir=out_dir):
+    if not transcript_attention.delete_unowned_file(Path(target), output_dir=out_dir):
         return RedirectResponse(url="/transcripts?error=delete_failed", status_code=303)
     return RedirectResponse(url="/transcripts", status_code=303)
 
@@ -615,7 +618,7 @@ async def claim_taken_folder(request: Request) -> HTMLResponse:
     Only a folder-taken campaign qualifies: it exists, wisper doesn't own it,
     and no rename is pending. The next reconcile registers its `.md` files.
     """
-    from wisper_transcribe import campaign_folders
+    from wisper_transcribe import campaign_folders, campaign_paths
     from wisper_transcribe.config import get_output_root
 
     form = await request.form()
@@ -630,12 +633,12 @@ async def claim_taken_folder(request: Request) -> HTMLResponse:
         ).fetchone()
     if row is None or row["folder_pending"] is not None or row["folder_claimed"]:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
-    folder = campaign_folders.campaign_dir(campaign_id, output_dir=get_output_root())
-    if not folder.is_dir() or campaign_folders.holds_only_wisper(folder, row["folder"]):
+    folder = campaign_paths.campaign_dir(campaign_id, output_dir=get_output_root())
+    if not folder.is_dir() or campaign_paths.holds_only_wisper(folder, row["folder"]):
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     try:
         campaign_folders.claim_folder(campaign_id)
-    except (KeyError, campaign_folders.FolderPendingError):
+    except (KeyError, campaign_paths.FolderPendingError):
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
     return RedirectResponse(url="/transcripts", status_code=303)
 
@@ -643,7 +646,7 @@ async def claim_taken_folder(request: Request) -> HTMLResponse:
 @router.post("/needs-attention/recreate-folder", response_class=HTMLResponse)
 async def recreate_missing_folder(request: Request) -> HTMLResponse:
     """Make a claimed campaign's vanished folder again, for "Recreate folder"."""
-    from wisper_transcribe import campaign_folders
+    from wisper_transcribe import campaign_folders, campaign_paths
 
     form = await request.form()
     try:
@@ -654,9 +657,9 @@ async def recreate_missing_folder(request: Request) -> HTMLResponse:
         campaign_folders.recreate_folder(campaign_id)
     except KeyError:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
-    except campaign_folders.FolderTakenError:
+    except campaign_paths.FolderTakenError:
         return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
-    except campaign_folders.RootUnavailableError:
+    except campaign_paths.RootUnavailableError:
         return RedirectResponse(url="/transcripts?error=campaign_root_unavailable",
                                 status_code=303)
     except FileNotFoundError:
@@ -684,7 +687,7 @@ async def transcript_detail(request: Request, transcript_id: int, q: str = "") -
     has_summary = summary_path.exists()
 
     # Check for enrollment sidecar (transcript-centric wizard)
-    diar_path = loc.companion(transcript_store.SIDECAR_SUFFIX)
+    diar_path = loc.companion(transcript_locations.SIDECAR_SUFFIX)
     has_diar_sidecar = diar_path.exists()
 
     # Load current LLM config for display
@@ -1020,7 +1023,7 @@ async def assign_campaign(request: Request, transcript_id: int) -> Response:
 
     mode = clash if clash in ("overwrite", "keep_both") else "ask"
     outcome = await run_in_threadpool(
-        transcript_store.move_transcript, loc.id, target_slug, clash=mode)
+        transcript_moves.move_transcript, loc.id, target_slug, clash=mode)
     if outcome.status == "clash":
         campaign = load_campaigns().get(target_slug) if target_slug else None
         return _move_clash_redirect(loc.id, campaign.slug if campaign else None)
@@ -1044,7 +1047,7 @@ async def rename_transcript(request: Request, transcript_id: int) -> Response:
     mode = clash if clash in ("overwrite", "keep_both") else "ask"
 
     outcome = await run_in_threadpool(
-        transcript_store.rename_transcript, loc.id, new_name, clash=mode)
+        transcript_moves.rename_transcript, loc.id, new_name, clash=mode)
     if outcome.status == "clash" and outcome.new_stem:
         return RedirectResponse(
             url=f"/transcripts/{loc.id}?clash=rename&name={quote(outcome.new_stem, safe='')}",
@@ -1058,14 +1061,14 @@ async def move_files_home(request: Request, transcript_id: int) -> Response:
     loc = _located_or_redirect(transcript_id)
     if isinstance(loc, RedirectResponse):
         return loc
-    outcome = await run_in_threadpool(transcript_store.move_files_home, loc.id)
+    outcome = await run_in_threadpool(transcript_moves.move_files_home, loc.id)
     return _move_outcome_redirect(loc.id, outcome)
 
 
 _RETRANSCRIBE_ERRORS = {"no_audio", "not_ready"}
 
 
-def _back_to_transcript(loc: transcript_store.Located, error: str) -> HTMLResponse:
+def _back_to_transcript(loc: transcript_locations.Located, error: str) -> HTMLResponse:
     """303 to the transcript page with a fixed error code (a Location header, as the other routes do)."""
     code = error if error in _RETRANSCRIBE_ERRORS else "not_ready"
     return HTMLResponse(
@@ -1334,7 +1337,7 @@ async def transcript_legacy(request: Request, name: str) -> Response:
     turned into a path. Exactly one match redirects; several offer a chooser
     (the same name may exist in two campaigns); none redirects with an error.
     """
-    matches = transcript_store.find_by_stem(name, present_only=True)
+    matches = transcript_locations.find_by_stem(name, present_only=True)
     if len(matches) == 1:
         return RedirectResponse(url=f"/transcripts/{matches[0].id}", status_code=303)
     if not matches:

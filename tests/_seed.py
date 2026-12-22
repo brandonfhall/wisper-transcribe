@@ -10,7 +10,7 @@ from wisper_transcribe import db
 from wisper_transcribe.config import EMBEDDING_SPACE
 from wisper_transcribe import campaign_manager as cm, speaker_manager as sm
 from wisper_transcribe.models import Campaign, SpeakerProfile
-from wisper_transcribe.transcript_store import ANY
+from wisper_transcribe.transcript_locations import ANY
 
 
 def unit(vec) -> np.ndarray:
@@ -57,8 +57,9 @@ def seed_profiles(*keys: str, data_dir: Optional[Path] = None) -> None:
 
 def sidecar_data(sidecar_path: Path) -> dict:
     """What a ``<stem>_diar.json`` holds: its segments plus the speaker
-    fields stored in the database (``transcript_store.read_sidecar``)."""
-    from wisper_transcribe.transcript_store import SIDECAR_SUFFIX, read_sidecar
+    fields stored in the database (``transcript_sidecar.read_sidecar``)."""
+    from wisper_transcribe.transcript_locations import SIDECAR_SUFFIX
+    from wisper_transcribe.transcript_sidecar import read_sidecar
 
     name = Path(sidecar_path).name
     assert name.endswith(SIDECAR_SUFFIX), name
@@ -279,7 +280,7 @@ def transcript_id(stem: str, *, campaign_slug=ANY, data_dir: Optional[Path] = No
     ``campaign_slug`` defaults to any campaign (including the root); ``None``
     means the root only. Raises ``ValueError`` when two rows match.
     """
-    from wisper_transcribe.transcript_store import find_by_stem
+    from wisper_transcribe.transcript_locations import find_by_stem
 
     if campaign_slug is ANY or campaign_slug is None:
         campaign_id = campaign_slug
@@ -304,7 +305,7 @@ def move_to_campaign(stem: str, slug: str, data_dir: Optional[Path] = None) -> i
     ``slug``; returns its id.
 
     A direct ``UPDATE`` (test seeding): it moves no files, so the session reads
-    misplaced until ``transcript_store.move_files_home``.
+    misplaced until ``transcript_moves.move_files_home``.
     """
     with db.transaction(data_dir) as conn:
         tid = _find_or_create_transcript(conn, stem)
@@ -351,10 +352,10 @@ def unassign_campaign(tid: int, data_dir: Optional[Path] = None) -> None:
 
 def seed_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) -> None:
     """Store a transcript's diarization data the way a transcription job does
-    (``transcript_store.write_sidecar``): speakers and the audio path in the
+    (``transcript_sidecar.write_sidecar``): speakers and the audio path in the
     database, segments in ``<stem>_diar.json``. Registers the transcript.
     An ``input_path`` outside the transcript's folder is not tracked."""
-    from wisper_transcribe.transcript_store import write_sidecar
+    from wisper_transcribe.transcript_sidecar import write_sidecar
     write_sidecar(Path(md_path), diar, data_dir)
 
 

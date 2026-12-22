@@ -11,7 +11,16 @@ import pytest
 
 from tests import _seed
 from tests._seed import seed_file, seed_profile, seed_recording
-from wisper_transcribe import db, file_registry as fr, transcript_store as ts
+from wisper_transcribe import (
+    atomic_files,
+    db,
+    file_registry as fr,
+    transcript_moves,
+    transcript_reconcile,
+    transcript_sidecar,
+    transcript_store as ts,
+)
+from wisper_transcribe import transcript_locations
 from wisper_transcribe.campaign_manager import create_campaign
 from wisper_transcribe.config import get_data_dir
 from wisper_transcribe.path_utils import get_output_dir
@@ -56,7 +65,7 @@ def _touch(path: Path, data: bytes = b"x") -> Path:
 
 
 def _case(monkeypatch, value: bool) -> None:
-    monkeypatch.setattr(ts, "_is_case_insensitive", lambda directory: value)
+    monkeypatch.setattr(atomic_files, "is_case_insensitive", lambda directory: value)
 
 
 def _count() -> int:
@@ -81,9 +90,9 @@ def test_owner_lookups(out, monkeypatch):
     t = _owner("Session One")
     md = _touch(out / "Session One.md")
     fr.add(md, kind="transcript", owner=t)
-    assert fr.Owner.for_path(md) == t
+    assert transcript_locations.owner_for_path(md) == t
     _case(monkeypatch, True)
-    assert fr.Owner.for_path(out / "session one.md") == t
+    assert transcript_locations.owner_for_path(out / "session one.md") == t
     seed_profile("alice")
     camp = create_campaign("Camp")
     rec = seed_recording()
@@ -99,7 +108,7 @@ def test_owner_for_path_is_nfc(out):
     nfd_name = unicodedata.normalize("NFD", "Café") + ".md"
     md = _touch(out / nfd_name)
     fr.add(md, kind="transcript", owner=t)
-    assert fr.Owner.for_path(out / nfd_name) == t
+    assert transcript_locations.owner_for_path(out / nfd_name) == t
 
 
 # ---------------------------------------------------------------------------
@@ -381,7 +390,7 @@ def test_move_failure_leaves_the_row_unchanged(out, monkeypatch):
 
 def test_move_persistent_sharing_violation_is_an_error(out, monkeypatch):
     owner, path, row = _registered(out)
-    monkeypatch.setattr(ts, "_replace", lambda src, dst: False)
+    monkeypatch.setattr(atomic_files, "replace_file", lambda src, dst: False)
     assert fr.move(row, out / "b.flac") == "error"
     assert fr.file_for(owner, "audio").path == path
 
@@ -664,14 +673,14 @@ def test_reconcile_sync_modes(out, monkeypatch, mode, calls):
     seen = []
     monkeypatch.setattr(fr, "sync", lambda *a, **kw: seen.append("sync"))
     monkeypatch.setattr(fr, "sync_if_due", lambda *a, **kw: seen.append("due"))
-    ts.reconcile(out, sync=mode)
+    transcript_reconcile.reconcile(out, sync=mode)
     assert seen == calls
 
 
 def test_reconcile_registers_files_by_default(out):
     _touch(out / "Session.md", b"---\ntitle: x\n---\n\nbody\n")
-    ts.reconcile(out)
-    owner = fr.Owner.for_path(out / "Session.md")
+    transcript_reconcile.reconcile(out)
+    owner = transcript_locations.owner_for_path(out / "Session.md")
     assert fr.file_for(owner, "transcript").path == out / "Session.md"
     assert fr.last_report().registered == [out / "Session.md"]
 
@@ -694,7 +703,7 @@ def test_register_adds_the_transcript_row(out):
 def test_overwriting_a_job_drops_the_stale_sidecar_row(out):
     _touch(out / "s01.md")
     tid = ts.register(out / "s01.md", origin="job")
-    ts.write_sidecar(out / "s01.md", {"diarization_segments": [], "speaker_map": {"SPEAKER_00": "A"}})
+    transcript_sidecar.write_sidecar(out / "s01.md", {"diarization_segments": [], "speaker_map": {"SPEAKER_00": "A"}})
     owner = fr.Owner("transcript", tid)
     assert _row(owner, "sidecar") is not None
     ts.register(out / "s01.md", origin="job")
@@ -705,8 +714,8 @@ def test_overwriting_a_job_drops_the_stale_sidecar_row(out):
 def test_write_sidecar_registers_the_sidecar_and_the_audio(out):
     md = _touch(out / "s01.md")
     audio = _touch(out / "s01.mp4")
-    ts.write_sidecar(md, {"diarization_segments": [], "input_path": str(audio)})
-    owner = fr.Owner.for_path(out / "s01.md")
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [], "input_path": str(audio)})
+    owner = transcript_locations.owner_for_path(out / "s01.md")
     assert _row(owner, "sidecar").path == out / "s01_diar.json"
     assert _row(owner, "audio").path == audio
 
@@ -714,17 +723,17 @@ def test_write_sidecar_registers_the_sidecar_and_the_audio(out):
 def test_write_sidecar_outside_the_output_folder_clears_the_audio(out, tmp_path):
     md = _touch(out / "s01.md")
     audio = _touch(out / "s01.mp4")
-    ts.write_sidecar(md, {"diarization_segments": [], "input_path": str(audio)})
-    ts.write_sidecar(md, {"diarization_segments": [], "input_path": str(tmp_path / "elsewhere.mp4")})
-    assert _row(fr.Owner.for_path(out / "s01.md"), "audio") is None
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [], "input_path": str(audio)})
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [], "input_path": str(tmp_path / "elsewhere.mp4")})
+    assert _row(transcript_locations.owner_for_path(out / "s01.md"), "audio") is None
     assert not audio.exists()  # the replaced copy goes with it
 
 
 def test_write_sidecar_never_tracks_a_recordings_audio(out, data):
     md = _touch(out / "s01.md")
     combined = _touch(data / "recordings" / "r1" / "combined.wav")
-    ts.write_sidecar(md, {"diarization_segments": [], "input_path": str(combined)})
-    assert _row(fr.Owner.for_path(out / "s01.md"), "audio") is None
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [], "input_path": str(combined)})
+    assert _row(transcript_locations.owner_for_path(out / "s01.md"), "audio") is None
     assert combined.exists()
 
 
@@ -740,17 +749,17 @@ def test_set_audio_replaces_and_deletes_the_previous_file(out):
     first, second = _touch(out / "s01.mp4"), _touch(out / "s01.flac")
     ts.set_audio(md, first)
     ts.set_audio(md, second)
-    assert _row(fr.Owner.for_path(out / "s01.md"), "audio").path == second
+    assert _row(transcript_locations.owner_for_path(out / "s01.md"), "audio").path == second
     assert not first.exists() and second.exists()
     ts.set_audio(md, None)
-    assert _row(fr.Owner.for_path(out / "s01.md"), "audio") is None and not second.exists()
+    assert _row(transcript_locations.owner_for_path(out / "s01.md"), "audio") is None and not second.exists()
 
 
 def test_save_summary_registers_beside_a_registered_transcript(out, tmp_path):
     _touch(out / "s01.md")
     ts.register(out / "s01.md", origin="job")
     ts.save_summary(out / "s01.summary.md", "summary")
-    assert _row(fr.Owner.for_path(out / "s01.md"), "summary").path == out / "s01.summary.md"
+    assert _row(transcript_locations.owner_for_path(out / "s01.md"), "summary").path == out / "s01.summary.md"
 
 
 def test_save_summary_outside_the_roots_registers_nothing(out, tmp_path):
@@ -776,8 +785,8 @@ def test_relink_repoints_the_transcript_row(out):
     tid = ts.register(out / "old.md", origin="job")
     (out / "old.md").rename(out / "new.md")
     os.utime(out / "new.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
-    ts.reconcile(out)  # a new mtime: the rename isn't provable, so relink does it
-    ts.relink(tid, out / "new.md")
+    transcript_reconcile.reconcile(out)  # a new mtime: the rename isn't provable, so relink does it
+    transcript_moves.relink(tid, out / "new.md")
     row = _row(fr.Owner("transcript", tid), "transcript")
     assert row.rel_path == "new.md"
 
@@ -788,7 +797,7 @@ def test_relink_registers_when_the_transcript_had_no_row(out):
         tid = ts.ensure_row(conn, "old", out)
         conn.execute("UPDATE transcripts SET missing_since = '2026-01-01T00:00:00Z' WHERE id = ?", (tid,))
     _touch(out / "new.md")
-    ts.relink(tid, out / "new.md")
+    transcript_moves.relink(tid, out / "new.md")
     assert _row(fr.Owner("transcript", tid), "transcript").rel_path == "new.md"
 
 
@@ -798,7 +807,7 @@ def test_reconcile_case_only_rename_repoints_the_row(out, monkeypatch):
     tid = ts.register(out / "Session.md", origin="job")
     (out / "Session.md").rename(out / "session-tmp.md")
     (out / "session-tmp.md").rename(out / "SESSION.md")
-    ts.reconcile(out)
+    transcript_reconcile.reconcile(out)
     assert _row(fr.Owner("transcript", tid), "transcript").rel_path == "SESSION.md"
 
 
@@ -862,7 +871,7 @@ def test_refine_registers_its_backup(out):
         CliRunner().invoke(main, ["config", "set", "hotwords", "Kyra"])
         result = CliRunner().invoke(main, ["refine", str(md), "--apply", "--no-color"])
     assert result.exit_code == 0, result.output
-    assert _row(fr.Owner.for_path(out / "ep.md"), "backup").path == out / "ep.md.bak"
+    assert _row(transcript_locations.owner_for_path(out / "ep.md"), "backup").path == out / "ep.md.bak"
 
 
 def test_refine_backup_outside_the_roots_registers_nothing(out, tmp_path):
@@ -978,12 +987,12 @@ def test_resetting_a_journal_forgets_its_row(out):
 
 
 def test_sync_journal_finishes_an_interrupted_fold_and_registers_it(out, data):
-    from wisper_transcribe import journal
+    from wisper_transcribe import journal, journal_files
 
     _fold_setup(out)
     journal.update_journal("my-game", _Client(), {})
     jpath = journal.journal_path("my-game")
-    pending = journal._pending_path(jpath)
+    pending = journal_files._pending_path(jpath)
     pending.write_bytes(jpath.read_bytes())  # a fold that committed but crashed before its move
     jpath.unlink()
     fr.forget(jpath)
@@ -1065,7 +1074,7 @@ def test_delete_transcript_removes_registered_and_unregistered_companions(out):
     tid = ts.register(out / "s01.md", origin="job")
     registered = [_touch(out / "s01.summary.md"), _touch(out / "s01.md.bak"),
                   _touch(out / "s01_excerpt_A.mp3")]
-    owner = fr.Owner.for_path(out / "s01.md")
+    owner = transcript_locations.owner_for_path(out / "s01.md")
     fr.add(registered[0], kind="summary", owner=owner)
     fr.add(registered[1], kind="backup", owner=owner)
     fr.add(registered[2], kind="excerpt", owner=owner, label="A")
@@ -1115,9 +1124,9 @@ def test_audio_path_prefers_the_audio_row_then_the_recordings_combined_wav(out, 
 def test_read_sidecar_input_path_comes_from_audio_path(out, data):
     md = _touch(out / "s01.md")
     audio = _touch(out / "s01.flac")
-    ts.write_sidecar(md, {"diarization_segments": [], "input_path": str(audio),
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": [], "input_path": str(audio),
                           "speaker_map": {"SPEAKER_00": "A"}})
-    assert ts.read_sidecar(md)["input_path"] == str(audio)
+    assert transcript_sidecar.read_sidecar(md)["input_path"] == str(audio)
 
 
 # ---------------------------------------------------------------------------
@@ -1148,7 +1157,7 @@ _WRITE_SITES = [
     ("transcript_store.py", "_point_transcript_row", "add_if_owned"),
     ("transcript_store.py", "_refresh_transcript_row", "refresh"),
     ("transcript_store.py", "_register_summary", "add_if_owned"),
-    ("transcript_store.py", "write_sidecar", "add_if_owned"),
+    ("transcript_sidecar.py", "write_sidecar", "add_if_owned"),
     ("transcript_store.py", "set_audio", "file_registry.add("),
     ("web/jobs.py", "_extract_speaker_excerpts", "add_if_owned"),
     ("web/jobs.py", "_do_llm_work", "add_if_owned"),

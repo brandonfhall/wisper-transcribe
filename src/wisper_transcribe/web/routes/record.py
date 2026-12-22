@@ -1104,8 +1104,8 @@ def _submit_recording_transcription(recording, request: Request, data_dir: Path)
     if recording.combined_path is None or not recording.combined_path.exists():
         return None, "no_audio"
 
-    from wisper_transcribe import campaign_folders, db
-    from wisper_transcribe.transcript_store import locate
+    from wisper_transcribe import campaign_folders, campaign_paths, db
+    from wisper_transcribe.transcript_locations import locate
 
     if recording.transcript_id is not None:
         # A re-transcribe replaces the recording's transcript where its .md is,
@@ -1126,9 +1126,9 @@ def _submit_recording_transcription(recording, request: Request, data_dir: Path)
         if campaign_id is not None:
             try:
                 output_dir = campaign_folders.ensure_folder(campaign_id, data_dir=data_dir)
-            except campaign_folders.FolderTakenError:
+            except campaign_paths.FolderTakenError:
                 return None, "folder_taken"
-            except campaign_folders.RootUnavailableError:
+            except campaign_paths.RootUnavailableError:
                 return None, "campaign_root_unavailable"
             except FileNotFoundError:
                 return None, "output_unavailable"
@@ -1145,7 +1145,7 @@ def _submit_recording_transcription(recording, request: Request, data_dir: Path)
         if not job.output_path:
             return
         try:
-            from wisper_transcribe.transcript_store import locate_path
+            from wisper_transcribe.transcript_locations import locate_path
             loc = locate_path(Path(job.output_path))
             if loc is not None:
                 link_transcript(recording.id, loc.id, data_dir)

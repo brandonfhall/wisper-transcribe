@@ -75,7 +75,7 @@ class TrimPlan:
     output_dir: Path
     data_dir: Path
     actions: list[Action] = field(default_factory=list)
-    attention: Optional[object] = None   # transcript_store.Attention
+    attention: Optional[object] = None   # transcript_attention.Attention
     blocked: list[tuple[str, int, str]] = field(default_factory=list)  # (name, sessions, why)
 
     @property
@@ -157,7 +157,7 @@ def _size(path: Path) -> int:
 def _is_kept_flac(row: file_registry.FileRow, stem: str) -> bool:
     """Already ``<stem>.flac`` at 16 kHz mono. An unprobeable file is not kept."""
     from .audio_utils import probe_format
-    from .transcript_store import nfc
+    from .atomic_files import nfc
 
     if nfc(row.path.name) != nfc(stem) + ".flac":
         return False
@@ -211,7 +211,7 @@ def _transcript_bytes(loc) -> int:
 
 def _legacy_journals(data: Path) -> list[tuple[str, str, Path]]:
     """``(slug, display_name, path)`` for every journal still in the data dir."""
-    from .journal import legacy_journal_path
+    from .journal_files import legacy_journal_path
 
     with db.connection(data) as conn:
         rows = conn.execute(
@@ -254,7 +254,7 @@ def _campaign_id(slug: str, data: Path) -> Optional[int]:
 
 def plan(data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> TrimPlan:
     """What :func:`apply` would do. Reads only: no reconcile, no registry writes."""
-    from . import recording_manager, transcript_store
+    from . import recording_manager, transcript_attention
 
     data, output = file_registry._dirs(data_dir, output_dir)
     result = TrimPlan(output_dir=output, data_dir=data)
@@ -303,7 +303,7 @@ def plan(data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> 
 
     result.actions.sort(key=lambda a: (_ORDER.index(a.kind), str(a.path)))
     report = file_registry.sync(output, data, scan_only=True)
-    result.attention = transcript_store.needs_attention(output, data, report=report)
+    result.attention = transcript_attention.needs_attention(output, data, report=report)
 
     # Organize: one action per misplaced session, plus each legacy journal. The
     # Needs-attention pass already resolved every session's location and left
@@ -327,13 +327,13 @@ def plan(data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> 
 def _store_missing_embeddings(loc, audio: Path, data: Path, device: str,
                               report: TrimReport) -> None:
     """Extract and store the voice embeddings a transcript lacks, from ``audio``."""
-    from . import speaker_registry, transcript_store
+    from . import speaker_registry, transcript_sidecar
     from .models import DiarizationSegment
 
     md_path = loc.md
     if md_path is None or not md_path.exists():
         return
-    diar = transcript_store.read_sidecar(md_path, data)
+    diar = transcript_sidecar.read_sidecar(md_path, data)
     if diar is None or not diar.get("diarization_segments"):
         return
     segments = [DiarizationSegment(start=s["start"], end=s["end"], speaker=s["speaker"])
@@ -361,12 +361,12 @@ def _store_missing_embeddings(loc, audio: Path, data: Path, device: str,
         return
     keep = {label: vec for label, vec in found.items() if label in missing}
     if keep:
-        transcript_store.set_speaker_embeddings(md_path, keep, EMBEDDING_SPACE, data)
+        transcript_sidecar.set_speaker_embeddings(md_path, keep, EMBEDDING_SPACE, data)
         report.embeddings.append(loc.stem)
 
 
 def _convert(loc, action: Action, output: Path, data: Path, report: TrimReport) -> None:
-    from . import transcript_store
+    from . import atomic_files, transcript_moves, transcript_store
     from .audio_utils import encode_flac
 
     md_path = loc.md
@@ -377,7 +377,7 @@ def _convert(loc, action: Action, output: Path, data: Path, report: TrimReport) 
         report.errors.append(f"{loc.stem}: unsafe transcript name")
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    in_place = target.exists() and transcript_store._same_file(src, target)
+    in_place = target.exists() and transcript_moves._same_file(src, target)
     if target.exists() and not in_place:
         owner = ("belongs to another transcript"
                  if file_registry.is_registered(target, data_dir=data, output_dir=output)
@@ -388,7 +388,7 @@ def _convert(loc, action: Action, output: Path, data: Path, report: TrimReport) 
     created = not in_place
     try:
         if in_place:
-            tmp = target.parent / f"{transcript_store.TEMP_PREFIX}trim-{target.name}"
+            tmp = target.parent / f"{atomic_files.TEMP_PREFIX}trim-{target.name}"
             try:
                 encode_flac(src, tmp)
                 os.replace(tmp, target)
@@ -488,12 +488,12 @@ def _organize(moves: list[Action], data: Path, output: Path, report: TrimReport,
     unavailable: nothing else can move then. Every other failure is reported
     and organizing continues.
     """
-    from . import journal, transcript_store
+    from . import journal, transcript_moves
 
     for action in moves:
         say(f"{KIND_LABELS[ORGANIZE]}: {action.path.name}")
         if action.transcript_id is not None:
-            outcome = transcript_store.move_files_home(
+            outcome = transcript_moves.move_files_home(
                 action.transcript_id, data_dir=data, output_dir=output)
             if outcome.status in ("moved", "unchanged"):
                 report.organized.append(action.stem or action.path.name)
@@ -533,7 +533,13 @@ def apply(plan_: Optional[TrimPlan] = None, device: str = "auto",
           progress: Optional[Callable[[str], None]] = None, *,
           data_dir: Optional[Path] = None, output_dir: Optional[Path] = None) -> TrimReport:
     """Run the actions. The plan is recomputed after reconcile and after organize."""
-    from . import campaign_folders, recording_manager, transcript_store
+    from . import (
+        campaign_rename,
+        recording_manager,
+        transcript_attention,
+        transcript_locations,
+        transcript_reconcile,
+    )
 
     if plan_ is not None:
         data_dir, output_dir = plan_.data_dir, plan_.output_dir
@@ -545,10 +551,10 @@ def apply(plan_: Optional[TrimPlan] = None, device: str = "auto",
             progress(msg)
 
     say("Matching renamed transcripts")
-    report.reconciled = transcript_store.reconcile(output, data, sweep=True)
+    report.reconciled = transcript_reconcile.reconcile(output, data, sweep=True)
 
     say("Finishing pending campaign folder renames")
-    campaign_folders.finish_pending_renames(data)
+    campaign_rename.finish_pending_renames(data)
 
     current = plan(data, output)
     if _organize(current.moves, data, output, report, say):
@@ -558,7 +564,7 @@ def apply(plan_: Optional[TrimPlan] = None, device: str = "auto",
 
     shrink = [a for a in current.actions if a.kind in (CONVERT, DROP_COPY)]
     for action in shrink:
-        loc = transcript_store.locate(action.transcript_id, data_dir=data, output_dir=output)
+        loc = transcript_locations.locate(action.transcript_id, data_dir=data, output_dir=output)
         if loc is None:
             report.errors.append(f"transcript {action.transcript_id}: not found")
             continue
@@ -578,7 +584,7 @@ def apply(plan_: Optional[TrimPlan] = None, device: str = "auto",
     for path in _find_orphans(output, ids, data):
         say(f"delete orphan: {path.name}")
         size = _size(path)
-        if transcript_store.delete_unowned_file(path, output, data):
+        if transcript_attention.delete_unowned_file(path, output, data):
             report.orphans.append(path.name)
             report.freed_bytes += size
         else:

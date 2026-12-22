@@ -425,7 +425,7 @@ def test_ffmpeg_not_found_removes_the_out_path_file(tmp_path):
 
 def test_encode_flac_writes_through_a_temp_name(tmp_path):
     from wisper_transcribe.audio_utils import encode_flac
-    from wisper_transcribe.transcript_store import TEMP_PREFIX
+    from wisper_transcribe.atomic_files import TEMP_PREFIX
 
     src = tmp_path / "audio.wav"
     src.write_bytes(b"wav")

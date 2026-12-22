@@ -159,7 +159,7 @@ def test_score_prints_a_table(tmp_path, capsys):
 
 
 def test_cmd_run_writes_report_json(tmp_path, capsys):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_sidecar
     from wisper_transcribe.path_utils import get_output_dir
 
     out_dir = get_output_dir()
@@ -170,7 +170,7 @@ def test_cmd_run_writes_report_json(tmp_path, capsys):
     audio.write_bytes(b"fLaC")
     segs = [{"start": 0.0, "end": 4.0, "speaker": "SPEAKER_00"},
             {"start": 4.0, "end": 8.0, "speaker": "SPEAKER_01"}]
-    ts.write_sidecar(md, {"diarization_segments": segs, "input_path": str(audio),
+    transcript_sidecar.write_sidecar(md, {"diarization_segments": segs, "input_path": str(audio),
                           "speaker_map": {"SPEAKER_00": "Alice", "SPEAKER_01": "Bob"}})
 
     class FakeInference:

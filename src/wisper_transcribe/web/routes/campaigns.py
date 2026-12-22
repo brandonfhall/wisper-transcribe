@@ -10,7 +10,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from . import get_queue, templates
-from wisper_transcribe.campaign_folders import finish_folder_rename, rename_campaign
+from wisper_transcribe.campaign_folders import finish_folder_rename
+from wisper_transcribe.campaign_rename import rename_campaign
 from wisper_transcribe.campaign_manager import (
     CampaignError,
     _validate_campaign_slug,
@@ -111,9 +112,9 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
     # Profiles not yet in this campaign (for the add-member dropdown)
     unenrolled = {k: v for k, v in profiles.items() if k not in campaign.members}
 
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations, transcript_moves, transcript_reconcile
     from wisper_transcribe.config import get_output_root
-    transcript_store.reconcile(get_output_root(), sync="throttled", blocking=False)
+    transcript_reconcile.reconcile(get_output_root(), sync="throttled", blocking=False)
 
     from wisper_transcribe.journal import journal_path, journal_stale_since, unjournalled_sessions
     journal_pending = len(unjournalled_sessions(safe))  # also syncs file ↔ DB
@@ -131,7 +132,7 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
     # Entries whose transcript is gone (deleted outside wisper, renamed, or
     # on an unmounted drive). Shown as missing with Relink, never pruned: an
     # unavailable output dir would otherwise wipe every assignment.
-    located = {tid: transcript_store.locate(tid) for tid in campaign.transcript_ids}
+    located = {tid: transcript_locations.locate(tid) for tid in campaign.transcript_ids}
     sessions = []
     for stem, tid in zip(campaign.transcripts, campaign.transcript_ids):
         loc = located.get(tid)
@@ -167,7 +168,7 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
             "summarized": summarized,
             "sessions_needing_summary": len(campaign.transcripts) - summarized,
             "missing_transcripts": missing,
-            "relink_candidates": transcript_store.relink_candidates() if missing else [],
+            "relink_candidates": transcript_moves.relink_candidates() if missing else [],
             "folder_where": folder_where,
         },
     )
@@ -623,13 +624,13 @@ async def campaign_remove_transcript(
     if campaign is None:
         return error_redirect("/campaigns", "not_found")
 
-    from wisper_transcribe import transcript_store
-    loc = transcript_store.locate(tid)
+    from wisper_transcribe import transcript_locations, transcript_moves
+    loc = transcript_locations.locate(tid)
     if loc is None or loc.campaign_id != campaign.id:
         return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
     outcome = await run_in_threadpool(
-        transcript_store.move_transcript, loc.id, None, clash="keep_both")
+        transcript_moves.move_transcript, loc.id, None, clash="keep_both")
     if outcome.status in ("moved", "unchanged", "partial"):
         return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
     from .transcripts import _move_error_code
@@ -661,8 +662,8 @@ async def campaign_reorder_transcript(
     if campaign is None:
         return error_redirect("/campaigns", "not_found")
 
-    from wisper_transcribe import transcript_store
-    loc = transcript_store.locate(tid)
+    from wisper_transcribe import transcript_locations
+    loc = transcript_locations.locate(tid)
     if loc is None or loc.campaign_id != campaign.id:
         return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
@@ -787,7 +788,7 @@ async def campaign_digest_view(request: Request, slug: str, file_id: int) -> HTM
         return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
     raw = digest.path.read_text(encoding="utf-8")
-    from wisper_transcribe.journal import parse_journal
+    from wisper_transcribe.journal_files import parse_journal
     meta, body = parse_journal(raw)
     import markdown as _md
     html_body = _sanitize_html(_md.markdown(body, extensions=["nl2br"]))
@@ -869,8 +870,12 @@ async def campaign_journal_view(request: Request, slug: str) -> HTMLResponse:
         return error_redirect("/campaigns", "not_found")
 
     from wisper_transcribe.journal import (
-        journal_path, journal_stale_since, journaled_stems, parse_journal, unjournalled_sessions,
+        journal_path,
+        journal_stale_since,
+        journaled_stems,
+        unjournalled_sessions,
     )
+    from wisper_transcribe.journal_files import parse_journal
     from .transcripts import _sanitize_html
 
     pending = unjournalled_sessions(safe)  # also syncs file ↔ DB
@@ -932,7 +937,7 @@ async def campaign_relink_transcript(
     """Point a missing campaign entry at a transcript file under a new name.
 
     The entry keeps its position, journal entry, and speakers
-    (``transcript_store.relink``). Both ids index the database; neither is
+    (``transcript_moves.relink``). Both ids index the database; neither is
     turned into a path, so no name guard is needed.
     """
     safe_slug = _validate_campaign_slug(slug)
@@ -948,18 +953,18 @@ async def campaign_relink_transcript(
         return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed",
                                 status_code=303)
 
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations, transcript_moves
 
-    old_loc = transcript_store.locate(old_tid)
+    old_loc = transcript_locations.locate(old_tid)
     if old_loc is None or old_loc.campaign_id != campaign.id:
         return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed",
                                 status_code=303)
-    new_loc = transcript_store.locate(new_tid)
+    new_loc = transcript_locations.locate(new_tid)
     if new_loc is None:
         return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed",
                                 status_code=303)
     try:
-        kept = transcript_store.relink(old_tid, new_loc.md)
+        kept = transcript_moves.relink(old_tid, new_loc.md)
     except (KeyError, ValueError):
         return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed", status_code=303)
     # campaign.slug comes from the database, not the URL.

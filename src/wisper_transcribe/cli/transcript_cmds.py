@@ -35,9 +35,10 @@ def transcripts_list(campaign: Optional[str]):
     # output root. An unmerged build's guard (db._check_output_env) refuses
     # first, and a refused run must leave the disk untouched.
     out_dir = get_output_root()
-    from .. import campaign_folders
-    from ..transcript_store import list_transcripts, reconcile
-    campaign_folders.finish_pending_renames()  # before scanning the folders
+    from .. import campaign_rename
+    from ..transcript_store import list_transcripts
+    from ..transcript_reconcile import reconcile
+    campaign_rename.finish_pending_renames()  # before scanning the folders
     reconcile(out_dir)  # register new files, flag ones deleted outside wisper
 
     # Present sessions from the database, newest first (same order as the page).
@@ -57,7 +58,7 @@ def transcripts_list(campaign: Optional[str]):
         return stem if stem in present else f"{stem}  (missing — file not found)"
 
     def _attention_note() -> None:
-        from ..transcript_store import needs_attention
+        from ..transcript_attention import needs_attention
         total = needs_attention(out_dir).total
         if total:
             noun = "item needs" if total == 1 else "items need"
@@ -105,7 +106,7 @@ def _find_transcript(name: str, from_slug: Optional[str], *, exclude_slug: Optio
     """
     from .. import db
     from wisper_transcribe.campaign_manager import _validate_campaign_slug
-    from ..transcript_store import find_by_stem
+    from ..transcript_locations import find_by_stem
 
     def campaign_id(slug: str) -> int:
         safe = _validate_campaign_slug(slug)
@@ -201,7 +202,7 @@ def transcripts_move(stem: str, campaign: Optional[str], unlink: bool, from_slug
                       keep_both: bool, overwrite: bool):
     """Move a transcript to a campaign, or out of all of them, moving its files."""
     from wisper_transcribe.campaign_manager import _validate_campaign_slug
-    from ..transcript_store import move_transcript
+    from ..transcript_moves import move_transcript
 
     if unlink and campaign:
         raise click.ClickException("Pass only one of --campaign or --no-campaign.")
@@ -230,7 +231,7 @@ def transcripts_move(stem: str, campaign: Optional[str], unlink: bool, from_slug
 def transcripts_rename(name: str, new_name: str, campaign: Optional[str],
                        keep_both: bool, overwrite: bool):
     """Rename a transcript and its companion files."""
-    from ..transcript_store import rename_transcript
+    from ..transcript_moves import rename_transcript
 
     clash = _clash_flag(keep_both, overwrite)
     loc = _find_transcript(name, campaign)

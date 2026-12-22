@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from wisper_transcribe import search_index as si, transcript_store as ts
+from wisper_transcribe import (
+    search_index as si,
+    transcript_locations,
+    transcript_reconcile,
+    transcript_store as ts,
+)
 from wisper_transcribe.campaign_manager import create_campaign
 from wisper_transcribe.path_utils import get_output_dir
 
@@ -41,7 +46,7 @@ def _add(out: Path, stem: str, text: str = TRANSCRIPT, summary: str | None = Non
 
 
 def _tid(md: Path) -> int:
-    loc = ts.locate_path(md)
+    loc = transcript_locations.locate_path(md)
     assert loc is not None, md
     return loc.id
 
@@ -87,7 +92,7 @@ def test_query_with_ampersand_is_encoded_in_links(out, client):
 def test_search_hit_links_use_the_transcript_id(out, client):
     """A hit links `/transcripts/<id>` (and `…/summary`), not the stem."""
     md = _add(out, "Session — 1 (x)", summary=SUMMARY)
-    tid = ts.locate_path(md).id
+    tid = transcript_locations.locate_path(md).id
     r = client.get("/search", params={"q": "strahd"})
     assert f'/transcripts/{tid}?q=strahd#b-0' in r.text
     assert f'/transcripts/{tid}/summary?q=strahd#s-1' in r.text
@@ -132,7 +137,7 @@ def test_paging_links(out, client, monkeypatch):
 def test_no_matches_and_indexing_progress(out, client):
     _add(out, "s1")
     (out / "s2.md").write_text(TRANSCRIPT, encoding="utf-8")
-    ts.reconcile(out)  # registered, not yet indexed
+    transcript_reconcile.reconcile(out)  # registered, not yet indexed
     r = client.get("/search", params={"q": "zzzqqq"})
     assert 'data-testid="search-empty"' in r.text
     assert "INDEXING 1 OF 2" in r.text

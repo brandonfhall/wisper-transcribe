@@ -744,7 +744,7 @@ def test_trim_keeps_a_directory_whose_rename_fails(tmp_path, monkeypatch):
     rm.bind_recording_speaker(rec.id, "111111111111111111", "alice", tmp_path)
 
     with monkeypatch.context() as m:
-        m.setattr("wisper_transcribe.transcript_store._replace", lambda src, dst: False)
+        m.setattr("wisper_transcribe.atomic_files.replace_file", lambda src, dst: False)
         assert rm.trim_recording_audio(rec.id, tmp_path) == 0
 
     assert (rec_dir / "combined").is_dir()
@@ -830,11 +830,11 @@ def _stored_campaign_id(rec_id, tmp_path):
 
 def test_transcribed_recording_campaign_follows_its_transcript(tmp_path, monkeypatch):
     from wisper_transcribe import campaign_manager as cm
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations, transcript_store
     from wisper_transcribe.path_utils import get_output_dir
 
     rec, md = _transcribed_in_campaign(tmp_path, monkeypatch)
-    tid = transcript_store.locate_path(md).id
+    tid = transcript_locations.locate_path(md).id
     stored = _stored_campaign_id(rec.id, tmp_path)
     assert rm.load_recording(rec.id, tmp_path).campaign_slug is None  # transcript in no campaign
     _seed.assign_campaign(tid, "other", data_dir=tmp_path)
@@ -850,9 +850,9 @@ def test_save_recording_keeps_a_transcribed_recordings_stored_campaign(tmp_path,
     from wisper_transcribe import campaign_manager as cm
 
     rec, md = _transcribed_in_campaign(tmp_path, monkeypatch)
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
-    tid = transcript_store.locate_path(md).id
+    tid = transcript_locations.locate_path(md).id
     stored = _stored_campaign_id(rec.id, tmp_path)
     _seed.assign_campaign(tid, "other", data_dir=tmp_path)
     loaded = rm.load_recording(rec.id, tmp_path)

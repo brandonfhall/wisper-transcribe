@@ -136,7 +136,7 @@ def _stat(path: Path) -> Optional[tuple[int, int]]:
 
 def _paths(loc) -> Optional[dict[str, Path]]:
     """The transcript and summary paths for a ``Located`` (summary may not exist)."""
-    from .transcript_store import safe_path
+    from .transcript_locations import safe_path
 
     md = loc.md
     if md is None:
@@ -155,7 +155,7 @@ def _paths_for(conn: sqlite3.Connection, transcript_id: int, output: Path) -> Op
     when the transcript has no registered ``.md`` row.
     """
     from . import file_registry
-    from .transcript_store import safe_path
+    from .transcript_locations import safe_path
 
     rows = conn.execute(
         "SELECT kind, root, rel_path FROM files WHERE transcript_id = ? "
@@ -188,7 +188,7 @@ def reindex(transcript_id: int, *, data_dir: Optional[Path] = None,
     as empty, so a bad file is indexed once instead of being retried forever.
     Returns False when the transcript doesn't exist or its ``.md`` is gone.
     """
-    from .transcript_store import locate
+    from .transcript_locations import locate
 
     loc = locate(transcript_id, data_dir=data_dir, output_dir=output_dir)
     if loc is None:
@@ -240,7 +240,7 @@ def reindex_path(path: Path, data_dir: Optional[Path] = None) -> None:
     state row, whose stat doesn't match the file, so the next freshness check
     reindexes it.
     """
-    from .transcript_store import locate_path
+    from .transcript_locations import locate_path
 
     path = Path(path)
     try:

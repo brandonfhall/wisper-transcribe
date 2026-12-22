@@ -102,8 +102,8 @@ def character_names_from_profiles(profiles: dict) -> list[str]:
 
 def campaign_for_transcript_path(path: Path) -> Optional[str]:
     """The slug of the campaign a transcript file is in, or None."""
-    from .campaign_manager import get_campaign_for_transcript
-    from .transcript_store import locate_path
+    from .transcript_locations import get_campaign_for_transcript
+    from .transcript_locations import locate_path
 
     try:
         loc = locate_path(Path(path))

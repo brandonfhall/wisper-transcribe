@@ -73,9 +73,9 @@ def _write_transcript(tmp_path: Path, diar: dict | None = _SAMPLE_DIAR) -> Path:
 
 def _tid(md: Path) -> int:
     """The database id of a registered ``.md`` in the output root."""
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
-    loc = transcript_store.locate_path(md)
+    loc = transcript_locations.locate_path(md)
     assert loc is not None, md
     return loc.id
 
@@ -128,7 +128,7 @@ def test_sidecar_written_after_job_completes(tmp_path: Path):
 
 
 def test_sidecar_audio_outside_transcript_folder_is_not_tracked(tmp_path: Path, monkeypatch):
-    from wisper_transcribe.transcript_store import read_sidecar, write_sidecar
+    from wisper_transcribe.transcript_sidecar import read_sidecar, write_sidecar
 
     out = tmp_path / "out"
     out.mkdir()

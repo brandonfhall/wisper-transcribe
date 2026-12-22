@@ -101,16 +101,16 @@ async def start_transcribe(
     # campaign, a taken folder, or an absent output root refuses without
     # leaving a temp file. The path is resolved internally, never from the form.
     if campaign_id is not None:
-        from wisper_transcribe import campaign_folders
+        from wisper_transcribe import campaign_folders, campaign_paths
         try:
             out_path = campaign_folders.ensure_folder(campaign_id)
-        except campaign_folders.FolderPendingError:
+        except campaign_paths.FolderPendingError:
             return error_redirect("/transcribe", "rename_pending")
-        except campaign_folders.FolderMissingError:
+        except campaign_paths.FolderMissingError:
             return error_redirect("/transcribe", "folder_missing")
-        except campaign_folders.FolderTakenError:
+        except campaign_paths.FolderTakenError:
             return error_redirect("/transcribe", "folder_taken")
-        except campaign_folders.RootUnavailableError:
+        except campaign_paths.RootUnavailableError:
             return error_redirect("/transcribe", "campaign_root_unavailable")
         except FileNotFoundError:
             return error_redirect("/transcribe", "output_unavailable")
@@ -223,8 +223,8 @@ def _upload_stem(filename: Optional[str]) -> str:
     trimmed, loses a leading dot, gets ``_`` appended when Windows treats it
     as a device name, and is cut to the new-name limit.
     """
-    from wisper_transcribe.transcript_store import nfc
-    from wisper_transcribe.campaign_folders import is_reserved
+    from wisper_transcribe.atomic_files import nfc
+    from wisper_transcribe.campaign_paths import is_reserved
 
     last = re.split(r"[\\/]", filename or "upload")[-1]
     name = nfc(Path(last).stem or "upload").strip().lstrip(".")
@@ -251,7 +251,7 @@ def _queued_clash(stem: str, queued: set[str], directory: Path) -> bool:
     """Whether a queued job will write ``stem`` in ``directory`` (casefolded
     where that filesystem ignores case, as ``next_free_stem`` does)."""
     from wisper_transcribe import file_registry
-    from wisper_transcribe.transcript_store import nfc
+    from wisper_transcribe.atomic_files import nfc
 
     fold = file_registry._fold(directory)
     key = file_registry._key(nfc(stem), fold)
@@ -270,10 +270,14 @@ def _name_clashes(filename: Optional[str], campaign_slug: Optional[str] = None) 
     their modified times.
     """
     from wisper_transcribe import db
-    from wisper_transcribe.campaign_folders import _fold, holds_only_wisper, journal_name
+    from wisper_transcribe.campaign_paths import _fold, holds_only_wisper, journal_name
     from wisper_transcribe.config import get_output_root
-    from wisper_transcribe.transcript_store import (
-        _same_file, expected_dir, find_by_stem, locate_path, safe_path,
+    from wisper_transcribe.transcript_moves import _same_file
+    from wisper_transcribe.transcript_locations import (
+        expected_dir,
+        find_by_stem,
+        locate_path,
+        safe_path,
     )
 
     stem = _upload_stem(filename)
@@ -346,7 +350,7 @@ async def name_check(filename: str = "", campaign: str = "") -> Response:
     clashes = found["clashes"]
     campaign_name = None
     if "md" in clashes or "missing" in clashes:
-        from wisper_transcribe.campaign_manager import get_campaign_for_transcript
+        from wisper_transcribe.transcript_locations import get_campaign_for_transcript
         loc = found["loc"]
         slug = get_campaign_for_transcript(loc.id) if loc is not None else None
         named = load_campaigns().get(slug) if slug else None
@@ -434,9 +438,9 @@ def _with_transcript_id(job):
     ``output_path`` so the page's completion links use it. Never mutates the job
     for jobs without an output."""
     if job.transcript_id is None and job.output_path:
-        from wisper_transcribe import transcript_store
+        from wisper_transcribe import transcript_locations
 
-        loc = transcript_store.locate_path(Path(job.output_path))
+        loc = transcript_locations.locate_path(Path(job.output_path))
         if loc is not None:
             job.transcript_id = loc.id
     return job
@@ -490,9 +494,9 @@ async def job_stream(request: Request, job_id: str, after: int = 0) -> Streaming
             if job.status in (COMPLETED, FAILED):
                 transcript_id = job.transcript_id
                 if transcript_id is None and job.output_path:
-                    from wisper_transcribe import transcript_store
+                    from wisper_transcribe import transcript_locations
 
-                    loc = transcript_store.locate_path(Path(job.output_path))
+                    loc = transcript_locations.locate_path(Path(job.output_path))
                     transcript_id = loc.id if loc is not None else None
                 final = json.dumps({
                     "type": "done",
@@ -679,9 +683,9 @@ async def enroll_submit(request: Request, job_id: str) -> Response:
     transcript_name = Path(job.output_path).stem
     # A completed job's transcript is registered, so its row id resolves the
     # redirect. Without one, the job page still shows the result.
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
-    loc = transcript_store.locate_path(Path(job.output_path))
+    loc = transcript_locations.locate_path(Path(job.output_path))
     if loc is None:
         return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
     url = f"/transcripts/{loc.id}"

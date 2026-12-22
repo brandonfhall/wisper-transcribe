@@ -51,12 +51,12 @@ OVERLAP_FRACTION = 0.2
 
 def _resolve_transcript(ref: str):
     """The Located for a transcript id (all digits) or a stem, or exit."""
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
     if ref.isdigit():
-        loc = transcript_store.locate(int(ref))
+        loc = transcript_locations.locate(int(ref))
     else:
-        found = transcript_store.find_by_stem(ref)
+        found = transcript_locations.find_by_stem(ref)
         loc = found[0] if found else None
     if loc is None:
         sys.exit(f"No transcript matches {ref!r} (run inside the data dir, or pass an id)")
@@ -306,11 +306,11 @@ def _name_accuracy(windows: list[tuple[float, float]],
 
 
 def cmd_run(args) -> None:
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_sidecar, transcript_store
     from wisper_transcribe.config import get_device
 
     loc = _resolve_transcript(args.transcript)
-    sidecar = transcript_store.read_sidecar(loc.md)
+    sidecar = transcript_sidecar.read_sidecar(loc.md)
     if not sidecar or not sidecar.get("diarization_segments"):
         sys.exit(f"{loc.stem}: no diarization sidecar (nothing to replay)")
     segments = [

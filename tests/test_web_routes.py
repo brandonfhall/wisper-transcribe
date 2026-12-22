@@ -56,9 +56,9 @@ def _reg(path, text: str = "", **kwargs) -> Path:
 
 def _tid(md: Path) -> int:
     """The database id of a registered transcript ``.md``."""
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
-    loc = transcript_store.locate_path(md)
+    loc = transcript_locations.locate_path(md)
     assert loc is not None, md
     return loc.id
 
@@ -545,7 +545,7 @@ def test_pending_recordings_excludes_non_completed_statuses(tmp_path, monkeypatc
 
     from wisper_transcribe import recording_manager as rm
     from wisper_transcribe.path_utils import get_output_dir
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_locations
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     for status in ("recording", "failed", "degraded"):
@@ -554,7 +554,7 @@ def test_pending_recordings_excludes_non_completed_statuses(tmp_path, monkeypatc
         save_recording(rec, tmp_path)
     transcribed = _seed_completed_recording(tmp_path, name="rec-transcribed")
     md = _reg(get_output_dir() / f"{transcribed.id}.md", "x")
-    rm.link_transcript(transcribed.id, ts.locate_path(md).id, tmp_path)
+    rm.link_transcript(transcribed.id, transcript_locations.locate_path(md).id, tmp_path)
     busy = _seed_completed_recording(tmp_path, name="rec-transcribing")
     from ._seed import seed_job
     seed_job("22222222-2222-4222-8222-222222222222", status="running",
@@ -2347,7 +2347,7 @@ def test_campaign_remove_transcript_rejects_non_integer_id(client, tmp_path, mon
 def test_campaign_remove_transcript_moves_it_to_the_root(client, tmp_path, monkeypatch):
     """Removing a session from a campaign moves its files to the root (keep both on a clash)."""
     from ._moves import claimed_campaign, placed_session
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_locations
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     cid, slug, folder = claimed_campaign("Test Game")
@@ -2358,13 +2358,13 @@ def test_campaign_remove_transcript_moves_it_to_the_root(client, tmp_path, monke
     assert resp.status_code == 303
     assert resp.headers["location"] == f"/campaigns/{slug}"
     assert (tmp_path / "S.md").exists()
-    assert ts.locate(tid).campaign_id is None
+    assert transcript_locations.locate(tid).campaign_id is None
 
 
 def test_campaign_remove_transcript_locked_maps_to_a_fixed_code(client, tmp_path, monkeypatch):
     """A locked .md refuses the remove with ?error=locked and leaves the row in place."""
     from ._moves import claimed_campaign, placed_session, lock_os_replace
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_locations
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     cid, slug, folder = claimed_campaign("Test Game")
@@ -2375,7 +2375,7 @@ def test_campaign_remove_transcript_locked_maps_to_a_fixed_code(client, tmp_path
                        data={"transcript_id": str(tid)}, follow_redirects=False)
     assert resp.status_code == 303
     assert resp.headers["location"] == f"/campaigns/{slug}?error=locked"
-    assert ts.locate(tid).campaign_id == cid  # unchanged
+    assert transcript_locations.locate(tid).campaign_id == cid  # unchanged
 
     page = client.get(resp.headers["location"]).text
     assert 'data-testid="move-error"' in page
@@ -2604,7 +2604,7 @@ def test_campaign_page_shows_stale_banner(client, tmp_path, monkeypatch):
 
 
 def test_campaign_journal_download_adds_journaled_sessions(client, tmp_path, monkeypatch):
-    from wisper_transcribe.journal import parse_journal
+    from wisper_transcribe.journal_files import parse_journal
 
     _journaled_game(tmp_path, monkeypatch)
     resp = client.get("/campaigns/my-game/journal/download")
@@ -3125,7 +3125,8 @@ def test_assign_campaign_moves_transcript(client, tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     md = _reg(tmp_path / "session01.md", "---\ntitle: Session 01\n---\n")
     tid = _tid(md)
-    from wisper_transcribe.campaign_manager import create_campaign, get_campaign_for_transcript
+    from wisper_transcribe.campaign_manager import create_campaign
+    from wisper_transcribe.transcript_locations import get_campaign_for_transcript
     create_campaign("Test Game", data_dir=tmp_path)
 
     resp = client.post(
@@ -3142,7 +3143,8 @@ def test_assign_campaign_unlinks_when_empty(client, tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     md = _reg(tmp_path / "session01.md", "---\ntitle: Session 01\n---\n")
     tid = _tid(md)
-    from wisper_transcribe.campaign_manager import create_campaign, get_campaign_for_transcript
+    from wisper_transcribe.campaign_manager import create_campaign
+    from wisper_transcribe.transcript_locations import get_campaign_for_transcript
     create_campaign("Test Game", data_dir=tmp_path)
     _seed.move_to_campaign("session01", "test-game", data_dir=tmp_path)
 
@@ -3206,7 +3208,7 @@ def test_assign_campaign_keep_both_resolves_the_clash(client, tmp_path, monkeypa
 
 def test_assign_campaign_overwrite_deletes_the_target(client, tmp_path, monkeypatch):
     """POST clash=overwrite deletes the clashing session, then moves the chosen one in."""
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_locations
     from ._moves import placed_session
 
     cid, slug, folder, tid, md = _move_setup(tmp_path, monkeypatch)
@@ -3216,7 +3218,7 @@ def test_assign_campaign_overwrite_deletes_the_target(client, tmp_path, monkeypa
                        data={"campaign": slug, "clash": "overwrite"},
                        follow_redirects=False)
     assert resp.status_code == 303
-    assert ts.locate(other) is None
+    assert transcript_locations.locate(other) is None
     assert (tmp_path / folder / "S.md").exists()
 
 
@@ -3353,7 +3355,7 @@ def test_bulk_campaign_reports_counts_in_the_redirect(client, tmp_path, monkeypa
 def test_bulk_campaign_moves_the_rest_when_one_clashes(client, tmp_path, monkeypatch):
     """With one clash, bulk-campaign moves the others and counts the clash as skipped."""
     from ._moves import claimed_campaign, placed_session
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_locations
 
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
     cid, slug, folder = claimed_campaign("Game")
@@ -3366,8 +3368,8 @@ def test_bulk_campaign_moves_the_rest_when_one_clashes(client, tmp_path, monkeyp
                        follow_redirects=False)
     assert resp.status_code == 303
     assert resp.headers["location"] == "/transcripts?moved=1&skipped=1&busy=0"
-    assert ts.locate(clean).campaign_id == cid          # the clean one moved
-    assert ts.locate(mover).campaign_id is None         # the clashing one stayed put
+    assert transcript_locations.locate(clean).campaign_id == cid          # the clean one moved
+    assert transcript_locations.locate(mover).campaign_id is None         # the clashing one stayed put
 
 
 def test_clash_page_render_creates_no_directory(client, tmp_path, monkeypatch):
@@ -4049,10 +4051,10 @@ def _campaign_with(stems):
 def test_delete_transcript_removes_campaign_entry(client, tmp_path):
     from wisper_transcribe.campaign_manager import get_transcripts_for_campaign
     from wisper_transcribe.config import get_output_root
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
     slug = _campaign_with(["session01", "session02"])
-    tid = transcript_store.locate_path(get_output_root() / "session01.md").id
+    tid = transcript_locations.locate_path(get_output_root() / "session01.md").id
     client.post(f"/transcripts/{tid}/delete", follow_redirects=False)
     assert get_transcripts_for_campaign(slug) == ["session02"]
 
@@ -4060,13 +4062,13 @@ def test_delete_transcript_removes_campaign_entry(client, tmp_path):
 def test_bulk_delete_removes_campaign_entries(client, tmp_path):
     from wisper_transcribe.campaign_manager import get_transcripts_for_campaign
     from wisper_transcribe.config import get_output_root
-    from wisper_transcribe import transcript_store
+    from wisper_transcribe import transcript_locations
 
     slug = _campaign_with(["a", "b", "c"])
     out = get_output_root()
     client.post("/transcripts/bulk-delete",
-                data={"transcript_id": [str(transcript_store.locate_path(out / "a.md").id),
-                                        str(transcript_store.locate_path(out / "c.md").id)]},
+                data={"transcript_id": [str(transcript_locations.locate_path(out / "a.md").id),
+                                        str(transcript_locations.locate_path(out / "c.md").id)]},
                 follow_redirects=False)
     assert get_transcripts_for_campaign(slug) == ["b"]
 
@@ -4293,7 +4295,7 @@ def test_name_check_reports_a_foreign_flac(client, tmp_path, monkeypatch):
 
 def test_name_check_ignores_the_transcripts_own_flac_and_flags_a_missing_transcript(
         client, tmp_path, monkeypatch):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_reconcile, transcript_store as ts
 
     out = tmp_path / "out"
     out.mkdir()
@@ -4305,7 +4307,7 @@ def test_name_check_ignores_the_transcripts_own_flac_and_flags_a_missing_transcr
     ts.set_audio(md, flac)
     md.unlink()
     flac.unlink()
-    ts.reconcile()  # flags the transcript missing
+    transcript_reconcile.reconcile()  # flags the transcript missing
 
     data = client.get("/transcribe/name-check", params={"filename": "mine.mp4"}).json()
     assert data["missing"] is True and data["clashes"] == ["missing"] and data["exists"] is True
@@ -4313,7 +4315,7 @@ def test_name_check_ignores_the_transcripts_own_flac_and_flags_a_missing_transcr
     # With its own file back and the .md present, only the .md clashes.
     _reg(md, "x")
     flac.write_bytes(b"ours")
-    ts.reconcile()
+    transcript_reconcile.reconcile()
     ts.set_audio(md, flac)
     data = client.get("/transcribe/name-check", params={"filename": "mine.mp4"}).json()
     assert data["clashes"] == ["md"]
@@ -4547,12 +4549,12 @@ def test_campaign_page_offers_relink_and_relink_route(client, tmp_path, monkeypa
     out = tmp_path / "out"
     out.mkdir()
     monkeypatch.setenv("WISPER_OUTPUT_DIR", str(out))
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import atomic_files, transcript_locations, transcript_reconcile
     from wisper_transcribe.campaign_manager import (
         create_campaign, get_transcripts_for_campaign,
     )
 
-    monkeypatch.setattr(ts, "_is_case_insensitive", lambda d: False)
+    monkeypatch.setattr(atomic_files, "is_case_insensitive", lambda d: False)
     create_campaign("Game")
     md = _reg(out / "s01.md", "x", encoding="utf-8")
     old_id = _tid(md)
@@ -4561,8 +4563,8 @@ def test_campaign_page_offers_relink_and_relink_route(client, tmp_path, monkeypa
     import os
     os.utime(out / "Session 01 renamed.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     # Reconcile registers the renamed file so the relink form has a candidate.
-    ts.reconcile(out)
-    new_id = ts.locate_path(out / "Session 01 renamed.md").id
+    transcript_reconcile.reconcile(out)
+    new_id = transcript_locations.locate_path(out / "Session 01 renamed.md").id
 
     resp = client.get("/campaigns/game")
     assert "MISSING" in resp.text
@@ -4614,10 +4616,10 @@ def test_transcripts_page_has_bulk_actions_wired_to_routes(client, tmp_path, mon
 
 
 def _kept_owner():
-    from wisper_transcribe import file_registry, transcript_store as ts
+    from wisper_transcribe import file_registry, transcript_locations
     from wisper_transcribe.config import get_output_root
 
-    loc = ts.locate_path(get_output_root() / "kept.md")
+    loc = transcript_locations.locate_path(get_output_root() / "kept.md")
     return file_registry.Owner("transcript", loc.id)
 
 
@@ -4713,10 +4715,11 @@ def test_forget_refuses_a_file_that_is_on_disk_or_not_a_number(client):
 
 
 def test_missing_transcript_is_listed_and_relinked_with_its_files(client):
+    from wisper_transcribe import transcript_locations
     import os
 
     out, ts, fr = _attention_setup()
-    old_id = ts.locate_path(out / "kept.md").id
+    old_id = transcript_locations.locate_path(out / "kept.md").id
     _reg(out / "kept.summary.md", "mine", encoding="utf-8")
     (out / "kept_diar.json").write_text("{}", encoding="utf-8")
     fr.sync(out)
@@ -4727,7 +4730,7 @@ def test_missing_transcript_is_listed_and_relinked_with_its_files(client):
     assert 'data-testid="missing-transcript"' in page.text
     assert 'data-testid="relink-form"' in page.text
     assert "Its summary, speaker clips, and audio are deleted too." in page.text
-    new_id = ts.locate_path(out / "renamed.md").id
+    new_id = transcript_locations.locate_path(out / "renamed.md").id
 
     resp = client.post("/transcripts/relink", data={"old_id": str(old_id), "new_id": str(new_id)},
                        follow_redirects=False)
@@ -4738,17 +4741,18 @@ def test_missing_transcript_is_listed_and_relinked_with_its_files(client):
 
 
 def test_relink_route_reports_a_kept_name_and_a_failure(client):
+    from wisper_transcribe import transcript_locations
     import os
 
     out, ts, fr = _attention_setup()
-    old_id = ts.locate_path(out / "kept.md").id
+    old_id = transcript_locations.locate_path(out / "kept.md").id
     _reg(out / "kept.summary.md", "mine", encoding="utf-8")
     fr.sync(out)
     (out / "kept.md").rename(out / "renamed.md")
     os.utime(out / "renamed.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     _reg(out / "renamed.summary.md", "theirs", encoding="utf-8")
     client.get("/transcripts")
-    new_id = ts.locate_path(out / "renamed.md").id
+    new_id = transcript_locations.locate_path(out / "renamed.md").id
 
     resp = client.post("/transcripts/relink", data={"old_id": str(old_id), "new_id": str(new_id)},
                        follow_redirects=False)
@@ -4761,11 +4765,12 @@ def test_relink_route_reports_a_kept_name_and_a_failure(client):
 
 
 def test_campaign_relink_route_reports_a_kept_name(client):
+    from wisper_transcribe import transcript_locations
     import os
     from wisper_transcribe.campaign_manager import create_campaign
 
     out, ts, fr = _attention_setup()
-    old_id = ts.locate_path(out / "kept.md").id
+    old_id = transcript_locations.locate_path(out / "kept.md").id
     create_campaign("Game")
     _seed.move_to_campaign("kept", "game")
     _reg(out / "kept.summary.md", "mine", encoding="utf-8")
@@ -4774,7 +4779,7 @@ def test_campaign_relink_route_reports_a_kept_name(client):
     os.utime(out / "renamed.md", ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
     _reg(out / "renamed.summary.md", "theirs", encoding="utf-8")
     client.get("/campaigns/game")
-    new_id = ts.locate_path(out / "renamed.md").id
+    new_id = transcript_locations.locate_path(out / "renamed.md").id
 
     resp = client.post("/campaigns/game/transcripts/relink",
                        data={"old_id": str(old_id), "new_id": str(new_id)}, follow_redirects=False)
@@ -4921,7 +4926,7 @@ def test_startup_on_a_new_database_reports_no_upgrade(caplog):
 
 
 def _campaign_with_session():
-    from wisper_transcribe import file_registry, transcript_store as ts
+    from wisper_transcribe import file_registry, transcript_moves
     from wisper_transcribe.campaign_manager import create_campaign
     from wisper_transcribe import campaign_folders
     from wisper_transcribe.path_utils import get_output_dir
@@ -4930,7 +4935,7 @@ def _campaign_with_session():
     campaign_folders.ensure_folder(create_campaign("Game").id)
     _reg(out / "s01.md", "x", encoding="utf-8")
     _seed.move_to_campaign("s01", "game")
-    assert ts.move_files_home(_seed.transcript_id("s01")).status == "moved"
+    assert transcript_moves.move_files_home(_seed.transcript_id("s01")).status == "moved"
     (out / "Game" / "s01.summary.md").write_text("sum", encoding="utf-8")
     journal = out / "Game" / "Game Journal.md"
     journal.write_text("journal", encoding="utf-8")
@@ -5173,11 +5178,11 @@ def _playback_setup(tmp_path, monkeypatch, body=_TIMED_MD):
 
 def _recording_for(tmp_path, md):
     from ._seed import seed_recording
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_locations
     from wisper_transcribe.recording_manager import link_transcript
 
     rec = seed_recording(tmp_path)
-    link_transcript(rec.id, ts.locate_path(md).id, tmp_path)
+    link_transcript(rec.id, transcript_locations.locate_path(md).id, tmp_path)
     return rec
 
 
@@ -5593,7 +5598,7 @@ def test_campaign_page_shows_a_folder_session_as_present_and_summarized(client):
 
 
 def test_use_this_folder_claims_and_the_next_reconcile_registers_its_files(client):
-    from wisper_transcribe import campaign_folders, transcript_store
+    from wisper_transcribe import campaign_folders, transcript_locations
     from wisper_transcribe.campaign_manager import create_campaign
     from wisper_transcribe.config import get_output_root
 
@@ -5609,7 +5614,7 @@ def test_use_this_folder_claims_and_the_next_reconcile_registers_its_files(clien
     assert campaign_folders.is_claimed(cid)
 
     client.get("/transcripts")   # a page load reconciles and registers notes.md
-    assert transcript_store.find_by_stem("notes", campaign_id=cid)
+    assert transcript_locations.find_by_stem("notes", campaign_id=cid)
 
 
 def test_use_this_folder_refuses_a_non_integer_id_and_an_unclaimed_state(client):

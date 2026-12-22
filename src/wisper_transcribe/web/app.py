@@ -114,8 +114,8 @@ def _report_upgrade(before: int) -> None:
                 f"; previous copy in {backup}" if backup else "")
     if before < 11 <= db.LATEST_VERSION:
         try:
-            from wisper_transcribe import transcript_store
-            if transcript_store.needs_attention().misplaced:
+            from wisper_transcribe import transcript_attention
+            if transcript_attention.needs_attention().misplaced:
                 log.warning("Run `wisper storage trim --apply` (with the server stopped) "
                             "to move existing sessions into their campaign folders.")
         except Exception:
@@ -237,8 +237,8 @@ def create_app() -> FastAPI:
         # Finish a campaign folder rename that a crash or a locked folder left
         # pending, before reconcile scans the folders.
         try:
-            from wisper_transcribe import campaign_folders
-            campaign_folders.finish_pending_renames()
+            from wisper_transcribe import campaign_rename
+            campaign_rename.finish_pending_renames()
         except Exception:
             import logging
             logging.getLogger(__name__).warning(
@@ -247,9 +247,9 @@ def create_app() -> FastAPI:
         # Register transcripts added while the server was down, flag deleted
         # ones, match renames, and sweep crash leftover temp files.
         try:
-            from wisper_transcribe import transcript_store
-            transcript_store.reconcile(sweep=True)
-            attention = transcript_store.needs_attention()
+            from wisper_transcribe import transcript_attention, transcript_reconcile
+            transcript_reconcile.reconcile(sweep=True)
+            attention = transcript_attention.needs_attention()
             if attention.total:
                 import logging
                 logging.getLogger(__name__).warning(

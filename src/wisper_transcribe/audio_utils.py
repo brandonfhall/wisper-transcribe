@@ -220,7 +220,7 @@ def encode_listen_flac(src: Path, dst: Path, audio_filter: str) -> None:
 def _encode_flac(src: Path, dst: Path, extra: list[str]) -> None:
     import os
 
-    from wisper_transcribe.transcript_store import TEMP_PREFIX
+    from wisper_transcribe.atomic_files import TEMP_PREFIX
 
     src, dst = Path(src), Path(dst)
     tmp = dst.with_name(TEMP_PREFIX + dst.name)

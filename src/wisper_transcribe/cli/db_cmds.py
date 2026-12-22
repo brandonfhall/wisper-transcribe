@@ -93,7 +93,7 @@ def db_reindex():
     running server's index is rebuilt too (it shares the database).
     """
     from .. import search_index
-    from ..transcript_store import reconcile
+    from ..transcript_reconcile import reconcile
 
     reconcile()
 

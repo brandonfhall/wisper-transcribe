@@ -13,9 +13,7 @@ from wisper_transcribe.campaign_manager import (
     bind_discord_id,
     create_campaign,
     delete_campaign,
-    get_campaign_for_transcript,
     get_campaign_profile_keys,
-    get_campaigns_dir,
     get_transcripts_for_campaign,
     load_campaigns,
     lookup_profile_by_discord_id,
@@ -23,6 +21,8 @@ from wisper_transcribe.campaign_manager import (
     reorder_campaign_transcript,
     set_campaign_transcript_order,
 )
+from wisper_transcribe.transcript_locations import get_campaign_for_transcript
+from wisper_transcribe.journal_files import get_campaigns_dir
 from wisper_transcribe import db
 from wisper_transcribe.models import Campaign, CampaignMember
 
@@ -38,7 +38,7 @@ def _move(stem, slug, data_dir=None):
     """Seed/attach a session named ``stem`` to ``slug``; returns its id.
 
     A direct seed (no files move), so the session reads misplaced; use
-    ``transcript_store.move_transcript`` where the file move matters.
+    ``transcript_moves.move_transcript`` where the file move matters.
     """
     from ._seed import seed_transcript
 
@@ -191,7 +191,7 @@ def test_delete_campaign_everything_keeps_a_folder_holding_a_user_file():
 
 
 def test_delete_campaign_keep_the_files_leaves_the_journal_untracked():
-    from wisper_transcribe import file_registry, transcript_store as ts
+    from wisper_transcribe import file_registry, transcript_attention
 
     out, journal = _campaign_with_two_sessions()
     delete_campaign("game")
@@ -199,7 +199,7 @@ def test_delete_campaign_keep_the_files_leaves_the_journal_untracked():
     assert (out / "s01.md").exists() and (out / "s02.summary.md").exists() and journal.exists()
     assert get_campaign_for_transcript(_tid("s01")) is None
     assert file_registry.sync(out).unclaimed == []  # the deleted campaign claims nothing
-    assert ts.needs_attention(out).unclaimed == []
+    assert transcript_attention.needs_attention(out).unclaimed == []
     with db.connection() as conn:
         assert conn.execute("SELECT count(*) FROM files WHERE kind = 'journal'").fetchone()[0] == 0
 
@@ -230,7 +230,7 @@ def test_delete_campaign_everything_raises_keyerror_before_deleting(tmp_path):
 
 def _campaign_with_files_in_its_folder():
     """A campaign whose two sessions' files are inside its claimed folder."""
-    from wisper_transcribe import file_registry, transcript_store as ts
+    from wisper_transcribe import file_registry, transcript_moves, transcript_store as ts
     from wisper_transcribe import campaign_folders
     from wisper_transcribe.path_utils import get_output_dir
 
@@ -242,7 +242,7 @@ def _campaign_with_files_in_its_folder():
         (out / f"{stem}.summary.md").write_text("sum", encoding="utf-8")
         _move(stem, "game")
     for stem in ("s01", "s02"):
-        ts.move_files_home(_tid(stem))
+        transcript_moves.move_files_home(_tid(stem))
     journal = out / "Game" / "Game Journal.md"
     journal.write_text("journal", encoding="utf-8")
     file_registry.sync(out)
@@ -261,11 +261,11 @@ def test_delete_campaign_keep_files_clashes_into_a_suffixed_name():
 
 
 def test_delete_campaign_keep_files_with_a_missing_session_deletes_the_campaign():
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_reconcile
 
     out, _ = _campaign_with_files_in_its_folder()
     (out / "Game" / "s02.md").unlink()
-    ts.reconcile(out)  # flags s02 missing: its move is database-only
+    transcript_reconcile.reconcile(out)  # flags s02 missing: its move is database-only
 
     assert delete_campaign("game").status == "deleted"
 
@@ -440,55 +440,55 @@ def test_validate_campaign_slug_rejects_invalid(slug):
 
 def test_move_transcript_assigns_campaign(tmp_path):
     from ._seed import seed_transcript
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     tid = seed_transcript("session01", data_dir=tmp_path)  # missing: a database-only move
-    assert ts.move_transcript(tid, "alpha", data_dir=tmp_path).status == "moved"
+    assert transcript_moves.move_transcript(tid, "alpha", data_dir=tmp_path).status == "moved"
     assert "session01" in get_transcripts_for_campaign("alpha", data_dir=tmp_path)
 
 
 def test_move_transcript_noop_when_already_there(tmp_path):
     from ._seed import seed_transcript
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     tid = seed_transcript("session01", campaign="alpha", data_dir=tmp_path)
-    assert ts.move_transcript(tid, "alpha", data_dir=tmp_path).status == "unchanged"
+    assert transcript_moves.move_transcript(tid, "alpha", data_dir=tmp_path).status == "unchanged"
 
 
 def test_move_transcript_changes_campaign(tmp_path):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     create_campaign("Beta", data_dir=tmp_path)
     tid = _move("session01", "alpha", data_dir=tmp_path)
-    assert ts.move_transcript(tid, "beta", data_dir=tmp_path).status == "moved"
+    assert transcript_moves.move_transcript(tid, "beta", data_dir=tmp_path).status == "moved"
     assert "session01" not in get_transcripts_for_campaign("alpha", data_dir=tmp_path)
     assert "session01" in get_transcripts_for_campaign("beta", data_dir=tmp_path)
 
 
 def test_move_transcript_unknown_campaign_is_invalid(tmp_path):
     from ._seed import seed_transcript
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     tid = seed_transcript("session01", data_dir=tmp_path)
-    assert ts.move_transcript(tid, "no-such-slug", data_dir=tmp_path).status == "invalid"
+    assert transcript_moves.move_transcript(tid, "no-such-slug", data_dir=tmp_path).status == "invalid"
 
 
 def test_move_transcript_to_root(tmp_path):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     tid = _move("session01", "alpha", data_dir=tmp_path)
-    assert ts.move_transcript(tid, None, data_dir=tmp_path).status == "moved"
+    assert transcript_moves.move_transcript(tid, None, data_dir=tmp_path).status == "moved"
     assert "session01" not in get_transcripts_for_campaign("alpha", data_dir=tmp_path)
 
 
 def test_move_transcript_unknown_id_is_invalid(tmp_path):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
-    assert ts.move_transcript(999999, None, data_dir=tmp_path).status == "invalid"
+    assert transcript_moves.move_transcript(999999, None, data_dir=tmp_path).status == "invalid"
 
 
 def test_get_campaign_for_transcript_returns_slug(tmp_path):
@@ -723,12 +723,12 @@ def test_schema_rejects_discord_id_with_non_digits(tmp_path):
 
 
 def test_a_transcript_has_one_campaign_and_a_move_replaces_it(tmp_path):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     create_campaign("Beta", data_dir=tmp_path)
     tid = _move("s01", "alpha", data_dir=tmp_path)
-    assert ts.move_transcript(tid, "beta", data_dir=tmp_path).status == "moved"
+    assert transcript_moves.move_transcript(tid, "beta", data_dir=tmp_path).status == "moved"
     assert get_campaign_for_transcript(tid, data_dir=tmp_path) == "beta"
     assert get_transcripts_for_campaign("alpha", data_dir=tmp_path) == []
     with db.connection(tmp_path) as conn:
@@ -932,7 +932,7 @@ def test_load_campaigns_lists_transcript_ids_in_order(tmp_path):
 
 
 def test_move_by_id_is_unambiguous_when_a_stem_is_shared(tmp_path):
-    from wisper_transcribe import transcript_store as ts
+    from wisper_transcribe import transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     _move("s1", "alpha", data_dir=tmp_path)
@@ -943,7 +943,7 @@ def test_move_by_id_is_unambiguous_when_a_stem_is_shared(tmp_path):
         root_tid = conn.execute(
             "SELECT id FROM transcripts WHERE campaign_id IS NULL").fetchone()[0]
 
-    assert ts.move_transcript(root_tid, "beta", data_dir=tmp_path).status == "moved"
+    assert transcript_moves.move_transcript(root_tid, "beta", data_dir=tmp_path).status == "moved"
 
     with db.connection(tmp_path) as conn:
         bid = conn.execute("SELECT id FROM campaigns WHERE slug='beta'").fetchone()[0]
@@ -952,7 +952,7 @@ def test_move_by_id_is_unambiguous_when_a_stem_is_shared(tmp_path):
 
 
 def test_assigning_a_session_to_a_campaign_that_has_its_name_is_refused(tmp_path):
-    from wisper_transcribe import campaign_manager as cm
+    from wisper_transcribe import campaign_manager as cm, transcript_moves
 
     create_campaign("Alpha", data_dir=tmp_path)
     create_campaign("Beta", data_dir=tmp_path)
@@ -965,7 +965,7 @@ def test_assigning_a_session_to_a_campaign_that_has_its_name_is_refused(tmp_path
     with pytest.raises(ValueError, match="already there"):
         with db.transaction(tmp_path) as conn:
             tid = conn.execute("SELECT id FROM transcripts WHERE campaign_id IS NULL").fetchone()[0]
-            cm._assign(conn, tid, cm._campaign_id(conn, "beta"), 5)
+            transcript_moves._assign(conn, tid, cm._campaign_id(conn, "beta"), 5)
 
 
 def test_delete_campaign_keep_files_keeps_the_campaign_when_a_name_is_taken_in_the_root(tmp_path):
@@ -1125,7 +1125,7 @@ def test_delete_campaign_keep_files_removes_an_empty_folder_so_the_name_can_be_r
 
 def test_delete_everything_after_reclaiming_a_kept_journal_removes_it_and_the_folder(tmp_path):
     from wisper_transcribe import file_registry, journal
-    from wisper_transcribe.transcript_store import atomic_write_text
+    from wisper_transcribe.atomic_files import atomic_write_text
 
     out = tmp_path / "out"
     out.mkdir()
