@@ -377,7 +377,9 @@ async def campaign_folder_set(
     except KeyError:
         return error_redirect("/campaigns", "not_found")
     if outcome.status == "moved":
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?folder=moved", status_code=303)
+        left = f"&left={len(outcome.kept)}" if outcome.kept else ""
+        return RedirectResponse(url=f"/campaigns/{campaign.slug}?folder=moved{left}",
+                                status_code=303)
     if outcome.status == "unchanged":
         return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
     return error_redirect(back, outcome.status)

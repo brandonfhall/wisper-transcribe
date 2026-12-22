@@ -321,6 +321,7 @@ def apply_renames(
     if segments:
         intervals = _segment_intervals(segments)
         blocks = parse_transcript_blocks(content)
+        shown = {block["speaker"] for block in blocks if block["has_speaker"]}
         updated_speakers: dict[int, str] = {}
         for block in blocks:
             if not block["has_speaker"]:
@@ -340,6 +341,10 @@ def apply_renames(
                 pool = [iv for iv in intervals if iv[2] in candidates] if candidates else intervals
                 raw_label, _confident = _attribute_block_to_label(t, pool)
             if raw_label is None or raw_label not in valid:
+                continue
+            if not candidates and current_names.get(raw_label) in shown:
+                # A name no label has, while the label's own name is still used
+                # on other lines: this line was corrected by hand.
                 continue
             new_name = valid[raw_label]
             if new_name == old_names[raw_label]:

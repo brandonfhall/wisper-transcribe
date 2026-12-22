@@ -2173,19 +2173,21 @@ def test_move_overwrite_locked_target_returns_locked_and_changes_nothing(out, mo
     assert transcript_locations.locate(other).stem == "S" and transcript_locations.locate(mover).campaign_id is None
 
 
-def test_move_overwrite_locked_mover_keeps_the_deleted_target(out, monkeypatch):
-    """When Overwrite deletes the target and the mover's own move is then
-    refused, the overwritten session stays deleted and the mover is unchanged."""
-    from ._moves import claimed_campaign, placed_session
+def test_move_overwrite_locked_mover_keeps_both_sessions(out, monkeypatch):
+    """When Overwrite can't move the new session in, the old one is put back
+    with its files, and the mover is unchanged."""
+    from ._moves import add_companion, claimed_campaign, placed_session
 
     cid, slug, folder = claimed_campaign("Game")
     other, other_md = placed_session("S", campaign=slug, directory=out / folder)
+    audio = add_companion(other, other_md, ".flac", "old audio")
     mover, md = placed_session("S")
+    md.write_text("the mover", encoding="utf-8")
 
     real_replace = os.replace
 
     def guarded(src, dst, *a, **k):
-        if Path(dst).name == "S.md" and Path(dst).parent.name == folder:
+        if Path(src) == md:  # the mover is open in another program
             raise PermissionError(32, "The process cannot access the file")
         return real_replace(src, dst)
 
@@ -2194,9 +2196,14 @@ def test_move_overwrite_locked_mover_keeps_the_deleted_target(out, monkeypatch):
 
     outcome = transcript_moves.move_transcript(mover, slug, clash="overwrite")
     assert outcome.status == "locked"
-    assert not other_md.exists()          # the overwritten session's file is gone
-    assert transcript_locations.locate(other) is None       # the overwritten session stays deleted
-    assert md.exists() and transcript_locations.locate(mover).campaign_id is None
+    assert other_md.read_text(encoding="utf-8") == "# S\n"
+    assert audio.read_text(encoding="utf-8") == "old audio"
+    loc = transcript_locations.locate(other)
+    assert (loc.stem, loc.md) == ("S", other_md)
+    assert loc.companions[("audio", "")] == audio
+    assert md.read_text(encoding="utf-8") == "the mover"
+    assert transcript_locations.locate(mover).campaign_id is None
+    assert sorted(p.name for p in (out / folder).iterdir()) == ["S.flac", "S.md"]
 
 
 def test_move_overwrite_refused_late_by_a_job_on_the_target(out, tmp_path):

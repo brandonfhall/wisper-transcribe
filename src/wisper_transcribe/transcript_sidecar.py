@@ -14,6 +14,7 @@ from .transcript_locations import SIDECAR_SUFFIX, locate_path
 from .transcript_store import (
     _make_files_dir,
     _row_for_path,
+    _same_file,
     audio_path,
     companion_home,
     set_audio,
@@ -105,8 +106,8 @@ def write_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) ->
     files follow the row), and the sidecar is registered. The ``campaign``
     key is ignored: the campaign is the transcript's own
     ``campaign_id``. ``input_path`` becomes the transcript's ``audio`` file when it lies
-    inside the ``.md``'s folder (:func:`set_audio`); any other value clears
-    it, and an audio copy replaced by a different one (re-transcribe) is
+    inside the ``.md``'s folder (:func:`set_audio`), and stays it when it already
+    is; any other value clears it, and an audio copy replaced by a different one (re-transcribe) is
     deleted. Does nothing when the ``.md`` isn't in a transcript folder.
     """
     import numpy as np
@@ -123,6 +124,7 @@ def write_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) ->
             if arr.size:
                 embeddings[str(label)] = arr
     audio: Optional[Path] = None
+    keep_audio = False
     if diar.get("input_path"):
         # The audio copy must sit in the transcript's companion folder (the
         # .md's own, or its data-dir folder under a campaign root).
@@ -133,6 +135,11 @@ def write_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) ->
             audio = Path(diar["input_path"])
         except ValueError:
             audio = None  # outside the .md's folder: not ours to track
+            registered = (loc_for_audio.companions.get(("audio", ""))
+                          if loc_for_audio is not None else None)
+            # Unless it already is this transcript's audio, left behind by a
+            # partial move: it stays, and stays registered.
+            keep_audio = registered is not None and _same_file(registered, Path(diar["input_path"]))
 
     with db.transaction(data_dir) as conn:
         tid = _row_for_path(conn, md_path, data_dir=data_dir, output_dir=output)
@@ -163,6 +170,8 @@ def write_sidecar(md_path: Path, diar: dict, data_dir: Optional[Path] = None) ->
     )
     file_registry.add_if_owned(sidecar, kind="sidecar", owner=file_registry.Owner("transcript", tid),
                                data_dir=data_dir, output_dir=output)
+    if keep_audio:
+        return
     try:
         set_audio(md_path, audio, data_dir=data_dir, output_dir=output)
     except (ValueError, sqlite3.Error, file_registry.OwnershipConflict, OSError) as exc:

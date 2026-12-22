@@ -184,8 +184,7 @@ def recap_sessions(slug: str, n: int = RECAP_DEFAULT_SESSIONS,
 def _digest_rows(conn: sqlite3.Connection, cid: int, kind: str, *,
                  data_dir: Optional[Path] = None,
                  output_dir: Optional[Path] = None) -> list[Digest]:
-    data = db._data_dir(data_dir)
-    output = Path(output_dir) if output_dir is not None else get_output_root()
+    roots = file_registry.roots(conn, data_dir=data_dir, output_dir=output_dir)
     rows = conn.execute(
         "SELECT d.id, d.campaign_id, d.kind, d.file_id, d.generated_at, d.provider, d.model, "
         "       f.root, f.rel_path, f.label "
@@ -202,10 +201,9 @@ def _digest_rows(conn: sqlite3.Connection, cid: int, kind: str, *,
             "WHERE ds.digest_id = ? ORDER BY t.position",
             (r["id"],),
         )]
-        root_dir = output if r["root"] == "output" else data
         out.append(Digest(
             id=r["id"], campaign_id=r["campaign_id"], kind=r["kind"],
-            file_id=r["file_id"], path=db.from_rel(r["rel_path"], root_dir),
+            file_id=r["file_id"], path=roots.path(r["root"], r["rel_path"]),
             label=r["label"], generated_at=r["generated_at"],
             provider=r["provider"], model=r["model"], sessions=sessions,
         ))

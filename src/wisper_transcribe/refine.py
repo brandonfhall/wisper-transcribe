@@ -14,6 +14,7 @@ from __future__ import annotations
 import difflib
 import re
 import warnings
+from pathlib import Path
 from typing import Iterable, Optional
 
 from .llm import LLMClient
@@ -459,3 +460,28 @@ def refine_transcript(md: str, *, client: LLMClient,
         suggestions = identify_unknown_speakers(new_body, profiles or {}, client)
 
     return raw_fm + new_body, applied, suggestions
+
+
+def apply_edits_to_file(transcript_path: Path, edits: list[Edit]) -> tuple[str, Optional[Path]]:
+    """Apply a refine's edits to the transcript as it is now.
+
+    The LLM pass takes minutes, so speaker names and corrections saved
+    meanwhile are kept: the substitutions go onto the current text, and the
+    ``.md.bak`` holds that text. Returns the transcript's text and the backup's
+    path (None when nothing changed and nothing was written).
+    """
+    from . import file_registry
+    from .atomic_files import atomic_write_text
+    from .transcript_locations import owner_for_path
+    from .transcript_store import backup_target, save_transcript
+
+    current = transcript_path.read_text(encoding="utf-8")
+    _, body, raw_fm = parse_transcript(current)
+    refined = raw_fm + apply_edits(body, edits)
+    if refined == current:
+        return current, None
+    backup = backup_target(transcript_path)
+    atomic_write_text(backup, current)
+    file_registry.add_if_owned(backup, kind="backup", owner=owner_for_path(transcript_path))
+    save_transcript(transcript_path, refined)
+    return refined, backup

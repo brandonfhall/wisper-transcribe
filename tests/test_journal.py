@@ -843,7 +843,7 @@ def test_edited_journal_keeps_entries_and_adopts_hash(tmp_path, out_dir):
     assert _campaign_row(tmp_path)["journal_sha256"] == hashlib.sha256(jpath.read_bytes()).hexdigest()
 
 
-def test_fold_aborts_if_journal_changed_during_llm_call(tmp_path, out_dir):
+def test_fold_gives_up_when_the_journal_changes_during_every_try(tmp_path, out_dir):
     jpath = _folded_game(tmp_path, out_dir, ("s1",))
     _seed.seed_transcript("s2", campaign="my-game", write_md=True, data_dir=tmp_path)
     _write_summary(out_dir, "s2")
@@ -854,7 +854,7 @@ def test_fold_aborts_if_journal_changed_during_llm_call(tmp_path, out_dir):
                 conn.execute("UPDATE campaigns SET journal_sha256 = ?", ("f" * 64,))
             return super().complete(system, user)
 
-    with pytest.raises(RuntimeError, match="changed while"):
+    with pytest.raises(RuntimeError, match="kept changing"):
         journal.update_journal("my-game", RacingClient(), {}, session_stem="s2", data_dir=tmp_path)
     assert journal.journaled_stems("my-game", data_dir=tmp_path) == ["s1"]
     assert not journal_files._pending_path(jpath).exists()

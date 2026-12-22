@@ -533,10 +533,10 @@ def test_changed_file_shows_reindexing_state(out):
 # so the search index follows; a new call must be reviewed here.
 _ATOMIC_WRITE_ALLOWED = {
     ("journal.py", "pending_file"),        # campaign journal
+    ("journal.py", "jpath"),
     ("campaign_digest.py", "target"),      # combined summary / recap
-    ("cli/llm_cmds.py", "backup"),         # <stem>.md.bak before refine
+    ("refine.py", "backup"),               # <stem>.md.bak before refine
     ("transcript_sidecar.py", "sidecar"),  # segments; not searchable text
-    ("web/jobs/llm.py", "backup"),
     ("web/jobs/artifacts.py", "text_path"),  # speaker excerpt .txt
     ("legacy_import.py", "path"),          # slimmed _diar.json sidecar
     ("pipeline.py", "out_path"),           # new transcript; register() indexes it
