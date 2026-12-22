@@ -4,6 +4,7 @@ Run ``python -m wisper_transcribe.tailwind`` to rebuild ``static/tailwind.min.cs
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -19,13 +20,22 @@ OUTPUT_CSS = STATIC_DIR / "tailwind.min.css"
 
 
 def build_css(input_css: Path = INPUT_CSS, output_css: Path = OUTPUT_CSS) -> subprocess.CompletedProcess[str]:
-    """Build ``output_css`` from ``input_css`` with the pinned Tailwind binary."""
-    return subprocess.run(
+    """Build ``output_css`` from ``input_css`` with the pinned Tailwind binary.
+
+    Tailwind leaves the file untouched when the CSS comes out the same, so a
+    successful build updates its modified time; the server's startup check
+    compares that with ``input_css``'s.
+    """
+    result = subprocess.run(
         [sys.executable, "-m", "pytailwindcss", "-i", str(input_css), "-o", str(output_css), "--minify"],
         env={**os.environ, "TAILWINDCSS_VERSION": TAILWIND_VERSION},
         capture_output=True,
         text=True,
     )
+    if result.returncode == 0 and output_css.exists():
+        with contextlib.suppress(OSError):  # a read-only install
+            output_css.touch()
+    return result
 
 
 def main() -> int:

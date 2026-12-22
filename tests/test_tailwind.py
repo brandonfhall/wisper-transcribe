@@ -1,4 +1,5 @@
 """Tests for the pinned Tailwind build helper."""
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,20 @@ def test_build_css_pins_version_and_paths(tmp_path, monkeypatch):
     assert cmd[cmd.index("-i") + 1] == str(src)
     assert cmd[cmd.index("-o") + 1] == str(out)
     assert kwargs["env"]["TAILWINDCSS_VERSION"] == tailwind.TAILWIND_VERSION
+
+
+def test_build_css_marks_unchanged_output_as_fresh(tmp_path):
+    src, out = tmp_path / "in.css", tmp_path / "out.css"
+    src.write_text("a", encoding="utf-8")
+    out.write_text("b", encoding="utf-8")
+    os.utime(out, (1, 1))
+    with patch("wisper_transcribe.tailwind.subprocess.run") as run:
+        run.return_value.returncode = 1
+        tailwind.build_css(src, out)
+        assert out.stat().st_mtime == 1  # a failed build stays stale
+        run.return_value.returncode = 0
+        tailwind.build_css(src, out)
+    assert out.stat().st_mtime >= src.stat().st_mtime
 
 
 def test_main_returns_build_exit_code(capsys):
