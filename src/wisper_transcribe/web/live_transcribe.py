@@ -2,10 +2,11 @@
 
 Accumulates the tick thread's PCM in a ``LiveRingBuffer`` until a VAD silence
 gap (>= SILENCE_GAP_S) or FORCE_CUT_S, transcribes the chunk with the shared
-faster-whisper model cache (safe: JOB_LIVE holds the only worker slot), labels
-each line "You" (mic) or "Other" (system) by per-track RMS, and passes the
-``LiveLine``s to a callback. With a ``LiveSpeakerLabeler`` (``live_speakers``),
-an "Other" line whose voice matches an enrolled profile shows that name.
+faster-whisper model cache (safe: JOB_LIVE holds the only worker slot), picks
+each line's input (mic or system) by per-track RMS, and passes the
+``LiveLine``s to a callback. An input is either pinned to one name or detected:
+a ``LiveSpeakerLabeler`` (``live_speakers``) matches the voice to an enrolled
+profile, and an unmatched voice shows "Other".
 
 No diarization here; it is too heavy per chunk. The post-session Transcribe
 pass is the authoritative transcript.
@@ -36,6 +37,8 @@ POLL_INTERVAL_S = 0.25       # how often the live loop checks the ring buffer
 # Most audio the ring buffer holds. It only grows past a chunk while the
 # live job waits behind another job; older audio is dropped, not queued.
 MAX_BUFFER_S = 60.0
+# Shown for a voice on a detected input that matches no enrolled profile.
+UNKNOWN_LABEL = "Other"
 
 # ---------------------------------------------------------------------------
 # Level scale -- what the Record page's gauges and noise-floor slider show
@@ -221,9 +224,8 @@ def attribute_speaker(
     """Return ``mic_label`` or ``other_label`` by RMS energy, or None if
     neither track clears ``noise_floor`` (the caller drops the segment).
 
-    ``mic_label`` defaults to "You" and becomes the profile name with
-    "This is me". Ties go to ``mic_label``: showing your own words as the
-    other party would be more misleading.
+    Ties go to ``mic_label``: showing your own words as the other party would
+    be more misleading.
     """
     mic_rms = _rms(mic_span)
     system_rms = _rms(system_span)
@@ -291,8 +293,8 @@ def commit_and_transcribe(
     compute_type: str = "auto",
     language: Optional[str] = "en",
     initial_prompt: Optional[str] = None,
-    mic_label: str = "You",
-    other_label: str = "Other",
+    mic_label: Optional[str] = "You",
+    system_label: Optional[str] = None,
     noise_floor: float = NOISE_FLOOR_RMS,
     labeler: Optional[LiveSpeakerLabeler] = None,
     hotwords: Optional[list[str]] = None,
@@ -303,8 +305,9 @@ def commit_and_transcribe(
     (whisper may split a chunk that spans an internal pause into more than
     one segment).
 
-    With a ``labeler``, a line attributed to ``other_label`` is renamed to the
-    enrolled profile its system-track voice matches, if any.
+    ``mic_label`` and ``system_label`` pin every line from that input to one
+    name. None means detect: the ``labeler`` names the line from the louder
+    track's audio, else it shows ``UNKNOWN_LABEL``.
 
     ``attribute(start_sample, end_sample, noise_floor)`` replaces track-RMS
     attribution for sources without mic/system tracks (a Discord session's
@@ -338,17 +341,18 @@ def commit_and_transcribe(
             continue
         mic_span = mic_i16[start_sample:end_sample]
         system_span = system_i16[start_sample:end_sample]
-        speaker = attribute_speaker(
-            mic_span, system_span, mic_label=mic_label, other_label=other_label,
+        source = attribute_speaker(
+            mic_span, system_span, mic_label="mic", other_label="system",
             noise_floor=noise_floor,
         )
-        if speaker is None:
+        if source is None:
             # Neither track cleared the noise floor -- Whisper hallucinated
             # text over what was actually just room tone / mic self-noise.
-            # Drop it rather than mislabeling it under mic_label.
+            # Drop it rather than putting it under someone's name.
             continue
-        if speaker == other_label and labeler is not None:
-            speaker = labeler.label(system_span) or other_label
+        span, speaker = (mic_span, mic_label) if source == "mic" else (system_span, system_label)
+        if speaker is None:
+            speaker = (labeler.label(span) if labeler is not None else None) or UNKNOWN_LABEL
         lines.append(LiveLine(
             speaker=speaker,
             text=seg.text,
@@ -371,7 +375,8 @@ def run_live_loop(
     compute_type: str = "auto",
     language: Optional[str] = "en",
     initial_prompt: Optional[str] = None,
-    mic_label: str = "You",
+    mic_label: Optional[str] = "You",
+    system_label: Optional[str] = None,
     poll_interval_s: float = POLL_INTERVAL_S,
     sleep_fn: Callable[[float], None] = time.sleep,
     get_noise_floor: Callable[[], float] = lambda: NOISE_FLOOR_RMS,
@@ -396,8 +401,8 @@ def run_live_loop(
     ``get_noise_floor`` is read every iteration so the Record page slider
     applies to the next chunk.
 
-    ``labeler`` (optional) names "Other" lines and ``attribute`` replaces
-    track attribution; see ``commit_and_transcribe``.
+    ``mic_label``, ``system_label``, ``labeler``, and ``attribute`` decide who
+    a line is shown as; see ``commit_and_transcribe``.
     """
     while not stop_event.is_set():
         mic, system, mixed, elapsed_s = ring_buffer.snapshot()
@@ -416,7 +421,7 @@ def run_live_loop(
                 chunk_start_s=chunk_start_s,
                 model_size=model_size, device=device, compute_type=compute_type,
                 language=language, initial_prompt=initial_prompt, mic_label=mic_label,
-                noise_floor=get_noise_floor(), labeler=labeler, hotwords=hotwords,
+                system_label=system_label, noise_floor=get_noise_floor(), labeler=labeler, hotwords=hotwords,
                 attribute=attribute,
             )
         except Exception:

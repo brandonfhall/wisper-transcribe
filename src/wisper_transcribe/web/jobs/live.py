@@ -48,15 +48,17 @@ def run_live_job(job: Job) -> None:
                     "# Live transcript\n\n", encoding="utf-8"
                 )
 
-        # A Discord buffer names lines by user; voice matching is for the
-        # local system track only.
+        # A Discord buffer names lines by user; voice matching is for local
+        # inputs that aren't pinned to one person.
         attribute = getattr(job.live_ring_buffer, "attribute", None)
+        mic_label = job.kwargs.get("mic_label", "You")
+        system_label = job.kwargs.get("system_label")
         labeler = None
-        if attribute is None:
+        if attribute is None and (mic_label is None or system_label is None):
             device = job.kwargs.get("device", "auto")
             labeler = build_labeler(
                 job.kwargs.get("campaign_slug"),
-                job.kwargs.get("mic_profile_key", ""),
+                job.kwargs.get("pinned_profile_keys", []),
                 get_device() if device == "auto" else device,
                 on_warning=job.append_log,
             )
@@ -69,7 +71,8 @@ def run_live_job(job: Job) -> None:
             device=job.kwargs.get("device", "auto"),
             compute_type=job.kwargs.get("compute_type", "auto"),
             language=job.kwargs.get("language", "en"),
-            mic_label=job.kwargs.get("mic_label", "You"),
+            mic_label=mic_label,
+            system_label=system_label,
             get_noise_floor=lambda: job.kwargs.get("noise_floor", NOISE_FLOOR_RMS),
             on_warning=job.append_log,
             labeler=labeler,

@@ -138,11 +138,11 @@ def test_labeler_ignores_a_nan_embedding():
 # candidate_profiles / build_labeler
 # ---------------------------------------------------------------------------
 
-def test_candidate_profiles_drops_the_mic_profile_and_stale_profiles():
+def test_candidate_profiles_drops_pinned_people_and_stale_profiles():
     seed_profile("alice", embedding=ALICE)
     seed_profile("bob", embedding=BOB)
     seed_profile("old", embedding=CAROL, embedding_space="some-older-model")
-    assert set(candidate_profiles(None, exclude_key="bob")) == {"alice"}
+    assert set(candidate_profiles(None, exclude_keys=["bob"])) == {"alice"}
 
 
 def test_candidate_profiles_scopes_to_the_campaign_roster():
@@ -157,7 +157,7 @@ def test_candidate_profiles_scopes_to_the_campaign_roster():
 
 def test_build_labeler_is_none_when_nobody_can_be_named():
     with patch.object(live_speakers, "make_embed_fn") as make:
-        assert build_labeler(None, "", "cpu") is None
+        assert build_labeler(None, [], "cpu") is None
     make.assert_not_called()  # no profiles: the model is never loaded
 
 
@@ -165,7 +165,7 @@ def test_build_labeler_is_none_and_warns_when_the_model_will_not_load():
     seed_profile("alice", embedding=ALICE)
     warnings = []
     with patch.object(live_speakers, "make_embed_fn", side_effect=RuntimeError("no token")):
-        assert build_labeler(None, "", "cpu", on_warning=warnings.append) is None
+        assert build_labeler(None, [], "cpu", on_warning=warnings.append) is None
     assert len(warnings) == 1
     assert "no token" not in warnings[0]  # generic text, never exception detail
 
@@ -177,7 +177,7 @@ def test_build_labeler_is_none_when_the_warm_up_embed_fails():
     def broken(samples):
         raise RuntimeError("bad input shape")
     with patch.object(live_speakers, "make_embed_fn", return_value=broken):
-        assert build_labeler(None, "", "cpu", on_warning=warnings.append) is None
+        assert build_labeler(None, [], "cpu", on_warning=warnings.append) is None
     assert len(warnings) == 1
 
 
@@ -185,7 +185,7 @@ def test_build_labeler_is_none_when_the_warm_up_embed_is_nan():
     seed_profile("alice", embedding=ALICE)
     with patch.object(live_speakers, "make_embed_fn",
                       return_value=lambda s: np.full(DIM, np.nan)):
-        assert build_labeler(None, "", "cpu") is None
+        assert build_labeler(None, [], "cpu") is None
 
 
 def test_labeler_warns_once_when_embedding_keeps_failing(caplog):
@@ -201,6 +201,6 @@ def test_labeler_warns_once_when_embedding_keeps_failing(caplog):
 def test_build_labeler_returns_a_labeler_over_the_candidates():
     seed_profile("alice", embedding=ALICE)
     with patch.object(live_speakers, "make_embed_fn", return_value=_embedder({1: ALICE})):
-        labeler = build_labeler(None, "", "cpu")
+        labeler = build_labeler(None, [], "cpu")
     assert labeler is not None
     assert labeler.label(_span(1)) == "Alice"

@@ -411,47 +411,45 @@
         </select>
       </div>
 
+      {# Input map: each input's device, and who its live-preview lines are shown as. #}
       <div style="padding:16px 0;border-bottom:1px solid var(--color-rule)">
-        <div class="mono-kicker" style="margin-bottom:10px">Microphone</div>
-        <select name="mic_id" required style="width:100%;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:8px 10px;border-radius:5px;font-size:13px;font-family:var(--font-sans)">
-          {% if not local_devices.microphones %}
-          <option value="" disabled selected>No microphones found</option>
+        <div class="mono-kicker" style="margin-bottom:12px">Inputs{% if speaker_profiles %} and who's on them{% endif %}</div>
+        {% for track, label, devices, default_id, chosen, default_text in [
+          ("mic", "Microphone", local_devices.microphones, local_devices.default_microphone_id, default_mic_speaker, 'Just me, shown as "You"'),
+          ("system", "System audio", local_devices.loopbacks, local_devices.default_loopback_id, default_system_speaker, none),
+        ] %}
+        <div style="border:1px solid var(--color-rule);border-radius:6px;padding:12px{% if not loop.last %};margin-bottom:10px{% endif %}">
+          <label for="{{ track }}-device" style="display:block;font-size:13px;font-weight:500;color:var(--color-paper);margin-bottom:8px">{{ label }}</label>
+          <select id="{{ track }}-device" name="{{ track }}_id" required style="width:100%;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:8px 10px;border-radius:5px;font-size:13px;font-family:var(--font-sans)">
+            {% if not devices %}
+            <option value="" disabled selected>{{ "No microphones found" if track == "mic" else "No loopback devices found" }}</option>
+            {% endif %}
+            {% for d in devices %}
+            <option value="{{ d.id }}" {% if d.id == default_id %}selected{% endif %}>{{ d.name }}</option>
+            {% endfor %}
+          </select>
+          {% if speaker_profiles %}
+          <div style="display:flex;align-items:center;gap:10px;margin-top:8px">
+            <label for="{{ track }}-speaker" style="flex-shrink:0;font-family:var(--font-mono);font-size:10.5px;color:var(--color-paper-dim)">Who's on it</label>
+            <select id="{{ track }}-speaker" name="{{ track }}_speaker" style="width:100%;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:8px 10px;border-radius:5px;font-size:13px;font-family:var(--font-sans)">
+              {% if default_text %}<option value="">{{ default_text }}</option>{% endif %}
+              <option value="detect" {% if chosen == "detect" %}selected{% endif %}>Detect voices</option>
+              <optgroup label="Always this person">
+                {% for key, profile in speaker_profiles.items() %}
+                <option value="profile:{{ key }}" {% if chosen == "profile:" ~ key %}selected{% endif %}>{{ profile.display_name }}</option>
+                {% endfor %}
+              </optgroup>
+            </select>
+          </div>
           {% endif %}
-          {% for d in local_devices.microphones %}
-          <option value="{{ d.id }}" {% if d.id == local_devices.default_microphone_id %}selected{% endif %}>{{ d.name }}</option>
-          {% endfor %}
-        </select>
-      </div>
-
-      <div style="padding:16px 0;border-bottom:1px solid var(--color-rule)">
-        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
-          <div class="mono-kicker">System audio</div>
-          <span style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint)">loopback</span>
         </div>
-        <select name="system_id" required style="width:100%;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:8px 10px;border-radius:5px;font-size:13px;font-family:var(--font-sans)">
-          {% if not local_devices.loopbacks %}
-          <option value="" disabled selected>No loopback devices found</option>
-          {% endif %}
-          {% for d in local_devices.loopbacks %}
-          <option value="{{ d.id }}" {% if d.id == local_devices.default_loopback_id %}selected{% endif %}>{{ d.name }}</option>
-          {% endfor %}
-        </select>
-      </div>
-
-      {% if speaker_profiles %}
-      <div style="padding:16px 0;border-bottom:1px solid var(--color-rule)">
-        <div class="mono-kicker" style="margin-bottom:10px">This is me (optional)</div>
-        <select name="mic_profile_key" style="width:100%;background:var(--color-ink-700);border:1px solid var(--color-rule);color:var(--color-paper);padding:8px 10px;border-radius:5px;font-size:13px;font-family:var(--font-sans)">
-          <option value="" {% if not default_mic_profile_key %}selected{% endif %}>— Label my lines "You" —</option>
-          {% for key, profile in speaker_profiles.items() %}
-          <option value="{{ key }}" {% if key == default_mic_profile_key %}selected{% endif %}>{{ profile.display_name }}</option>
-          {% endfor %}
-        </select>
-        <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint);margin-top:6px">
-          Labels the live-preview mic lines with your name instead of "You" — cosmetic only, doesn't affect the real post-session transcript.
+        {% endfor %}
+        {% if speaker_profiles %}
+        <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-paper-faint);margin-top:8px;line-height:1.6">
+          Pick a person if only they use that input. Pick Detect voices if several people share it: enrolled speakers show by name, anyone else as "Other". This only affects the live preview; Transcribe works out the speakers itself.
         </div>
+        {% endif %}
       </div>
-      {% endif %}
 
       <div style="padding:16px 0;border-bottom:1px solid var(--color-rule)">
         <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;font-size:14px;padding:10px">

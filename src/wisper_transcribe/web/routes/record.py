@@ -178,13 +178,39 @@ async def record_status(request: Request):
 # JSON API — local capture control
 # ---------------------------------------------------------------------------
 
+# What the Record page's "Who's on it" selects submit, one per input: detect
+# voices, or "profile:<key>" to pin one person. Blank is the input's default
+# ("You" for the mic, detect for system audio). The prefix keeps a profile
+# whose key is "detect" distinct.
+_DETECT = "detect"
+_PROFILE_PREFIX = "profile:"
+
+
+def _pinned_speaker(
+    choice: str, profiles: dict, default: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """Return ``(label, profile_key)`` for one input's choice.
+
+    A None label means detect. A choice naming no enrolled profile gets
+    ``default``.
+    """
+    if choice == _DETECT:
+        return None, None
+    if choice.startswith(_PROFILE_PREFIX):
+        key = choice.removeprefix(_PROFILE_PREFIX)
+        if key in profiles:
+            return profiles[key].display_name, key
+    return default, None
+
+
 def _start_live_transcription(
-    request: Request, lcm, recording, data_dir: Path, mic_profile_key: str = ""
+    request: Request, lcm, recording, data_dir: Path,
+    mic_speaker: str = "", system_speaker: str = "",
 ) -> bool:
     """Submit a JOB_LIVE job for a just-started local session and wire its sink.
 
-    ``mic_profile_key`` ("This is me") names mic-dominant lines; an unknown or
-    blank key falls back to "You".
+    ``mic_speaker`` and ``system_speaker`` say who is on each input; see
+    ``_pinned_speaker``.
 
     Best-effort: failures are logged and never fail the capture session.
 
@@ -196,13 +222,11 @@ def _start_live_transcription(
         queue_busy = queue.active_count() > 0
         cfg = load_config()
 
-        mic_label = "You"
-        if mic_profile_key:
-            from wisper_transcribe.speaker_manager import load_profiles
+        from wisper_transcribe.speaker_manager import load_profiles
 
-            profile = load_profiles().get(mic_profile_key)
-            if profile is not None:
-                mic_label = profile.display_name
+        profiles = load_profiles()
+        mic_label, mic_key = _pinned_speaker(mic_speaker, profiles, "You")
+        system_label, system_key = _pinned_speaker(system_speaker, profiles, None)
 
         live_output_path = data_dir / "recordings" / recording.id / "live_transcript.md"
         job = queue.submit_live(
@@ -213,8 +237,9 @@ def _start_live_transcription(
             compute_type=cfg.get("compute_type", "auto"),
             language=cfg.get("language", "en"),
             mic_label=mic_label,
+            system_label=system_label,
             campaign_slug=recording.campaign_slug,
-            mic_profile_key=mic_profile_key,
+            pinned_profile_keys=[k for k in (mic_key, system_key) if k is not None],
             hotwords=hotwords_for(recording.campaign_slug, config=cfg),
             name=recording.name,
         )
@@ -296,12 +321,21 @@ def _stop_live_transcription(request: Request, lcm, recording_id: str) -> None:
         )
 
 
-def _remember_mic_profile_default(mic_profile_key: str) -> None:
-    """Remember the last "This is me" choice (including blank) as the next default."""
+def _remember_input_speakers(mic_speaker: str, system_speaker: str) -> None:
+    """Remember who was on each input (including blank) as the next defaults."""
     cfg = load_config()
-    if cfg.get("default_mic_profile_key", "") != mic_profile_key:
-        cfg["default_mic_profile_key"] = mic_profile_key
-        save_config(cfg)
+    chosen = {"default_mic_speaker": mic_speaker, "default_system_speaker": system_speaker}
+    if any(cfg.get(key) != value for key, value in chosen.items()):
+        save_config({**cfg, **chosen})
+
+
+def _default_mic_speaker(cfg: dict) -> str:
+    """The remembered mic choice, else the profile an older config stored
+    under ``default_mic_profile_key``."""
+    if "default_mic_speaker" in cfg:
+        return cfg["default_mic_speaker"]
+    key = cfg.get("default_mic_profile_key", "")
+    return f"{_PROFILE_PREFIX}{key}" if key else ""
 
 
 @router.get("/api/record/devices")
@@ -455,10 +489,12 @@ async def record_start_local(request: Request):
     except RuntimeError:
         return JSONResponse({"detail": "recording already in progress"}, status_code=409)
 
-    mic_profile_key = str(body.get("mic_profile_key", ""))
-    _remember_mic_profile_default(mic_profile_key)
+    mic_speaker = str(body.get("mic_speaker", ""))
+    system_speaker = str(body.get("system_speaker", ""))
+    _remember_input_speakers(mic_speaker, system_speaker)
     queue_busy = _start_live_transcription(
-        request, lcm, recording, get_data_dir(), mic_profile_key=mic_profile_key
+        request, lcm, recording, get_data_dir(),
+        mic_speaker=mic_speaker, system_speaker=system_speaker,
     )
     payload = _recording_to_dict(recording)
     payload["live_transcript_delayed"] = queue_busy
@@ -741,7 +777,8 @@ async def record_page(request: Request) -> HTMLResponse:
             "local_devices": enumerate_devices(),
             "current_device_ids": lcm.current_device_ids() if lcm is not None else {},
             "speaker_profiles": load_profiles(data_dir),
-            "default_mic_profile_key": cfg.get("default_mic_profile_key", ""),
+            "default_mic_speaker": _default_mic_speaker(cfg),
+            "default_system_speaker": cfg.get("default_system_speaker", ""),
         },
     )
 
@@ -835,7 +872,8 @@ async def record_start_local_html(
     mic_id: Annotated[str, Form()],
     system_id: Annotated[str, Form()],
     campaign_slug: Annotated[str, Form()] = "",
-    mic_profile_key: Annotated[str, Form()] = "",
+    mic_speaker: Annotated[str, Form()] = "",
+    system_speaker: Annotated[str, Form()] = "",
     name: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
     """HTML form handler: start a local capture session and redirect back to /record."""
@@ -861,9 +899,10 @@ async def record_start_local_html(
     except RuntimeError:
         return error_redirect("/record", "already_active")
 
-    _remember_mic_profile_default(mic_profile_key.strip())
+    _remember_input_speakers(mic_speaker, system_speaker)
     queue_busy = _start_live_transcription(
-        request, lcm, recording, get_data_dir(), mic_profile_key=mic_profile_key.strip()
+        request, lcm, recording, get_data_dir(),
+        mic_speaker=mic_speaker, system_speaker=system_speaker,
     )
     if queue_busy:
         return RedirectResponse(url="/record?error=live_delayed", status_code=303)

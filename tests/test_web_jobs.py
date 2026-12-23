@@ -1824,8 +1824,8 @@ def test_submit_live_creates_pending_job_with_ring_buffer(tmp_path):
     assert job.live_output_path == str(out)
     assert job.kwargs == {
         "model_size": "tiny", "device": "cpu", "compute_type": "int8", "language": "en",
-        "mic_label": "You", "noise_floor": NOISE_FLOOR_RMS,
-        "campaign_slug": None, "mic_profile_key": "", "hotwords": [],
+        "mic_label": "You", "system_label": None, "noise_floor": NOISE_FLOOR_RMS,
+        "campaign_slug": None, "pinned_profile_keys": [], "hotwords": [],
     }
     assert job.live_lines == []
 
@@ -1956,17 +1956,43 @@ def test_set_live_noise_floor_updates_running_job_kwargs(tmp_path):
 
 
 def test_run_live_job_builds_a_speaker_labeler_from_the_session(tmp_path):
-    """The labeler gets the recording's campaign and "This is me" key, and the
+    """The labeler gets the recording's campaign and pinned people, and the
     live loop receives whatever build_labeler returned."""
     q = _make_queue()
     job = q.submit_live("rec-123", str(tmp_path / "live.md"), device="cpu",
-                        campaign_slug="test-table", mic_profile_key="alice")
+                        campaign_slug="test-table", pinned_profile_keys=["alice"])
     sentinel = object()
     with patch("wisper_transcribe.web.live_speakers.build_labeler",
                return_value=sentinel) as build, \
          patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
         q._run_job(job)
-    assert build.call_args.args == ("test-table", "alice", "cpu")
+    assert build.call_args.args == ("test-table", ["alice"], "cpu")
+    assert loop.call_args.kwargs["labeler"] is sentinel
+
+
+def test_run_live_job_skips_voice_matching_when_both_inputs_are_pinned(tmp_path):
+    q = _make_queue()
+    job = q.submit_live("rec-123", str(tmp_path / "live.md"), device="cpu",
+                        mic_label="Alice", system_label="Bob")
+    with patch("wisper_transcribe.web.live_speakers.build_labeler") as build, \
+         patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
+        q._run_job(job)
+    build.assert_not_called()  # the speaker model is never loaded
+    assert loop.call_args.kwargs["mic_label"] == "Alice"
+    assert loop.call_args.kwargs["system_label"] == "Bob"
+
+
+def test_run_live_job_builds_a_labeler_for_a_detected_mic(tmp_path):
+    q = _make_queue()
+    job = q.submit_live("rec-123", str(tmp_path / "live.md"), device="cpu",
+                        mic_label=None, system_label="Bob", pinned_profile_keys=["bob"])
+    sentinel = object()
+    with patch("wisper_transcribe.web.live_speakers.build_labeler",
+               return_value=sentinel) as build, \
+         patch("wisper_transcribe.web.live_transcribe.run_live_loop") as loop:
+        q._run_job(job)
+    assert build.call_args.args == (None, ["bob"], "cpu")
+    assert loop.call_args.kwargs["mic_label"] is None
     assert loop.call_args.kwargs["labeler"] is sentinel
 
 

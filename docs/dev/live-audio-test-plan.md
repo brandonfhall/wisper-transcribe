@@ -5,7 +5,7 @@ already covered by `pytest`; this list confirms it behaves on real hardware and
 in a real browser.
 
 Daily use already covers the basic local session (capture, live You/Other
-preview, "This is me", Transcribe hand-off), the campaign journal, combined
+preview, your name on mic lines, Transcribe hand-off), the campaign journal, combined
 summaries and recaps, recording deletes, and Stop freeing the GPU on Windows.
 What's left are the paths everyday use doesn't hit.
 
@@ -58,14 +58,18 @@ BlackHole for system audio.
       40–70. Moving the slider moves the rose marker on both gauges, and a
       reload mid-session keeps the slider where you left it.
 
-### 1c. Live speaker names on system audio
+### 1c. Live speaker names
 
-Needs at least one enrolled profile other than yours, ideally in the
-recording's campaign.
+Needs at least two enrolled profiles, ideally in the recording's campaign.
 
 - [ ] Play a call or video where an enrolled speaker talks. Within a few lines
       their system-audio lines show their name instead of "Other".
 - [ ] A voice nobody enrolled stays "Other".
+- [ ] Set the mic to **Detect voices** and have two enrolled people talk around
+      it: each one's lines show their own name, and a guest shows "Other".
+- [ ] Pin a person to each input: every line shows the pinned name for its
+      input, and the server log shows no speaker-model load.
+- [ ] The next session starts with the same **Who's on it** choices.
 - [ ] Start a session with a campaign whose roster leaves that speaker out:
       their lines stay "Other".
 - [ ] With no enrolled profiles at all, the session behaves as before and the
