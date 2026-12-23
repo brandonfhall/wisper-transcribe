@@ -47,7 +47,7 @@ class SpeakerProfile:
     name: str                         # profile key: URL slug and reference-clip filename
     display_name: str
     role: str
-    embedding: Optional["np.ndarray"]  # unit-length float32, loaded with the profile; None if never enrolled
+    embedding: Optional[np.ndarray]  # unit-length float32, loaded with the profile; None if never enrolled
     enrolled_date: str
     enrollment_source: str
     notes: str = ""

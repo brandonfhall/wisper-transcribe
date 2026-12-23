@@ -1,7 +1,6 @@
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 
 from wisper_transcribe.models import TranscriptionSegment
 
@@ -137,7 +136,6 @@ def test_process_folder_workers_2_cpu_uses_process_pool(
     mock_c.side_effect = lambda p: p
 
     from unittest.mock import MagicMock
-    from pathlib import Path
 
     expected_paths = [tmp_path / "s01.md", tmp_path / "s02.md"]
     for p in expected_paths:
@@ -197,7 +195,7 @@ def test_process_folder_workers_2_skip_not_counted_as_success(
     mock_executor.__exit__ = MagicMock(return_value=False)
     mock_executor.submit.side_effect = [mock_future]
 
-    with patch("wisper_transcribe.pipeline.ProcessPoolExecutor", return_value=mock_executor) as mock_ppe_cls:
+    with patch("wisper_transcribe.pipeline.ProcessPoolExecutor", return_value=mock_executor):
         with patch("wisper_transcribe.pipeline.as_completed", return_value=iter([mock_future])):
             successes, skipped, errors = process_folder(
                 tmp_path, output_dir=tmp_path, no_diarize=True, device="cpu", workers=2

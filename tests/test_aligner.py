@@ -1,6 +1,5 @@
 import random
 
-import pytest
 
 from wisper_transcribe.aligner import _assign_word_speakers, align
 from wisper_transcribe.models import AlignedSegment, DiarizationSegment, TranscriptionSegment, Word

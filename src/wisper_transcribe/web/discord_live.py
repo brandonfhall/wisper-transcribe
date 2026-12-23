@@ -14,7 +14,8 @@ most energy summed over the slots it covers.
 from __future__ import annotations
 
 import threading
-from typing import Callable, Optional
+from typing import Optional
+from collections.abc import Callable
 
 import numpy as np
 

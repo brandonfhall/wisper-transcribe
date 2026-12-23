@@ -6,13 +6,11 @@ import logging
 import mimetypes
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
-
-log = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
@@ -21,10 +19,10 @@ from starlette.concurrency import run_in_threadpool
 from wisper_transcribe.campaign_manager import _validate_campaign_slug, load_campaigns
 from wisper_transcribe.transcript_locations import get_campaign_for_transcript
 from wisper_transcribe.config import get_data_dir, get_output_root
-from wisper_transcribe import db as _db, file_registry
+from wisper_transcribe import db as _db, file_registry, frontmatter
 from wisper_transcribe.recording_manager import load_recordings, recording_for_transcript
 
-from . import templates
+from . import get_queue, templates
 from wisper_transcribe import (
     transcript_attention,
     transcript_locations,
@@ -32,7 +30,13 @@ from wisper_transcribe import (
     transcript_reconcile,
     transcript_store,
 )
-from wisper_transcribe.web._responses import invalid_input_response
+from wisper_transcribe.web._responses import (
+    EarlyResponse,
+    error_redirect,
+    invalid_input_response,
+)
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/transcripts")
 
@@ -131,22 +135,6 @@ def _sanitize_html(html_input: str) -> str:
     return sanitizer.get_output()
 
 
-def _parse_frontmatter(content: str) -> tuple[dict, str]:
-    """Split YAML frontmatter from markdown body.  Returns (metadata, body)."""
-    import yaml
-
-    if content.startswith("---"):
-        parts = content.split("---", 2)
-        if len(parts) >= 3:
-            try:
-                meta = yaml.safe_load(parts[1]) or {}
-                if isinstance(meta, dict):  # a note can hold plain text there
-                    return meta, parts[2].strip()
-            except Exception:
-                pass
-    return {}, content
-
-
 def _anchor_blocks(body: str) -> str:
     """Wrap each transcript block in ``<span id="b-<index>">`` so search
     results can deep-link to it. Numbered by ``searchable_blocks()``, the same
@@ -203,22 +191,35 @@ def _highlight(q: str) -> str | None:
     return pattern.pattern if pattern else None
 
 
-def _located_or_redirect(transcript_id: int) -> "transcript_locations.Located | RedirectResponse":
-    """The :class:`Located` for ``transcript_id``, or a 303 to the list page.
+def _located(transcript_id: int) -> transcript_locations.Located:
+    """The transcript's :class:`Located`; otherwise back to the list page.
 
-    A row that doesn't exist redirects; a row flagged missing is returned so
-    the caller renders its missing state (the ``.md`` is gone). A session
-    whose campaign folder is offline (an unplugged drive) redirects with
-    ``campaign_root_unavailable``: it isn't missing, just out of reach.
+    A row flagged missing is returned, so the caller can show its missing
+    state (the ``.md`` is gone). A session whose campaign folder is offline
+    (an unplugged drive) isn't missing, just out of reach.
     """
     loc = transcript_locations.locate(transcript_id)
     if loc is None:
-        return RedirectResponse(url="/transcripts?error=not_found", status_code=303)
+        raise EarlyResponse(error_redirect("/transcripts", "not_found"))
     if (loc.campaign_id is not None and not loc.md.exists()
             and loc.campaign_id in file_registry.roots().unavailable):
-        return RedirectResponse(url="/transcripts?error=campaign_root_unavailable",
-                                status_code=303)
+        raise EarlyResponse(error_redirect("/transcripts", "campaign_root_unavailable"))
     return loc
+
+
+def _present(transcript_id: int) -> transcript_locations.Located:
+    """:func:`_located`, and a 404 when the ``.md`` is gone."""
+    loc = _located(transcript_id)
+    if not loc.md.exists():
+        raise EarlyResponse(HTMLResponse(content="Transcript not found", status_code=404))
+    return loc
+
+
+def _summary_file(loc: transcript_locations.Located) -> Path:
+    path = loc.companion(".summary.md")
+    if not path.exists():
+        raise EarlyResponse(HTMLResponse(content="Summary not found", status_code=404))
+    return path
 
 
 def _form_transcript_id(value: object) -> Optional[int]:
@@ -250,7 +251,7 @@ _MOVE_ERROR_CODES = {
 }
 
 
-def _move_error_code(outcome: "transcript_moves.MoveOutcome") -> str:
+def _move_error_code(outcome: transcript_moves.MoveOutcome) -> str:
     """The ``?error=`` code for a refused move or rename."""
     if outcome.detail in ("campaign_root", "folder_unavailable"):
         return "campaign_root_unavailable"
@@ -261,7 +262,7 @@ def _move_error_code(outcome: "transcript_moves.MoveOutcome") -> str:
     return _MOVE_ERROR_CODES.get(outcome.status, "move_failed")
 
 
-def _move_outcome_redirect(tid: int, outcome: "transcript_moves.MoveOutcome", *,
+def _move_outcome_redirect(tid: int, outcome: transcript_moves.MoveOutcome, *,
                            page: Optional[str] = None) -> RedirectResponse:
     """Map a move/rename outcome to a redirect (the status table's route column)."""
     page = page or f"/transcripts/{tid}"
@@ -280,7 +281,7 @@ def _move_clash_redirect(tid: int, target_slug: Optional[str]) -> RedirectRespon
     return RedirectResponse(url=f"/transcripts/{tid}?clash=move", status_code=303)
 
 
-def _clash_context(loc: "transcript_locations.Located", request: Request) -> Optional[dict]:
+def _clash_context(loc: transcript_locations.Located, request: Request) -> Optional[dict]:
     """The clash panel for ``?clash=move`` / ``?clash=rename``, recomputed server-side.
 
     The query string only names a campaign slug or a new name; both are validated
@@ -324,7 +325,7 @@ def _clash_context(loc: "transcript_locations.Located", request: Request) -> Opt
     }
 
 
-def _misplaced_note(loc: "transcript_locations.Located") -> Optional[dict]:
+def _misplaced_note(loc: transcript_locations.Located) -> Optional[dict]:
     """Where a misplaced session's files are, and the folder they belong in."""
     if not loc.misplaced:
         return None
@@ -341,7 +342,7 @@ def _list_meta(loc) -> tuple[dict, bool]:
     is listed but not missing: its ``.md`` can't be read until it is back.
     """
     try:
-        meta, _ = _parse_frontmatter(loc.md.read_text(encoding="utf-8"))
+        meta, _ = frontmatter.split(loc.md.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return {}, False
     return meta, True
@@ -350,9 +351,8 @@ def _list_meta(loc) -> tuple[dict, bool]:
 @router.get("/partials/recent", response_class=HTMLResponse)
 async def recent_transcripts_partial(request: Request) -> HTMLResponse:
     """HTMX partial: 6 most recent transcripts for the dashboard archive section."""
-    found = transcript_store.list_transcripts()[:6]
     items = []
-    for loc in found:
+    for loc in transcript_store.list_transcripts(limit=6):
         meta, _readable = _list_meta(loc)
         items.append({
             "id": loc.id,
@@ -380,7 +380,7 @@ def _pending_recordings(data_dir: Path) -> tuple[list, set[str]]:
         r for r in recordings.values()
         if r.status == "completed" and r.combined_path and r.combined_path.exists()
     ]
-    pending.sort(key=lambda r: r.started_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    pending.sort(key=lambda r: r.started_at or datetime.min.replace(tzinfo=UTC), reverse=True)
 
     live_draft_ids = {
         r.id for r in pending
@@ -431,7 +431,7 @@ async def transcripts_list(request: Request) -> HTMLResponse:
     )
 
 
-def _attention_context(out_dir: "Path | None") -> Optional[dict]:
+def _attention_context(out_dir: Path | None) -> Optional[dict]:
     """The Needs attention panel's data, or None when there is nothing to show."""
     if out_dir is None:
         out_dir = get_output_root()
@@ -509,7 +509,7 @@ async def bulk_delete_transcripts(request: Request) -> HTMLResponse:
         location = f"/transcripts?error=delete_kept&kept={kept}&busy={busy}"
     elif busy:
         location = f"/transcripts?error=delete_busy&busy={busy}"
-    return HTMLResponse(content="", status_code=303, headers={"Location": location})
+    return RedirectResponse(url=location, status_code=303)
 
 
 @router.post("/bulk-campaign", response_class=HTMLResponse)
@@ -522,14 +522,11 @@ async def bulk_assign_campaign(request: Request) -> HTMLResponse:
     form = await request.form()
     campaign = str(form.get("campaign", "")).strip()
 
-    safe_slug: "Optional[str]" = None
+    safe_slug: Optional[str] = None
     if campaign:
         safe_slug = _validate_campaign_slug(campaign)
         if safe_slug is None:
-            return HTMLResponse(
-                content="", status_code=303,
-                headers={"Location": "/transcripts?error=invalid_campaign"},
-            )
+            return RedirectResponse(url="/transcripts?error=invalid_campaign", status_code=303)
 
     moved = skipped = busy = 0
     for tid in _parse_transcript_ids(form.getlist("transcript_id")):
@@ -546,10 +543,7 @@ async def bulk_assign_campaign(request: Request) -> HTMLResponse:
         else:
             skipped += 1
 
-    return HTMLResponse(
-        content="", status_code=303,
-        headers={"Location": f"/transcripts?moved={moved}&skipped={skipped}&busy={busy}"},
-    )
+    return RedirectResponse(url=f"/transcripts?moved={moved}&skipped={skipped}&busy={busy}", status_code=303)
 
 
 @router.post("/relink", response_class=HTMLResponse)
@@ -676,15 +670,11 @@ async def recreate_missing_folder(request: Request) -> HTMLResponse:
 
 @router.get("/{transcript_id:int}", response_class=HTMLResponse)
 async def transcript_detail(request: Request, transcript_id: int, q: str = "") -> Response:
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
 
     content = md_path.read_text(encoding="utf-8")
-    meta, body = _parse_frontmatter(content)
+    meta, body = frontmatter.split(content)
 
     import markdown as _md
     html_body = _sanitize_html(_md.markdown(_anchor_blocks(body), extensions=["nl2br"]))
@@ -758,11 +748,7 @@ def _listen_copy(transcript_id: int) -> Optional[Path]:
 
 @router.get("/{transcript_id:int}/audio")
 async def transcript_audio(transcript_id: int):
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Not found", status_code=404)
+    loc = _present(transcript_id)
     audio = _listen_copy(loc.id) or transcript_store.audio_path(loc.md, output_dir=get_output_root())
     if audio is None:
         return HTMLResponse(content="No audio", status_code=404)
@@ -782,11 +768,7 @@ async def transcript_audio(transcript_id: int):
 
 @router.get("/{transcript_id:int}/download")
 async def transcript_download(request: Request, transcript_id: int):
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     return FileResponse(
         path=str(loc.md),
         media_type="text/markdown",
@@ -797,32 +779,22 @@ async def transcript_download(request: Request, transcript_id: int):
 @router.post("/{transcript_id:int}/delete", response_class=HTMLResponse)
 async def delete_transcript(request: Request, transcript_id: int) -> HTMLResponse:
     """Delete a transcript, its campaign/journal links, and its companion files."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
+    loc = _located(transcript_id)
     if transcript_store.delete_blocked(loc.id):
         return RedirectResponse(url=f"/transcripts/{loc.id}?error=busy", status_code=303)
     if transcript_store.delete_transcript(loc.id) == "kept":
         return RedirectResponse(url="/transcripts?error=delete_kept&kept=1", status_code=303)
-    return HTMLResponse(
-        content="",
-        status_code=303,
-        headers={"Location": "/transcripts"},
-    )
+    return RedirectResponse(url="/transcripts", status_code=303)
 
 
 @router.get("/{transcript_id:int}/edit", response_class=HTMLResponse)
 async def transcript_edit(request: Request, transcript_id: int) -> Response:
     """Edit page — shows each speaker block with an editable speaker field."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
 
     content = md_path.read_text(encoding="utf-8")
-    meta, body = _parse_frontmatter(content)
+    meta, body = frontmatter.split(content)
 
     from wisper_transcribe.formatter import parse_transcript_blocks
     blocks = parse_transcript_blocks(body)
@@ -846,11 +818,7 @@ async def transcript_edit(request: Request, transcript_id: int) -> Response:
 @router.post("/{transcript_id:int}/edit", response_class=HTMLResponse)
 async def transcript_edit_save(request: Request, transcript_id: int) -> Response:
     """Save per-block speaker name changes."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
 
     # The page sends only the changed lines; without its script the browser
@@ -874,21 +842,13 @@ async def transcript_edit_save(request: Request, transcript_id: int) -> Response
         content = rewrite_transcript_blocks(content, updated_speakers)
         transcript_store.save_transcript(md_path, content)
 
-    return HTMLResponse(
-        content="",
-        status_code=303,
-        headers={"Location": f"/transcripts/{loc.id}"},
-    )
+    return RedirectResponse(url=f"/transcripts/{loc.id}", status_code=303)
 
 
 @router.post("/{transcript_id:int}/fix-speaker", response_class=HTMLResponse)
 async def fix_speaker(request: Request, transcript_id: int) -> Response:
     """Rename a speaker in an existing transcript."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
 
     form = await request.form()
@@ -899,78 +859,40 @@ async def fix_speaker(request: Request, transcript_id: int) -> Response:
         from wisper_transcribe.web.enroll_shared import rename_speaker
         rename_speaker(md_path, old_name, new_name)
 
-    return HTMLResponse(
-        content="",
-        status_code=303,
-        headers={"Location": f"/transcripts/{loc.id}"},
-    )
+    return RedirectResponse(url=f"/transcripts/{loc.id}", status_code=303)
+
+
+def _submit_llm(request: Request, transcript_id: int, job_type: str) -> Response:
+    loc = _present(transcript_id)
+    job = get_queue(request).submit_llm(
+        transcript_path=str(loc.md), job_type=job_type, name=loc.stem)
+    return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
 
 
 @router.post("/{transcript_id:int}/refine", response_class=HTMLResponse)
 async def post_refine(request: Request, transcript_id: int) -> Response:
     """Submit a vocabulary-refine LLM job for an existing transcript."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
-    md_path = loc.md
-
-    from . import get_queue
     from ..jobs import JOB_REFINE
 
-    queue = get_queue(request)
-    job = queue.submit_llm(
-        transcript_path=str(md_path),
-        job_type=JOB_REFINE,
-        name=loc.stem,
-    )
-    return HTMLResponse(
-        content="",
-        status_code=303,
-        headers={"Location": f"/transcribe/jobs/{job.id}"},
-    )
+    return _submit_llm(request, transcript_id, JOB_REFINE)
 
 
 @router.post("/{transcript_id:int}/summarize", response_class=HTMLResponse)
 async def post_summarize(request: Request, transcript_id: int) -> Response:
     """Submit a campaign-summary LLM job for an existing transcript."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
-    md_path = loc.md
-
-    from . import get_queue
     from ..jobs import JOB_SUMMARIZE
 
-    queue = get_queue(request)
-    job = queue.submit_llm(
-        transcript_path=str(md_path),
-        job_type=JOB_SUMMARIZE,
-        name=loc.stem,
-    )
-    return HTMLResponse(
-        content="",
-        status_code=303,
-        headers={"Location": f"/transcribe/jobs/{job.id}"},
-    )
+    return _submit_llm(request, transcript_id, JOB_SUMMARIZE)
 
 
 @router.get("/{transcript_id:int}/summary", response_class=HTMLResponse)
 async def summary_detail(request: Request, transcript_id: int, q: str = "") -> Response:
     """Render the campaign-notes summary for a transcript."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-
-    summary_path = loc.companion(".summary.md")
-    if not summary_path.exists():
-        return HTMLResponse(content="Summary not found", status_code=404)
+    loc = _located(transcript_id)
+    summary_path = _summary_file(loc)
 
     content = summary_path.read_text(encoding="utf-8")
-    meta, body = _parse_frontmatter(content)
+    meta, body = frontmatter.split(content)
 
     import markdown as _md
     html_body = _anchor_sections(_sanitize_html(_md.markdown(body, extensions=["nl2br"])))
@@ -993,12 +915,8 @@ async def summary_detail(request: Request, transcript_id: int, q: str = "") -> R
 @router.get("/{transcript_id:int}/summary/download")
 async def summary_download(request: Request, transcript_id: int):
     """Download the .summary.md sidecar file."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    summary_path = loc.companion(".summary.md")
-    if not summary_path.exists():
-        return HTMLResponse(content="Summary not found", status_code=404)
+    loc = _located(transcript_id)
+    summary_path = _summary_file(loc)
     return FileResponse(
         path=str(summary_path),
         media_type="text/markdown",
@@ -1014,9 +932,7 @@ async def assign_campaign(request: Request, transcript_id: int) -> Response:
     the transcript page with the clash panel. The status table's route column
     maps every other outcome to a fixed ``?error=`` code or ``?notice=``.
     """
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
+    loc = _located(transcript_id)
 
     form = await request.form()
     campaign_slug = str(form.get("campaign", "")).strip()
@@ -1026,10 +942,7 @@ async def assign_campaign(request: Request, transcript_id: int) -> Response:
     if campaign_slug:
         target_slug = _validate_campaign_slug(campaign_slug)
         if target_slug is None:
-            return HTMLResponse(
-                content="", status_code=303,
-                headers={"Location": f"/transcripts/{loc.id}?error=invalid_campaign"},
-            )
+            return RedirectResponse(url=f"/transcripts/{loc.id}?error=invalid_campaign", status_code=303)
 
     mode = clash if clash in ("overwrite", "keep_both") else "ask"
     outcome = await run_in_threadpool(
@@ -1047,9 +960,7 @@ async def rename_transcript(request: Request, transcript_id: int) -> Response:
     ``clash=overwrite|keep_both`` resolves a name clash; the default returns to
     the transcript page with the clash panel.
     """
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
+    loc = _located(transcript_id)
 
     form = await request.form()
     new_name = str(form.get("new_name", ""))
@@ -1068,9 +979,7 @@ async def rename_transcript(request: Request, transcript_id: int) -> Response:
 @router.post("/{transcript_id:int}/move-files", response_class=HTMLResponse)
 async def move_files_home(request: Request, transcript_id: int) -> Response:
     """Put a misplaced session's files into its campaign's folder."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
+    loc = _located(transcript_id)
     outcome = await run_in_threadpool(transcript_moves.move_files_home, loc.id)
     return _move_outcome_redirect(loc.id, outcome)
 
@@ -1081,21 +990,13 @@ _RETRANSCRIBE_ERRORS = {"no_audio", "not_ready"}
 def _back_to_transcript(loc: transcript_locations.Located, error: str) -> HTMLResponse:
     """303 to the transcript page with a fixed error code (a Location header, as the other routes do)."""
     code = error if error in _RETRANSCRIBE_ERRORS else "not_ready"
-    return HTMLResponse(
-        content="",
-        status_code=303,
-        headers={"Location": f"/transcripts/{loc.id}?error={code}"},
-    )
+    return RedirectResponse(url=f"/transcripts/{loc.id}?error={code}", status_code=303)
 
 
 @router.post("/{transcript_id:int}/retranscribe")
 async def retranscribe(request: Request, transcript_id: int):
     """Re-run a transcript from its saved audio, replacing it in place."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
     out_dir = get_output_root()
     rec = recording_for_transcript(loc.id)
@@ -1118,7 +1019,7 @@ async def retranscribe(request: Request, transcript_id: int):
         return _back_to_transcript(loc, "no_audio")
     from wisper_transcribe.job_history import last_transcription_params
 
-    meta, _ = _parse_frontmatter(md_path.read_text(encoding="utf-8"))
+    meta, _ = frontmatter.split(md_path.read_text(encoding="utf-8"))
     kwargs = last_transcription_params(loc.id)
     if meta.get("title"):
         kwargs["title"] = str(meta["title"])
@@ -1155,11 +1056,7 @@ from wisper_transcribe.web.enroll_shared import (
 @router.get("/{transcript_id:int}/enroll", response_class=HTMLResponse)
 async def transcript_enroll_form(request: Request, transcript_id: int) -> Response:
     """Speaker enrollment wizard — transcript-centric, restart-safe."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
 
     diar = _load_diar_sidecar(md_path)
@@ -1229,11 +1126,7 @@ async def transcript_enroll_form(request: Request, transcript_id: int) -> Respon
 @router.post("/{transcript_id:int}/enroll", response_class=HTMLResponse)
 async def transcript_enroll_submit(request: Request, transcript_id: int) -> Response:
     """Apply speaker name assignments from the transcript enrollment wizard."""
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
-    if not loc.md.exists():
-        return HTMLResponse(content="Transcript not found", status_code=404)
+    loc = _present(transcript_id)
     md_path = loc.md
 
     diar = _load_diar_sidecar(md_path)
@@ -1247,10 +1140,7 @@ async def transcript_enroll_submit(request: Request, transcript_id: int) -> Resp
             renames[key[len("speaker_"):]] = str(value).strip()
 
     if not renames:
-        return HTMLResponse(
-            content="", status_code=303,
-            headers={"Location": f"/transcripts/{loc.id}"},
-        )
+        return RedirectResponse(url=f"/transcripts/{loc.id}", status_code=303)
 
     # Rename now; embedding extraction runs as a JOB_ENROLL job.
     from wisper_transcribe.models import DiarizationSegment
@@ -1265,10 +1155,7 @@ async def transcript_enroll_submit(request: Request, transcript_id: int) -> Resp
     if not rename_result.groups:
         # Nothing eligible for enrollment (all skipped/unchanged/refused) --
         # the rename (if any) already happened; no job needed.
-        return HTMLResponse(
-            content="", status_code=303,
-            headers={"Location": location},
-        )
+        return RedirectResponse(url=location, status_code=303)
 
     # Enqueue when any group can be enrolled; flag the speakers that can't.
     submitted = [lb for labels in rename_result.groups.values() for lb in labels]
@@ -1277,13 +1164,9 @@ async def transcript_enroll_submit(request: Request, transcript_id: int) -> Resp
         location += "?notice=enroll_audio_missing"
     if not any(all(lb in enrollable for lb in labels)
                for labels in rename_result.groups.values()):
-        return HTMLResponse(
-            content="", status_code=303,
-            headers={"Location": location},
-        )
+        return RedirectResponse(url=location, status_code=303)
 
     from wisper_transcribe.config import get_device, load_config
-    from . import get_queue
 
     device = load_config().get("device", "auto")
     if device == "auto":
@@ -1299,10 +1182,7 @@ async def transcript_enroll_submit(request: Request, transcript_id: int) -> Resp
     job_location = f"/transcribe/jobs/{job.id}"
     if skipped:
         job_location += "?notice=enroll_audio_missing"
-    return HTMLResponse(
-        content="", status_code=303,
-        headers={"Location": job_location},
-    )
+    return RedirectResponse(url=job_location, status_code=303)
 
 
 @router.get("/{transcript_id:int}/excerpt/{speaker_name}")
@@ -1314,9 +1194,7 @@ async def transcript_excerpt(request: Request, transcript_id: int, speaker_name:
     if safe_sp != speaker_name or safe_sp in {".", ".."}:
         return invalid_input_response("Invalid speaker name")
 
-    loc = _located_or_redirect(transcript_id)
-    if isinstance(loc, RedirectResponse):
-        return loc
+    loc = _located(transcript_id)
     md_path = loc.md
 
     from fastapi.responses import FileResponse

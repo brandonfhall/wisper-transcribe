@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Optional
+from collections.abc import Iterator
 
 
 _state = threading.local()

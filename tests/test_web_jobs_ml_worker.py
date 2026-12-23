@@ -212,7 +212,6 @@ def out_root(tmp_path, monkeypatch):
 
 def test_enroll_job_delegates_when_on(tmp_path, out_root, _enabled):
     from wisper_transcribe import ml_worker
-    from wisper_transcribe.web.jobs import JobQueue
 
     md = _seed_wizard(tmp_path)
     fake = FakeMLWorker()
@@ -230,7 +229,6 @@ def test_enroll_job_delegates_when_on(tmp_path, out_root, _enabled):
 
 def test_enroll_job_does_not_delegate_when_off(tmp_path, out_root):
     from wisper_transcribe import ml_worker
-    from wisper_transcribe.web.jobs import JobQueue
 
     md = _seed_wizard(tmp_path)
     with patch("wisper_transcribe.web.jobs.reporter._ml_worker_enabled", return_value=False):

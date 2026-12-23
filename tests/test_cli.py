@@ -6,7 +6,6 @@ All external I/O (pipeline, diarizer, audio conversion) is mocked.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -682,7 +681,6 @@ def test_transcribe_folder_reports_summary(tmp_path):
 
 def test_transcribe_folder_includes_video_files(tmp_path):
     """Video files in a folder are picked up alongside audio files."""
-    from wisper_transcribe.audio_utils import VIDEO_EXTENSIONS
 
     (tmp_path / "session.mp3").write_bytes(b"fake audio")
     (tmp_path / "session.mp4").write_bytes(b"fake video")
@@ -1016,7 +1014,7 @@ def test_refine_provider_lmstudio_accepted(tmp_path, monkeypatch):
 
 
 def test_refine_rejects_unknown_task():
-    result = CliRunner().invoke(main, ["refine", "nope.md", "--tasks", "bogus"])
+    CliRunner().invoke(main, ["refine", "nope.md", "--tasks", "bogus"])
     # Missing file raises first — use --help to hit the task validator.
     result2 = CliRunner().invoke(
         main, ["refine", "--help"]
@@ -1299,7 +1297,6 @@ def test_campaigns_delete_transcripts_flag_deletes_them(tmp_path, monkeypatch):
 
 
 def test_campaigns_delete_reports_a_kept_campaign_and_exits_nonzero(tmp_path, monkeypatch):
-    from wisper_transcribe import transcript_store as ts
     from wisper_transcribe.path_utils import get_output_dir
     from unittest.mock import patch
 
@@ -1551,7 +1548,6 @@ def test_cli_campaign_name_clash_is_refused(tmp_path, monkeypatch):
 
 def test_cli_campaign_keep_both_uses_the_timestamp(tmp_path, monkeypatch):
     from unittest.mock import patch
-    from datetime import datetime
     from wisper_transcribe import campaign_folders
     from wisper_transcribe.campaign_manager import create_campaign
 
@@ -1597,7 +1593,7 @@ def test_cli_campaign_overwrite_writes_over_a_misplaced_session_where_it_is(tmp_
     campaign = create_campaign("Game", data_dir=tmp_path)
     campaign_folders.ensure_folder(campaign.id, data_dir=tmp_path)
     (root / "session.md").write_text("old")
-    tid = transcript_store.register(root / "session.md", origin="reconcile")
+    transcript_store.register(root / "session.md", origin="reconcile")
     _seed.move_to_campaign("session", "game", data_dir=tmp_path)  # misplaced: stays in the root
 
     captured = {}
@@ -1726,7 +1722,6 @@ def test_transcripts_move_ambiguous_name_needs_from(tmp_path, monkeypatch):
 
 def test_transcripts_move_clash_without_a_flag_lists_the_time(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
-    from wisper_transcribe import transcript_store
     from wisper_transcribe.path_utils import get_output_dir
 
     from ._moves import claimed_campaign, placed_session
@@ -1774,14 +1769,13 @@ def test_transcripts_rename_carries_the_file(tmp_path, monkeypatch):
 
 def test_transcripts_rename_busy_names_the_job(tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
-    import tempfile
     from wisper_transcribe import transcript_store
     from wisper_transcribe.path_utils import get_output_dir
     from wisper_transcribe.web.jobs import JobQueue
 
     out = get_output_dir()
     (out / "old.md").write_text("x", encoding="utf-8")
-    tid = transcript_store.register(out / "old.md", origin="job")
+    transcript_store.register(out / "old.md", origin="job")
     JobQueue().submit(str(tmp_path / "wisper_upload_x.mp3"), original_stem="old",
                       output_dir=str(out))
     # The uploaded temp lives under WISPER_OUTPUT_DIR in this CLI test; just assert the guard.
@@ -2007,7 +2001,7 @@ def test_storage_trim_shows_and_converts_a_legacy_recording(tmp_path, monkeypatc
     from tests._seed import seed_recording
     from wisper_transcribe import recording_manager
 
-    out = _trim_world(tmp_path, monkeypatch)
+    _trim_world(tmp_path, monkeypatch)
     rec = seed_recording()
     wav = recording_manager.combined_wav_path_for(rec.id)
 

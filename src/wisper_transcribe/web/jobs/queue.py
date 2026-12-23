@@ -5,7 +5,8 @@ import asyncio
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
+from collections.abc import Callable
 
 
 from ..temp_uploads import temp_prefix
@@ -34,7 +35,7 @@ from .model import (
 from .transcription import run_transcription_job
 
 
-def _record_history(job: "Job", *, required: bool = False) -> None:
+def _record_history(job: Job, *, required: bool = False) -> None:
     """Write the job's current state to the ``jobs`` table.
 
     ``required=True`` re-raises (a submit whose row can't be written must not
@@ -54,8 +55,8 @@ class JobQueue:
         self._jobs: dict[str, Job] = {}
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._worker_task: Optional[asyncio.Task] = None  # type: ignore[type-arg]
-        self._on_complete_callbacks: dict[str, Callable[["Job"], None]] = {}
-        self._on_error_callbacks: dict[str, Callable[["Job"], None]] = {}
+        self._on_complete_callbacks: dict[str, Callable[[Job], None]] = {}
+        self._on_error_callbacks: dict[str, Callable[[Job], None]] = {}
         # One warm spawned child for the four GPU functions. Lazily spawned on
         # the first delegated call; never spawned when ml_worker is off.
         from wisper_transcribe.ml_worker import MLWorker
@@ -103,8 +104,8 @@ class JobQueue:
         self,
         input_path: str,
         *,
-        on_complete: Optional[Callable[["Job"], None]] = None,
-        on_error: Optional[Callable[["Job"], None]] = None,
+        on_complete: Optional[Callable[[Job], None]] = None,
+        on_error: Optional[Callable[[Job], None]] = None,
         **kwargs: Any,
     ) -> Job:
         """Enqueue a transcription job and return it.
@@ -578,7 +579,7 @@ class JobQueue:
             self._on_complete_callbacks.pop(job.id, None)
             self._on_error_callbacks.pop(job.id, None)
 
-    def _run_on_complete_callback(self, job: "Job") -> None:
+    def _run_on_complete_callback(self, job: Job) -> None:
         cb = self._on_complete_callbacks.pop(job.id, None)
         if cb is not None:
             try:
@@ -586,7 +587,7 @@ class JobQueue:
             except Exception:
                 pass  # callback failure must not fail the job
 
-    def _run_on_error_callback(self, job: "Job") -> None:
+    def _run_on_error_callback(self, job: Job) -> None:
         """Invoke and discard the job's ``on_error`` callback, if any.
 
         Also discards ``on_complete``, which can no longer fire. A callback
@@ -638,10 +639,11 @@ class JobQueue:
                 # job in a cancel_scope then returns on its own instead of
                 # blocking exit on an open stream.
                 from wisper_transcribe.job_history import INTERRUPTED
-                job.status = FAILED
-                job.error = INTERRUPTED
-                job.finished_at = datetime.now()
-                _delete_temp_upload(job)
+                if job.finished_at is None:  # else its own result stands
+                    job.status = FAILED
+                    job.error = INTERRUPTED
+                    job.finished_at = datetime.now()
+                    _delete_temp_upload(job)
                 job._cancel_event.set()
                 # Kill the ML child so it doesn't keep the GPU busy until the
                 # process exits.

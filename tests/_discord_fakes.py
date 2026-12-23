@@ -10,7 +10,6 @@ Wire protocol recap (from discord_bot.py):
 from __future__ import annotations
 
 import struct
-from typing import AsyncIterator
 
 from wisper_transcribe.web.discord_bot import CTRL_USER_ID
 

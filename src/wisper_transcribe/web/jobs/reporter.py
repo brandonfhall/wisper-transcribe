@@ -15,7 +15,7 @@ class _JobReporter(progress.Reporter):
     under the GIL, so the event loop reads ``log_lines`` without a lock.
     """
 
-    def __init__(self, job: "Job") -> None:
+    def __init__(self, job: Job) -> None:
         self._job = job
         self._stream = _LineStream(self)
 
@@ -34,7 +34,7 @@ class _JobReporter(progress.Reporter):
     def bar(self, text: str) -> None:
         _set_job_progress(self._job, text)
 
-    def stream(self) -> "_LineStream":  # type: ignore[override]
+    def stream(self) -> _LineStream:  # type: ignore[override]
         return self._stream
 
 
@@ -56,7 +56,7 @@ class _LineStream:
         pass
 
 
-def _set_job_progress(job: "Job", msg: str) -> None:
+def _set_job_progress(job: Job, msg: str) -> None:
     """Set ``job.progress`` from a worker bar render (delegated jobs)."""
     stripped = msg.strip()
     if stripped:

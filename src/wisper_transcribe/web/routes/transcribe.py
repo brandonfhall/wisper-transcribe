@@ -13,12 +13,17 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
 
-from ..jobs import COMPLETED, FAILED, JOB_LIVE, resume_slice
+from ..jobs import COMPLETED, FAILED, JOB_LIVE, Job, resume_slice
 from . import get_local_capture_manager, get_queue as _get_queue, templates
+from wisper_transcribe import frontmatter
 from wisper_transcribe.campaign_manager import _validate_campaign_slug as _validate_campaign_slug_cm, load_campaigns
 from wisper_transcribe.config import get_output_root
 from wisper_transcribe.path_utils import validate_path_component
-from wisper_transcribe.web._responses import error_redirect, invalid_input_response
+from wisper_transcribe.web._responses import (
+    EarlyResponse,
+    error_redirect,
+    invalid_input_response,
+)
 from wisper_transcribe.web.temp_uploads import temp_prefix
 
 router = APIRouter(prefix="/transcribe")
@@ -26,7 +31,6 @@ router = APIRouter(prefix="/transcribe")
 
 def _validate_job_id(job_id: str) -> str | None:
     return validate_path_component(job_id, "_guard")
-
 
 
 #: Model sizes exposed as radio options in transcribe.html. A curated subset
@@ -540,20 +544,25 @@ def _follow_transcript(job) -> None:
         job.output_path = str(loc.md)
 
 
+def _finished_job(request: Request, job_id: str) -> Job:
+    """A completed job, pointing at where its transcript is now; otherwise a
+    400, a 404, or back to the job's page."""
+    safe_id = _validate_job_id(job_id)
+    if safe_id is None:
+        raise EarlyResponse(invalid_input_response("Invalid job ID"))
+    job = _get_queue(request).get(safe_id)
+    if job is None:
+        raise EarlyResponse(HTMLResponse(content="Job not found", status_code=404))
+    if job.status != COMPLETED:
+        raise EarlyResponse(RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303))
+    _follow_transcript(job)
+    return job
+
+
 @router.get("/jobs/{job_id}/enroll", response_class=HTMLResponse)
 async def enroll_form(request: Request, job_id: str) -> Response:
     """Speaker enrollment wizard for a completed job."""
-    safe_id = _validate_job_id(job_id)
-    if safe_id is None:
-        return invalid_input_response("Invalid job ID")
-
-    queue = _get_queue(request)
-    job = queue.get(safe_id)
-    if job is None:
-        return HTMLResponse(content="Job not found", status_code=404)
-    if job.status != COMPLETED:
-        return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
-    _follow_transcript(job)
+    job = _finished_job(request, job_id)
 
     from wisper_transcribe.speaker_manager import load_profiles
     from wisper_transcribe.web.enroll_shared import (
@@ -583,14 +592,8 @@ async def enroll_form(request: Request, job_id: str) -> Response:
             )
     elif job.output_path:
         try:
-            import yaml
-            content = Path(job.output_path).read_text(encoding="utf-8")
-            parts = content.split("---")
-            if len(parts) >= 3:
-                fm = yaml.safe_load(parts[1])
-                speakers_in_transcript = [
-                    s.get("name", "") for s in (fm.get("speakers") or [])
-                ]
+            meta, _ = frontmatter.split(Path(job.output_path).read_text(encoding="utf-8"))
+            speakers_in_transcript = [s.get("name", "") for s in (meta.get("speakers") or [])]
         except Exception:
             pass
 
@@ -678,17 +681,9 @@ async def speaker_excerpt(request: Request, job_id: str, speaker_name: str) -> R
 @router.post("/jobs/{job_id}/enroll", response_class=HTMLResponse)
 async def enroll_submit(request: Request, job_id: str) -> Response:
     """Apply speaker name assignments and regenerate the transcript."""
-    safe_id = _validate_job_id(job_id)
-    if safe_id is None:
-        return invalid_input_response("Invalid job ID")
-
-    queue = _get_queue(request)
-    job = queue.get(safe_id)
-    if job is None:
-        return HTMLResponse(content="Job not found", status_code=404)
-    if job.status != COMPLETED or not job.output_path:
+    job = _finished_job(request, job_id)
+    if not job.output_path:
         return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
-    _follow_transcript(job)
 
     form_data = await request.form()
     # Form fields: speaker_<label> = display_name
@@ -733,7 +728,7 @@ async def enroll_submit(request: Request, job_id: str) -> Response:
                     from wisper_transcribe.config import get_device
                     device = get_device()
 
-                enroll_job = queue.submit_enroll(
+                enroll_job = _get_queue(request).submit_enroll(
                     md_path=str(md_path),
                     transcript_name=transcript_name,
                     groups=rename_result.groups,

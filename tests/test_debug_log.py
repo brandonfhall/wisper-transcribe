@@ -43,7 +43,6 @@ class TestLoggerFileMode:
             mock_path_cls.cwd.return_value = tmp_path
             mock_path_cls.return_value = logs_dir
             # Use real Path for everything except cwd()
-            import wisper_transcribe.debug_log as dl
             real_path = Path
             mock_path_cls.side_effect = real_path
             mock_path_cls.cwd.return_value = tmp_path
@@ -133,7 +132,7 @@ class TestLoggerFileMode:
 
     def test_python_logging_teed_to_file_via_bridge(self, tmp_path):
         """Python logging records reach the file through _LoggingBridge (single fd)."""
-        from wisper_transcribe.debug_log import Logger, _LoggingBridge
+        from wisper_transcribe.debug_log import Logger
         import wisper_transcribe.debug_log as dl
 
         root = logging.getLogger()
@@ -221,7 +220,7 @@ class TestLoggerVerboseMode:
 
         root = logging.getLogger()
         handlers_before = list(root.handlers)
-        logger = Logger(verbose=True)
+        Logger(verbose=True)
 
         new_handlers = [h for h in root.handlers if h not in handlers_before]
         stream_handlers = [h for h in new_handlers if isinstance(h, logging.StreamHandler)

@@ -10,7 +10,6 @@ import threading
 
 import pytest
 
-from . import _ml_fake
 
 _ALLOW = {
     "echo": "tests._ml_fake:echo",

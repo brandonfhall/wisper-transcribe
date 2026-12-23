@@ -11,6 +11,7 @@ from wisper_transcribe.config import EMBEDDING_SPACE
 from wisper_transcribe import campaign_manager as cm, speaker_manager as sm
 from wisper_transcribe.models import Campaign, SpeakerProfile
 from wisper_transcribe.transcript_locations import ANY
+from datetime import UTC
 
 
 def unit(vec) -> np.ndarray:
@@ -99,7 +100,7 @@ def seed_recording(data_dir: Optional[Path] = None, *, status: str = "completed"
     ``combined_path`` resolves: ``combined.wav`` by default (a legacy session),
     or ``combined.flac`` when ``as_flac``. Returns the loaded Recording."""
     import wave
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from wisper_transcribe.recording_manager import (
         combined_path_for, combined_wav_path_for, create_recording, load_recording,
@@ -124,7 +125,7 @@ def seed_recording(data_dir: Optional[Path] = None, *, status: str = "completed"
                 wf.writeframes(b"\x00\x00" * 160)
     if status != "recording":
         update_recording_status(rec.id, status, data_dir,
-                                ended_at=datetime.now(timezone.utc))
+                                ended_at=datetime.now(UTC))
     return load_recording(rec.id, data_dir)
 
 

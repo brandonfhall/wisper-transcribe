@@ -424,7 +424,7 @@ def test_reconcile_flags_missing_keeps_order_and_restores(out, case_sensitive):
     create_campaign("Game")
     for stem in ("s01", "s02", "s03"):
         md = _md(out, stem)
-        tid = ts.register(md, origin="job")
+        ts.register(md, origin="job")
         _seed.move_to_campaign(stem, "game")
     companion = out / "s02.summary.md"
     companion.write_text("x", encoding="utf-8")
@@ -444,7 +444,7 @@ def test_reconcile_case_only_rename_keeps_row(out, monkeypatch):
     monkeypatch.setattr(atomic_files, "is_case_insensitive", lambda d: True)
     create_campaign("Game")
     md = _md(out, "session one")
-    tid = ts.register(md, origin="job")
+    ts.register(md, origin="job")
     _seed.move_to_campaign("session one", "game")
 
     (out / "session one.md").rename(out / "Session One.md")
@@ -625,7 +625,7 @@ def test_rename_does_not_touch_another_transcripts_files(out, case_sensitive):
 def test_automatic_match_renames_the_transcript_and_its_files(out, case_sensitive):
     create_campaign("Game")
     for stem in ("s01", "Session 5", "s03"):
-        sid = _session(out, stem)
+        _session(out, stem)
         _seed.move_to_campaign(stem, "game")
     tid = _tid("Session 5")
     transcript_sidecar.write_sidecar(out / "Session 5.md", {"diarization_segments": _SEGS,
@@ -729,7 +729,7 @@ def test_needs_attention_lists_orphans_and_vanished_files(out, case_sensitive):
     create_campaign("Game")
     _session(out, "kept")
     lost = _md(out, "lost")
-    lost_id = ts.register(lost, origin="job")
+    ts.register(lost, origin="job")
     _seed.move_to_campaign("lost", "game")
     (out / "lost.md").unlink()
     (out / "ghost.summary.md").write_text("orphan", encoding="utf-8")
@@ -960,7 +960,6 @@ def test_recording_transcript_in_the_data_dir_has_no_audio_row_and_keeps_combine
     """Even with the output root set to the data dir (so recordings/ lies
     inside it), a recording's transcript gets no audio row, and deleting the
     transcript leaves combined.wav."""
-    from datetime import datetime
     from unittest.mock import patch
 
     from wisper_transcribe import file_registry
@@ -1095,7 +1094,6 @@ def test_nfd_file_is_found_indexed_and_deleted(out):
 # Locations: locate, locate_path, dir_campaign, find_by_stem, Located
 # ---------------------------------------------------------------------------
 
-from wisper_transcribe import campaign_folders as cf  # noqa: E402
 
 from . import _seed  # noqa: E402
 
@@ -1922,7 +1920,7 @@ def test_a_campaign_renamed_between_the_scan_and_the_write_is_skipped(out, monke
 
 def test_misplaced_listing_for_a_campaign_transcript_whose_files_are_in_the_root(out):
     cid, slug, folder = _claimed_campaign("Game")
-    tid = _seed.seed_transcript("Stray", campaign=slug, write_md=True)  # .md in the root
+    _seed.seed_transcript("Stray", campaign=slug, write_md=True)  # .md in the root
     found = transcript_attention.needs_attention(out)
     assert [loc.stem for loc in found.misplaced] == ["Stray"]
 
@@ -2308,7 +2306,7 @@ def test_move_busy_when_a_capture_is_recording_the_campaign(out, tmp_path):
 
 
 def test_move_out_of_a_journaled_campaign_marks_it_stale(out, tmp_path):
-    from ._moves import claimed_campaign, placed_session
+    from ._moves import claimed_campaign
 
     cid, slug, folder = claimed_campaign("Game")
     tid = _insert_session("S", campaign_id=cid, position=0)
@@ -2324,7 +2322,7 @@ def test_move_out_of_a_journaled_campaign_marks_it_stale(out, tmp_path):
 
 
 def test_move_files_home_busy_on_a_job(out, tmp_path):
-    from ._moves import claimed_campaign, placed_session
+    from ._moves import claimed_campaign
     from wisper_transcribe.web.jobs import JobQueue
 
     cid, slug, folder = claimed_campaign("Game")
@@ -2491,3 +2489,45 @@ def test_a_missing_companion_leaves_needs_attention_once_rename_forgets_it(out):
     assert transcript_moves.rename_transcript(tid, "S2").status == "moved"
 
     assert transcript_attention.needs_attention().missing_files == []
+
+
+def test_listing_sessions_takes_the_same_queries_however_many_there_are(monkeypatch):
+    """Pages list every session, so a query or a connection per session makes
+    them slower with each one added."""
+    from tests import _seed
+    from wisper_transcribe import db, search_index, transcript_attention, transcript_store
+    from wisper_transcribe.config import get_output_root
+
+    statements: list[str] = []
+    real = db.connect
+
+    def counting(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    def cost(work) -> int:
+        statements.clear()
+        work()
+        return len(statements)
+
+    def costs() -> list[int]:
+        return [cost(transcript_store.list_transcripts),
+                cost(lambda: transcript_attention.needs_attention(get_output_root())),
+                cost(search_index.check_freshness)]
+
+    _seed.seed_campaign("Camp", claimed=True)
+    for i in range(3):
+        _seed.seed_transcript(f"S{i}", campaign="camp", write_md=True)
+    search_index.run_backfill()
+    transcript_attention.needs_attention(get_output_root())
+    monkeypatch.setattr(db, "connect", counting)
+    few = costs()
+    monkeypatch.setattr(db, "connect", real)
+    for i in range(3, 12):
+        _seed.seed_transcript(f"S{i}", campaign="camp", write_md=True)
+    search_index.run_backfill()
+    monkeypatch.setattr(db, "connect", counting)
+    assert costs() == few
+    assert transcript_store.count_transcripts() == len(transcript_store.list_transcripts()) == 12
+    assert len(transcript_store.list_transcripts(limit=5)) == 5

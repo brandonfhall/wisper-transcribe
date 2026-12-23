@@ -109,7 +109,7 @@ def rename_campaign(slug: str, new_display_name: str, *, data_dir: Optional[Path
 
     status = "retry"
     try:
-        for attempt in range(2):
+        for _attempt in range(2):
             try:
                 status = _rename_attempt(cid, safe, display, new_slug, new_folder, data_dir)
             except sqlite3.IntegrityError as exc:

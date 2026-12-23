@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import re
 
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 log = logging.getLogger(__name__)
 
@@ -13,6 +13,15 @@ log = logging.getLogger(__name__)
 # CR/LF and anything else that could leave the site or split the header.
 _LOCAL_PATH_RE = re.compile(r"/(?![/\\])[\w\-/]*")
 _ERROR_CODE_RE = re.compile(r"[a-z0-9_]+")
+
+
+class EarlyResponse(Exception):
+    """Ends a route with ``response``: a missing or invalid object found by a
+    shared lookup. The app's handler (``web/app.py``) sends it."""
+
+    def __init__(self, response: Response) -> None:
+        super().__init__(f"status {response.status_code}")
+        self.response = response
 
 
 def invalid_input_response(msg: str) -> HTMLResponse:

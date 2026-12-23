@@ -1,11 +1,13 @@
 """Where a transcript's files are, and where they should be."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Optional
+from collections.abc import Iterable
 
 from . import db, file_registry
 from .atomic_files import existing_form, nfc
@@ -228,59 +230,99 @@ def locate(transcript_id: int, conn: Optional[sqlite3.Connection] = None, *,
            output_dir: Optional[Path] = None) -> Optional[Located]:
     """The :class:`Located` for transcript ``transcript_id``, or None.
 
-    Reads the ``transcripts`` row with its campaign, then the transcript's
-    ``files`` rows.
+    For a list of ids use :func:`locate_many`, which reads them together.
+    """
+    return locate_many([transcript_id], conn, data_dir=data_dir,
+                       output_dir=output_dir).get(transcript_id)
+
+
+def locate_many(transcript_ids: Iterable[int], conn: Optional[sqlite3.Connection] = None, *,
+                data_dir: Optional[Path] = None,
+                output_dir: Optional[Path] = None) -> dict[int, Located]:
+    """The :class:`Located` of each id, in the order given; ids with no row are
+    left out.
+
+    Two queries and one read of the campaign roots, however many ids there
+    are: the ``transcripts`` rows with their campaigns, then their ``files``
+    rows.
     """
     output = Path(output_dir) if output_dir is not None else get_output_root()
+    ids = list(transcript_ids)
+    if not ids:
+        return {}
     if conn is not None:
-        return _locate_in(conn, transcript_id, output, data_dir)
+        return _locate_all(conn, ids, output, data_dir)
     with db.connection(data_dir) as c:
-        return _locate_in(c, transcript_id, output, data_dir)
+        return _locate_all(c, ids, output, data_dir)
 
 
 def _locate_in(conn: sqlite3.Connection, transcript_id: int, output: Path,
                data_dir: Optional[Path] = None) -> Optional[Located]:
-    row = conn.execute(
+    return _locate_all(conn, [transcript_id], output, data_dir).get(transcript_id)
+
+
+def _locate_all(conn: sqlite3.Connection, ids: list[int], output: Path,
+                data_dir: Optional[Path]) -> dict[int, Located]:
+    wanted = json.dumps(ids)
+    rows = {r[0]: r for r in conn.execute(
         "SELECT t.id, t.stem, t.campaign_id, t.missing_since, c.folder "
         "FROM transcripts t LEFT JOIN campaigns c ON c.id = t.campaign_id "
-        "WHERE t.id = ?",
-        (transcript_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    tid, stem, campaign_id, missing_since = row[0], row[1], row[2], row[3]
+        "WHERE t.id IN (SELECT value FROM json_each(?))", (wanted,))}
+    files: dict[int, list] = {}
+    for tid, *file in conn.execute(
+            "SELECT transcript_id, kind, label, root, rel_path FROM files "
+            "WHERE transcript_id IN (SELECT value FROM json_each(?)) ORDER BY id", (wanted,)):
+        files.setdefault(tid, []).append(file)
     roots = file_registry.roots(conn, data_dir=data_dir, output_dir=output)
-    expected = roots.campaign_dir(campaign_id, row[4])
-    files = conn.execute(
-        "SELECT kind, label, root, rel_path FROM files WHERE transcript_id = ? ORDER BY id",
-        (tid,),
-    ).fetchall()
+    # Many sessions share a campaign and a folder, and both facts read the disk.
+    blocked: dict[Optional[int], bool] = {}
+    outside: dict[Path, bool] = {}
+    found = {}
+    for transcript_id in ids:
+        row = rows.get(transcript_id)
+        if row is None:
+            continue
+        tid, stem, campaign_id, missing_since, folder = row
+        expected = roots.campaign_dir(campaign_id, folder)
+        external = campaign_id in roots.campaigns
+        md, companions, detached, strays = _file_paths(files.get(tid, ()), roots, external)
+        if md is None:
+            md = expected / f"{stem}.md"
+        if campaign_id not in blocked:
+            blocked[campaign_id] = _target_blocked(conn, campaign_id, output)
+        if md.parent not in outside:
+            outside[md.parent] = _under_campaign_root(md.parent, roots)
+        fold = (roots.fold("campaign", f"{campaign_id}/x") if external
+                else roots.fold("output", ""))
+        found[tid] = Located(
+            tid, stem, campaign_id, expected, md, missing_since is not None, companions,
+            blocked[campaign_id], fold, frozenset(detached), frozenset(strays),
+            _transcript_files_dir(tid, roots) if outside[md.parent] else None)
+    return found
+
+
+def _file_paths(files: Iterable, roots: file_registry.Roots,
+                external: bool) -> tuple[Optional[Path], dict, set, set]:
+    """``(md, companions, detached, strays)`` from a transcript's ``files`` rows."""
     md = None
     companions: dict = {}
     detached: set = set()
     strays: set = set()
-    external = campaign_id in roots.campaigns
     for kind, label, root, rel_path in files:
         path = roots.path(root, rel_path)
         if kind == "transcript":
             if md is None:
                 md = path
-        else:
-            key = (kind, label or "")
-            if key not in companions and root == "data" and external:
-                detached.add(key)
-            if (key not in companions and kind in file_registry.DETACHED_KINDS
-                    and root == "campaign"):
-                strays.add(key)
-            companions.setdefault(key, path)
-    if md is None:
-        md = expected / f"{stem}.md"
-    fold = (roots.fold("campaign", f"{campaign_id}/x") if external
-            else roots.fold("output", ""))
-    files_dir = _transcript_files_dir(tid, roots) if _under_campaign_root(md.parent, roots) else None
-    return Located(tid, stem, campaign_id, expected, md, missing_since is not None,
-                   companions, _target_blocked(conn, campaign_id, output), fold,
-                   frozenset(detached), frozenset(strays), files_dir)
+            continue
+        key = (kind, label or "")
+        if key in companions:
+            continue
+        companions[key] = path
+        if root == "data" and external:
+            detached.add(key)
+        if kind in file_registry.DETACHED_KINDS and root == "campaign":
+            strays.add(key)
+    return md, companions, detached, strays
 
 
 def _target_blocked(conn: sqlite3.Connection, campaign_id: Optional[int], output: Path) -> bool:
@@ -393,12 +435,7 @@ def find_by_stem(stem: str, conn: Optional[sqlite3.Connection] = None, *,
     else:
         with db.connection(data_dir) as c:
             ids = _find_ids(c, stem, campaign_id, present_only, output)
-    found = []
-    for tid in ids:
-        loc = locate(tid, conn=conn, data_dir=data_dir, output_dir=output)
-        if loc is not None:
-            found.append(loc)
-    return found
+    return list(locate_many(ids, conn, data_dir=data_dir, output_dir=output).values())
 
 
 def _find_ids(conn: sqlite3.Connection, stem: str, campaign_id, present_only: bool,
@@ -435,12 +472,14 @@ def _dir_key(path: Path, fold: bool) -> str:
     return file_registry._key(str(_resolved_dir(path)), fold)
 
 
-def _transcript_files_dir(transcript_id: int, r: "file_registry.Roots") -> Path:
+def _transcript_files_dir(transcript_id: int, r: file_registry.Roots) -> Path:
     return r.data / file_registry.TRANSCRIPT_FILES_DIR / str(transcript_id)
 
 
-def _under_campaign_root(directory: Path, r: "file_registry.Roots") -> bool:
+def _under_campaign_root(directory: Path, r: file_registry.Roots) -> bool:
     """Whether ``directory`` is a campaign root's folder (or inside one)."""
+    if not r.campaigns:
+        return False
     return any(root == "campaign" for root, _rel in r.readings(Path(directory) / "x"))
 
 

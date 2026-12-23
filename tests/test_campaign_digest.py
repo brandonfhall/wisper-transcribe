@@ -512,7 +512,7 @@ def test_run_digest_job_no_summaries_is_a_clean_completion(tmp_path, out_dir, mo
     assert any("No summarized session" in line for line in job.log_lines)
 
 
-def test_run_digest_job_llm_failure_soft_fails_generic(tmp_path, out_dir, monkeypatch):
+def test_run_digest_job_llm_failure_fails_the_job(tmp_path, out_dir, monkeypatch):
     from wisper_transcribe.llm.errors import LLMUnavailableError
 
     _game(tmp_path, out_dir)
@@ -525,7 +525,7 @@ def test_run_digest_job_llm_failure_soft_fails_generic(tmp_path, out_dir, monkey
                 FakeClient(error=LLMUnavailableError("ollama unreachable")))
 
     assert job.status == jobs_mod.FAILED
-    assert job.error is None  # the worker's generic message is applied by the queue, not here
+    assert job.error == jobs_mod.LLM_UNAVAILABLE_ERROR
     assert not (out_dir / "My Game" / "My Game Combined Summary.md").exists()
 
 

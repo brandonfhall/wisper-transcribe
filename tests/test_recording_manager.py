@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import wave
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 
 import pytest
@@ -15,7 +15,6 @@ from wisper_transcribe.models import RejoinAttempt, SegmentRecord
 from wisper_transcribe.recording_manager import (
     _validate_recording_id,
     append_marker,
-    append_segment,
     create_recording,
     delete_recording,
     link_transcript,
@@ -107,7 +106,7 @@ def test_load_returns_empty_when_none(tmp_path):
 
 def test_update_recording_status(tmp_path):
     rec = _make_recording(tmp_path)
-    ended = datetime.now(timezone.utc)
+    ended = datetime.now(UTC)
     update_recording_status(rec.id, "completed", tmp_path, ended_at=ended)
     r = load_recordings(tmp_path)[rec.id]
     assert r.status == "completed" and r.ended_at == ended
@@ -342,11 +341,11 @@ def test_stale_save_keeps_markers_segments_and_rejoins_appended_meanwhile(tmp_pa
     def other_writers():
         append_marker(rec.id, tmp_path)
         record_completed_wav_segment(rec.id, seg_path, rec.started_at, finalized=True, data_dir=tmp_path)
-        rm.append_rejoin(rec.id, RejoinAttempt(datetime.now(timezone.utc), 4006, 1), tmp_path)
+        rm.append_rejoin(rec.id, RejoinAttempt(datetime.now(UTC), 4006, 1), tmp_path)
 
     _join([threading.Thread(target=other_writers)])
     rec.status = "completed"
-    rec.ended_at = datetime.now(timezone.utc)
+    rec.ended_at = datetime.now(UTC)
     save_recording(rec, tmp_path)
 
     r = load_recordings(tmp_path)[rec.id]
@@ -364,7 +363,7 @@ def test_concurrent_appends_are_all_kept(tmp_path):
 
     def _append(i):
         rm.record_completed_wav_segment(rec.id, rm.segment_path_for(rec.id, i, tmp_path),
-                                        datetime.now(timezone.utc), finalized=True,
+                                        datetime.now(UTC), finalized=True,
                                         data_dir=tmp_path)
         append_marker(rec.id, tmp_path)
 
@@ -380,7 +379,7 @@ def test_concurrent_appends_are_all_kept(tmp_path):
 
 def test_record_completed_wav_segment_appends_and_returns_new_started_at(tmp_path):
     rec = _make_recording(tmp_path)
-    started_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    started_at = datetime(2026, 1, 1, tzinfo=UTC)
     path = tmp_path / "recordings" / rec.id / "combined" / "0000.wav"
     _write_wav(path)
 
@@ -398,7 +397,7 @@ def test_record_completed_wav_segment_parses_index_from_filename(tmp_path):
     rec = _make_recording(tmp_path)
     path = tmp_path / "recordings" / rec.id / "combined" / "0042.wav"
     _write_wav(path)
-    record_completed_wav_segment(rec.id, path, datetime.now(timezone.utc), finalized=False,
+    record_completed_wav_segment(rec.id, path, datetime.now(UTC), finalized=False,
                                  data_dir=tmp_path)
     [seg] = load_recordings(tmp_path)[rec.id].segment_manifest
     assert seg.index == 42 and seg.finalized is False
@@ -411,7 +410,7 @@ def test_record_completed_wav_segment_skips_zero_frame_and_unreadable(tmp_path):
     junk = tmp_path / "recordings" / rec.id / "combined" / "0001.wav"
     junk.write_bytes(b"not a wav")
     for p in (empty, junk):
-        record_completed_wav_segment(rec.id, p, datetime.now(timezone.utc), finalized=True,
+        record_completed_wav_segment(rec.id, p, datetime.now(UTC), finalized=True,
                                      data_dir=tmp_path)
     assert load_recordings(tmp_path)[rec.id].segment_manifest == []
 
@@ -420,7 +419,7 @@ def test_record_completed_wav_segment_swallows_errors_for_unknown_recording(tmp_
     path = tmp_path / "0000.wav"
     _write_wav(path)
     result = record_completed_wav_segment("00000000-0000-4000-8000-000000000000", path,
-                                          datetime.now(timezone.utc), finalized=True, data_dir=tmp_path)
+                                          datetime.now(UTC), finalized=True, data_dir=tmp_path)
     assert isinstance(result, datetime)
 
 
@@ -435,7 +434,7 @@ def test_hot_path_gives_up_quickly_when_the_database_is_busy(tmp_path):
     holder.execute("BEGIN IMMEDIATE")
     try:
         t0 = time.monotonic()
-        record_completed_wav_segment(rec.id, path, datetime.now(timezone.utc), finalized=True,
+        record_completed_wav_segment(rec.id, path, datetime.now(UTC), finalized=True,
                                      data_dir=tmp_path)
         assert time.monotonic() - t0 < 2.5
     finally:
@@ -456,7 +455,7 @@ def test_reconcile_on_startup_marks_active_sessions_failed(tmp_path):
     degraded = _make_recording(tmp_path)
     update_recording_status(degraded.id, "degraded", tmp_path)
     done = _make_recording(tmp_path)
-    update_recording_status(done.id, "completed", tmp_path, ended_at=datetime.now(timezone.utc))
+    update_recording_status(done.id, "completed", tmp_path, ended_at=datetime.now(UTC))
 
     reconcile_on_startup(tmp_path)
 
@@ -575,9 +574,9 @@ def test_capture_writes_keep_edits_made_during_recording(tmp_path):
     edited.name = "Session 12"
     save_recording(edited, tmp_path)
     rm.bind_recording_speaker(rec.id, "111", "", tmp_path)
-    rm.append_rejoin(rec.id, RejoinAttempt(timestamp=datetime.now(timezone.utc), close_code=4000,
+    rm.append_rejoin(rec.id, RejoinAttempt(timestamp=datetime.now(UTC), close_code=4000,
                                            attempt_number=1), tmp_path)
-    rm.update_recording_status(rec.id, "completed", tmp_path, ended_at=datetime.now(timezone.utc))
+    rm.update_recording_status(rec.id, "completed", tmp_path, ended_at=datetime.now(UTC))
     r = load_recordings(tmp_path)[rec.id]
     assert (r.name, r.notes, r.status) == ("Session 12", "the party split up", "completed")
 
@@ -602,7 +601,7 @@ def _write_segments(rec_dir: Path, frames_list, *, rows_for=None, combined=True)
         seg = rec_dir / "combined" / f"{i:04d}.wav"
         _write_wav(seg, n_frames=n)
         if rows_for and n > 0:
-            record_completed_wav_segment(rows_for, seg, datetime.now(timezone.utc),
+            record_completed_wav_segment(rows_for, seg, datetime.now(UTC),
                                          finalized=True, data_dir=rec_dir.parent.parent)
     if combined:
         _write_wav(rec_dir / "combined.wav", n_frames=sum(frames_list))
@@ -829,9 +828,7 @@ def _stored_campaign_id(rec_id, tmp_path):
 
 
 def test_transcribed_recording_campaign_follows_its_transcript(tmp_path, monkeypatch):
-    from wisper_transcribe import campaign_manager as cm
     from wisper_transcribe import transcript_locations, transcript_store
-    from wisper_transcribe.path_utils import get_output_dir
 
     rec, md = _transcribed_in_campaign(tmp_path, monkeypatch)
     tid = transcript_locations.locate_path(md).id
@@ -847,7 +844,6 @@ def test_transcribed_recording_campaign_follows_its_transcript(tmp_path, monkeyp
 
 
 def test_save_recording_keeps_a_transcribed_recordings_stored_campaign(tmp_path, monkeypatch):
-    from wisper_transcribe import campaign_manager as cm
 
     rec, md = _transcribed_in_campaign(tmp_path, monkeypatch)
     from wisper_transcribe import transcript_locations
@@ -1031,7 +1027,7 @@ def test_typed_recording_name_is_kept(tmp_path):
 
 
 def test_default_recording_name_uses_the_local_date():
-    started = datetime(2026, 3, 1, 23, 30, tzinfo=timezone.utc)
+    started = datetime(2026, 3, 1, 23, 30, tzinfo=UTC)
     assert rm.default_recording_name(None, started) == f"Recording {started.astimezone():%Y-%m-%d}"
 
 

@@ -730,7 +730,7 @@ def test_run_journal_job_rebuild_fails_when_provider_unavailable(tmp_path, out_d
 
     assert job.status == jobs_mod.FAILED
     assert job.error == jobs_mod.LLM_UNAVAILABLE_ERROR
-    assert any(line.startswith("LLM unavailable") for line in job.log_lines)
+    assert any(line.startswith("Journal update failed") for line in job.log_lines)
     assert "Keep this." in jpath.read_text(encoding="utf-8")
 
 

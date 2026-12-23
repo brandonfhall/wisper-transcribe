@@ -7,7 +7,7 @@ from pathlib import Path
 
 from wisper_transcribe.ml_worker import MLWorker
 
-from .model import COMPLETED, FAILED, Job
+from .model import COMPLETED, FAILED, Job, _set_job_error
 from .reporter import delegation
 
 log = logging.getLogger(__name__)
@@ -30,9 +30,9 @@ def run_relabel_job(job: Job, worker: MLWorker) -> None:
             if t.skipped:
                 job.append_log(f"  Skipped {t.stem}: {t.skipped}")
         job.status = COMPLETED
-    except InterruptedError:
+    except InterruptedError as exc:
         job.status = FAILED
-        job.error = "Cancelled"
+        _set_job_error(job, exc)
     finally:
         job.finished_at = datetime.now()
 
@@ -119,9 +119,9 @@ def _run_standalone_enroll(job: Job) -> None:
             )
         job.append_log("Speaker enrolled.")
         job.status = COMPLETED
-    except InterruptedError:
+    except InterruptedError as exc:
         job.status = FAILED
-        job.error = "Cancelled"
+        _set_job_error(job, exc)
     except Exception as exc:
         log.error("Standalone enroll job %s failed", job.id, exc_info=exc)
         job.status = FAILED
@@ -161,9 +161,9 @@ def _run_recording_enroll(job: Job) -> None:
             per_user_dir=Path(p["per_user_dir"]),
             data_dir=data_dir,
         )
-    except InterruptedError:
+    except InterruptedError as exc:
         job.status = FAILED
-        job.error = "Cancelled"
+        _set_job_error(job, exc)
         job.finished_at = datetime.now()
         return
     except Exception as exc:
@@ -278,9 +278,9 @@ def _run_wizard_enroll(job: Job) -> None:
             except Exception as exc:
                 log.warning("campaign relabel after enroll failed: %s", exc)
         job.status = COMPLETED
-    except InterruptedError:
+    except InterruptedError as exc:
         job.status = FAILED
-        job.error = "Cancelled"
+        _set_job_error(job, exc)
     except Exception:
         job.status = FAILED
         job.error = "Enrollment failed"

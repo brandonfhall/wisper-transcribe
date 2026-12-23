@@ -31,7 +31,7 @@ from . import progress
 
 
 # Module-level singleton — created once by setup_logging() at CLI startup.
-_logger: Optional["Logger"] = None
+_logger: Optional[Logger] = None
 
 
 class _LoggingBridge(logging.Handler):
@@ -44,7 +44,7 @@ class _LoggingBridge(logging.Handler):
     Logger, eliminating the race.
     """
 
-    def __init__(self, logger_instance: "Logger") -> None:
+    def __init__(self, logger_instance: Logger) -> None:
         super().__init__(level=logging.DEBUG)
         self._logger_inst = logger_instance
         self.setFormatter(logging.Formatter("%(levelname)-8s %(name)s: %(message)s"))

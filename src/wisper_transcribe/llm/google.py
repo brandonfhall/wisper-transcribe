@@ -5,9 +5,7 @@ output. SDK import path: `from google import genai`.
 """
 from __future__ import annotations
 
-import json
-
-from .base import LLMClient, _cut_off_error, _run_cancellable, _strip_json_fence
+from .base import LLMClient, _cut_off_error, _parse_json_reply, _run_cancellable
 from .errors import LLMResponseError, LLMUnavailableError
 
 
@@ -58,7 +56,8 @@ class GoogleClient(LLMClient):
             raise LLMUnavailableError(f"Google API error: {exc}") from exc
         # finish_reason is an enum whose name is MAX_TOKENS.
         candidates = getattr(resp, "candidates", None)
-        reason = getattr(candidates[0], "finish_reason", None) if isinstance(candidates, list) and candidates else None
+        reason = (getattr(candidates[0], "finish_reason", None)
+                  if isinstance(candidates, list) and candidates else None)
         if getattr(reason, "name", reason) == "MAX_TOKENS":
             raise _cut_off_error("Google", self.model)
         text = getattr(resp, "text", None)
@@ -70,10 +69,4 @@ class GoogleClient(LLMClient):
         return self._safe_generate(system=system, user=user)
 
     def complete_json(self, system: str, user: str, schema: dict) -> dict:
-        text = _strip_json_fence(self._safe_generate(system=system, user=user, schema=schema))
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise LLMResponseError(
-                f"Google JSON response did not parse: {exc}. Raw: {text[:200]!r}"
-            ) from exc
+        return _parse_json_reply("Google", self._safe_generate(system=system, user=user, schema=schema))

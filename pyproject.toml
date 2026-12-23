@@ -43,6 +43,7 @@ dev = [
     "pytest-cov",
     "pytest-xdist",          # parallel test runs (-n auto)
     "isort",
+    "ruff==0.17.8",          # lint; pinned so a new release can't fail CI
 ]
 macos = [
     "mlx-whisper",         # Apple Silicon GPU/ANE Whisper backend (macOS only)
@@ -97,3 +98,23 @@ omit = ["*/tests/*", "*/__main__.py"]
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+# Mistakes and dead code, not layout: a reformat would bury the history of
+# every line.
+select = ["E9", "F", "B", "C4", "PIE", "UP017", "UP035", "UP037", "UP041"]
+ignore = [
+    "B008",     # FastAPI's Form()/File() defaults
+    "B905",     # zip() without strict=
+    "B028",     # warnings.warn() without stacklevel
+    "C408",     # dict(a=1)
+    "B904",     # raise ... from: the CLI turns errors into messages, without a traceback
+]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]        # re-exports
+"tests/*" = ["B017"]

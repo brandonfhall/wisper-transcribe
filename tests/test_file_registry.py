@@ -642,7 +642,7 @@ def test_sync_skips_the_output_root_inside_the_data_dir(data):
 
 def test_drop_from_report(out):
     stray = _touch(out / "Nobody.summary.md")
-    owner = _owner("Session")
+    _owner("Session")
     summary = _touch(out / "Session.summary.md")
     fr.sync()
     summary.unlink()
@@ -1243,7 +1243,7 @@ def test_sync_registers_a_campaign_folders_companions_for_its_transcript(out):
 
 
 def test_sync_ignores_files_in_an_unclaimed_folder(out):
-    camp = create_campaign("Unclaimed")          # folder exists but is not claimed
+    create_campaign("Unclaimed")          # folder exists but is not claimed
     _touch(out / "Unclaimed" / "S.md")
     (out / "Unclaimed" / "S.summary.md").write_bytes(b"x")
 

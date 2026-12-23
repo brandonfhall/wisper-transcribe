@@ -92,7 +92,7 @@ def speakers_list():
 
     click.echo(f"{'Name':<20} {'Role':<12} {'Enrolled':<12} {'Source'}")
     click.echo("-" * 60)
-    for name, p in sorted(profiles.items()):
+    for _key, p in sorted(profiles.items()):
         click.echo(f"{p.display_name:<20} {p.role:<12} {p.enrolled_date:<12} {p.enrollment_source}")
 
 

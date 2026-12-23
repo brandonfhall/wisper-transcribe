@@ -13,7 +13,7 @@ from . import (
 )
 from .campaign_paths import transcript_dirs
 from .config import get_output_root
-from .transcript_locations import Located, locate
+from .transcript_locations import Located, locate_many
 
 
 def _companion_stem(name: str) -> Optional[str]:
@@ -109,9 +109,8 @@ def needs_attention(output_dir: Optional[Path] = None,
         present_ids = [r[0] for r in conn.execute(
             "SELECT id FROM transcripts WHERE missing_since IS NULL ORDER BY id")]
 
-    misplaced = [loc for loc in (locate(tid, data_dir=data_dir, output_dir=output_dir)
-                                 for tid in present_ids)
-                 if loc is not None and loc.misplaced]
+    located = locate_many(present_ids, data_dir=data_dir, output_dir=output_dir)
+    misplaced = [loc for loc in located.values() if loc.misplaced]
 
     pending_folders: list[PendingFolderRename] = []
     folder_taken: list[tuple[int, str, str]] = []

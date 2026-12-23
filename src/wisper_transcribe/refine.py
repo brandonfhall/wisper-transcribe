@@ -15,7 +15,8 @@ import difflib
 import re
 import warnings
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
+from collections.abc import Iterable
 
 from . import progress
 from .llm import LLMClient
@@ -425,7 +426,7 @@ def render_diff(original: str, modified: str, *, colour: bool = True,
     RESET = "\x1b[0m"
     out = []
     for line in diff:
-        if line.startswith("---") or line.startswith("+++"):
+        if line.startswith(("---", "+++")):
             out.append(f"{CYAN}{line}{RESET}")
         elif line.startswith("@@"):
             out.append(f"{CYAN}{line}{RESET}")

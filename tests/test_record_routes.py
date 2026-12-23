@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ._flac_mock import frames as combined_frames, install as install_flac_mock
+from datetime import UTC
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +24,6 @@ def _mock_flac_encode(monkeypatch):
 @pytest.fixture()
 def client(tmp_path):
     """TestClient with server.json writing patched to tmp_path."""
-    import wisper_transcribe.web.app as app_module
     (tmp_path / "output").mkdir()  # the root get_output_root() resolves to
     with patch("wisper_transcribe.config.get_data_dir", return_value=tmp_path), \
          patch("wisper_transcribe.web.routes.record.get_data_dir", return_value=tmp_path):
@@ -1214,7 +1214,6 @@ def test_recording_detail_returns_200(client):
 def test_recording_detail_shows_retranscribe_button_when_transcribed(client):
     """The Re-transcribe button appears when status is 'transcribed'."""
     c, tmp_path = client
-    from wisper_transcribe.recording_manager import create_recording, save_recording
     from wisper_transcribe.path_utils import get_output_dir
     from wisper_transcribe.recording_manager import link_transcript
     from ._seed import seed_recording
@@ -1244,13 +1243,13 @@ def test_recording_detail_no_retranscribe_button_when_completed(client):
 
 def test_recording_detail_shows_duration(client):
     """The status strip shows elapsed duration between started_at and ended_at."""
-    from datetime import timedelta, timezone
+    from datetime import timedelta
     from wisper_transcribe.recording_manager import create_recording, save_recording
 
     c, tmp_path = client
     rec = create_recording("VC1", "G1", data_dir=tmp_path)
     rec.status = "completed"
-    rec.ended_at = rec.started_at.astimezone(timezone.utc) + timedelta(minutes=1, seconds=57)
+    rec.ended_at = rec.started_at.astimezone(UTC) + timedelta(minutes=1, seconds=57)
     save_recording(rec, tmp_path)
     resp = c.get(f"/recordings/{rec.id}")
     assert resp.status_code == 200
@@ -1603,7 +1602,7 @@ def test_enroll_unknown_speaker_enqueues_job(client):
     from unittest.mock import patch
 
     from wisper_transcribe.recording_manager import create_recording, save_recording
-    from wisper_transcribe.web.jobs import JOB_ENROLL, JobQueue
+    from wisper_transcribe.web.jobs import JOB_ENROLL
 
     c, tmp_path = client
     rec = create_recording("VC1", "G1", data_dir=tmp_path)
@@ -1713,7 +1712,6 @@ def test_transcribe_recording_handoff(client):
         create_recording,
         load_recordings,
         save_recording,
-        update_recording_status,
     )
 
     c, tmp_path = client
@@ -2301,7 +2299,6 @@ def test_recording_retranscribe_writes_where_a_misplaced_md_is(client):
 
 def test_recording_hand_off_folder_taken_redirects(client):
     """A campaign folder wisper doesn't own refuses the hand-off."""
-    from wisper_transcribe.campaign_manager import create_campaign
     from wisper_transcribe.path_utils import get_output_dir
 
     from ._seed import seed_recording
@@ -2422,7 +2419,7 @@ def test_recording_purge_removes_campaign_entry(client):
     from wisper_transcribe.campaign_manager import (
         create_campaign, get_transcripts_for_campaign,
     )
-    from ._seed import assign_campaign, seed_recording
+    from ._seed import assign_campaign
     c, tmp_path = client
     rec, paths = _make_transcribed_recording_with_files(tmp_path)
     # campaign_manager resolves the data dir itself (WISPER_DATA_DIR, from conftest).
@@ -2479,7 +2476,7 @@ def test_recover_routes_reject_bad_ids(client, payload):
 
 def _trimmed_recording(tmp_path, *, transcribed=False):
     """A recording whose segments were deleted by a trim; only combined.wav remains."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from wisper_transcribe.recording_manager import (
         record_completed_wav_segment, trim_recording_audio,
@@ -2497,7 +2494,7 @@ def _trimmed_recording(tmp_path, *, transcribed=False):
             wf.setsampwidth(2)
             wf.setframerate(16000)
             wf.writeframes(b"\x00\x00" * 320)
-        record_completed_wav_segment(rec.id, seg, datetime.now(timezone.utc), finalized=True,
+        record_completed_wav_segment(rec.id, seg, datetime.now(UTC), finalized=True,
                                      data_dir=tmp_path)
     with wave.open(str(rec_dir / "combined.wav"), "wb") as wf:
         wf.setnchannels(1)

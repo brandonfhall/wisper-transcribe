@@ -1,6 +1,6 @@
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -644,7 +644,6 @@ def test_newly_enrolled_speaker_appears_for_subsequent_speakers(
 @patch("wisper_transcribe.audio_utils.load_wav_for_whisper")
 def test_transcribe_passes_hotwords(_mock_load):
     """The hotwords list reaches model.transcribe() as one string (faster-whisper's type)."""
-    from unittest.mock import MagicMock
     mock_model = MagicMock()
     mock_model.transcribe.return_value = (iter([]), MagicMock(duration=1.0))
 
@@ -660,7 +659,6 @@ def test_transcribe_passes_hotwords(_mock_load):
 @patch("wisper_transcribe.audio_utils.load_wav_for_whisper")
 def test_transcribe_passes_initial_prompt(_mock_load):
     """initial_prompt string is forwarded to model.transcribe()."""
-    from unittest.mock import MagicMock
     mock_model = MagicMock()
     mock_model.transcribe.return_value = (iter([]), MagicMock(duration=1.0))
 
@@ -676,7 +674,6 @@ def test_transcribe_passes_initial_prompt(_mock_load):
 @patch("wisper_transcribe.audio_utils.load_wav_for_whisper")
 def test_transcribe_hotwords_none_by_default(_mock_load):
     """hotwords defaults to None (not passed as a non-None value)."""
-    from unittest.mock import MagicMock
     mock_model = MagicMock()
     mock_model.transcribe.return_value = (iter([]), MagicMock(duration=1.0))
 
@@ -1069,10 +1066,9 @@ def _run_drain_with_messages(messages: list) -> str:
     """
     import io
     import queue as _queue_mod
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import patch
     from pathlib import Path
 
-    from wisper_transcribe.models import TranscriptionSegment
     from wisper_transcribe.pipeline import _run_parallel_transcribe_diarize
 
     # Build a simple queue pre-loaded with the desired messages.
@@ -1173,7 +1169,6 @@ def test_drain_bar_deduplicates_identical_frames():
 
 def test_drain_log_is_reported_not_written_to_stderr():
     """Log-type messages must NOT appear in stderr — they go through progress.log()."""
-    import io
     from unittest.mock import patch as _patch
 
     reported: list[str] = []
@@ -1545,7 +1540,6 @@ def test_process_file_reports_profiles_from_old_model(
     tmp_path, monkeypatch, capsys,
 ):
     """Untagged (old-model) profiles are named in the log as skipped."""
-    import json
 
     from wisper_transcribe.models import AlignedSegment, DiarizationSegment
     from wisper_transcribe.pipeline import process_file

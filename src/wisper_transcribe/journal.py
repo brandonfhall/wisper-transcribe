@@ -49,7 +49,8 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
+from collections.abc import Callable
 
 import yaml
 
@@ -69,6 +70,7 @@ from .journal_files import (
 )
 from .llm import LLMClient
 from .models import SpeakerProfile
+from .summarize import roster_lines
 from .transcript_locations import find_by_stem
 
 log = logging.getLogger(__name__)
@@ -179,9 +181,10 @@ def journal_path(slug: str, data_dir: Optional[Path] = None, *,
         return lookup(c)
 
 
-def _summary_path(campaign_id: int, stem: str, data_dir: Optional[Path] = None) -> Optional[Path]:
+def _summary_path(campaign_id: int, stem: str, data_dir: Optional[Path] = None,
+                  conn: Optional[sqlite3.Connection] = None) -> Optional[Path]:
     """The ``<stem>.summary.md`` sidecar of a campaign's session, or None."""
-    found = find_by_stem(stem, campaign_id=campaign_id, data_dir=data_dir)
+    found = find_by_stem(stem, conn, campaign_id=campaign_id, data_dir=data_dir)
     if not found:
         return None
     return found[0].companion(".summary.md")
@@ -490,12 +493,12 @@ def unjournalled_sessions(slug: str, data_dir: Optional[Path] = None) -> list[st
     cid = row[0]
     journaled = set(journaled_stems(safe, data_dir))
     out: list[str] = []
-    for stem in get_transcripts_for_campaign(safe, data_dir):
-        if stem in journaled:
-            continue
-        summary = _summary_path(cid, stem, data_dir)
-        if summary is not None and summary.exists():
-            out.append(stem)
+    stems = [s for s in get_transcripts_for_campaign(safe, data_dir) if s not in journaled]
+    with db.connection(data_dir) as conn:
+        for stem in stems:
+            summary = _summary_path(cid, stem, data_dir, conn)
+            if summary is not None and summary.exists():
+                out.append(stem)
     return out
 
 
@@ -503,22 +506,11 @@ def unjournalled_sessions(slug: str, data_dir: Optional[Path] = None) -> list[st
 # LLM prompt
 # ---------------------------------------------------------------------------
 
-def _roster_lines(profiles: dict[str, SpeakerProfile]) -> str:
-    if not profiles:
-        return "(no speakers enrolled)"
-    out = []
-    for p in profiles.values():
-        role = f" [{p.role}]" if p.role else ""
-        note = f" — {p.notes}" if p.notes else ""
-        out.append(f"- {p.display_name}{role}{note}")
-    return "\n".join(out)
-
-
 def _user_prompt(current_body: str, session_stem: str, summary_md: str,
                  profiles: dict[str, SpeakerProfile]) -> str:
     journal_block = current_body.strip() or "(none yet — start a new journal)"
     return (
-        f"Enrolled speakers (the players):\n{_roster_lines(profiles)}\n\n"
+        f"Enrolled speakers (the players):\n{roster_lines(profiles)}\n\n"
         f"=== CURRENT CAMPAIGN JOURNAL (rewrite and extend this) ===\n"
         f"{journal_block}\n\n"
         f"=== NEW SESSION TO FOLD IN — {session_stem} ===\n"
@@ -579,12 +571,7 @@ def _fold_session(slug: str, client: LLMClient, profiles: dict[str, SpeakerProfi
                   session_stem: Optional[str], data_dir: Optional[Path],
                   fresh: bool) -> Optional[JournalResult]:
     """One attempt at :func:`update_journal`."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        raise ValueError(f"Invalid campaign slug: {slug!r}")
-    if safe not in load_campaigns(data_dir):
-        raise KeyError(f"Campaign {safe!r} not found")
-
+    safe = _check_campaign(slug, data_dir)
     output = get_output_root()
     adopted = adopt_legacy_journal(safe, data_dir, output)
     if adopted not in ("none", "adopted"):

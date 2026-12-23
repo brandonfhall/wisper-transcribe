@@ -107,7 +107,7 @@ def test_transcript_dirs_lists_the_external_folder_and_skips_an_offline_one(vaul
     offline_root.mkdir()
     off = _seed.seed_campaign("Offline", root_path=offline_root, claimed=True)
     shutil.rmtree(offline_root)
-    dirs = dict((c, p) for p, c in campaign_paths.transcript_dirs())
+    dirs = {c: p for p, c in campaign_paths.transcript_dirs()}
     assert dirs[cid] == vault / "Transcripts"
     assert off not in dirs
 
@@ -225,7 +225,7 @@ def test_a_session_cannot_take_the_journals_name(vault):
 # ---------------------------------------------------------------------------
 
 def test_audio_for_an_external_campaign_goes_in_the_data_dir(vault):
-    cid = _campaign(vault, claimed=True)
+    _campaign(vault, claimed=True)
     md = _write_session(vault / "Transcripts", "Session 1")
     tid = ts.register(md, origin="job")
     target = ts.audio_target(md)

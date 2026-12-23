@@ -10,6 +10,7 @@ SRC = Path(__file__).parent.parent / "src" / "wisper_transcribe"
 # it. New storage modules go in this list.
 LAYERS = (
     "atomic_files",
+    "frontmatter",
     "journal_files",
     "db",
     "campaign_paths",

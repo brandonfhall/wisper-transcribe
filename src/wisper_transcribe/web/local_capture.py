@@ -38,9 +38,10 @@ import sys
 import threading
 import time
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Optional
+from collections.abc import Callable, Iterator
 
 import numpy as np
 
@@ -397,8 +398,8 @@ class LocalCaptureManager:
         # Per-track jitter-buffer state and capture-health counters, reset
         # each session. Touched only by the tick thread (and switch_device,
         # which only clears a flag).
-        self._primed: dict[str, bool] = {t: False for t in _TRACKS}
-        self._underruns: dict[str, int] = {t: 0 for t in _TRACKS}
+        self._primed: dict[str, bool] = dict.fromkeys(_TRACKS, False)
+        self._underruns: dict[str, int] = dict.fromkeys(_TRACKS, 0)
         self._max_tick_gap_s = 0.0
         self._ticks = 0
         self._discontinuity_totals: dict[str, int] = {}
@@ -516,12 +517,12 @@ class LocalCaptureManager:
         }
         self._combined_dir = rec_dir / "combined"
         self._combined_writer = SegmentedWavWriter(stream_dir=self._combined_dir)
-        self._combined_segment_started_at = datetime.now(timezone.utc)
+        self._combined_segment_started_at = datetime.now(UTC)
 
         with self._level_lock:
             self._level_peaks = {"mic": 0.0, "system": 0.0}
-        self._primed = {t: False for t in _TRACKS}
-        self._underruns = {t: 0 for t in _TRACKS}
+        self._primed = dict.fromkeys(_TRACKS, False)
+        self._underruns = dict.fromkeys(_TRACKS, 0)
         self._max_tick_gap_s = 0.0
         self._ticks = 0
         self._discontinuity_totals = {}
@@ -646,7 +647,7 @@ class LocalCaptureManager:
                  track, device_id, recording.id)
 
     def _capture_loop(
-        self, track: str, device_id: str, fifo: "_ByteFifo", event: threading.Event
+        self, track: str, device_id: str, fifo: _ByteFifo, event: threading.Event
     ) -> None:
         resampler: Optional[StreamResampler] = None
         try:
@@ -891,7 +892,7 @@ class LocalCaptureManager:
                 log.error("Could not join the segments of recording %s", recording.id, exc_info=True)
                 merged = None
                 recording.status = "failed"
-                recording.ended_at = datetime.now(timezone.utc)
+                recording.ended_at = datetime.now(UTC)
                 update_recording_status(recording.id, "failed", self._data_dir,
                                         ended_at=recording.ended_at)
             if merged is not None:
@@ -914,7 +915,7 @@ class LocalCaptureManager:
         became_completed = recording.status in ACTIVE_STATUSES
         if became_completed:
             recording.status = "completed"
-            recording.ended_at = datetime.now(timezone.utc)
+            recording.ended_at = datetime.now(UTC)
 
         # combined.flac's path is derived from the layout; only the status
         # change needs writing, and a terminal status set earlier is kept.

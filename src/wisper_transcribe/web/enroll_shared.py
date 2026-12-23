@@ -22,7 +22,8 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
+from collections.abc import Callable
 from wisper_transcribe.transcript_store import save_transcript
 
 log = logging.getLogger(__name__)
@@ -283,7 +284,6 @@ def apply_renames(
 
     Returns a ``RenameResult`` whose ``groups`` go to ``enroll_profiles()``.
     """
-    import json as _json
     from collections import Counter
 
     from wisper_transcribe.formatter import parse_transcript_blocks, rewrite_transcript_blocks
@@ -422,7 +422,7 @@ def rename_speaker(md_path: Path, old_name: str, new_name: str) -> None:
         current = resolve_current_names(md_path, diar, segments)
         labels = [label for label, name in current.items() if name == old_name]
         if labels:
-            apply_renames(md_path, segments, {label: new_name for label in labels},
+            apply_renames(md_path, segments, dict.fromkeys(labels, new_name),
                           source="manual")
             return
     content = md_path.read_text(encoding="utf-8")
@@ -490,6 +490,9 @@ def enroll_profiles(
             return stored[label]
         return extract_embedding(_wav(), segments, label, device)
 
+    def _average(vectors: list):
+        return vectors[0] if len(vectors) == 1 else np.mean(vectors, axis=0)
+
     legacy_map: Optional[dict] = None
 
     def _clip_source(first_label: str) -> Optional[Path]:
@@ -523,9 +526,8 @@ def enroll_profiles(
             profile_exists = profile_key in existing_profiles
             try:
                 if profile_exists:
-                    embeddings = [_vector(label) for label in raw_labels]
-                    avg = embeddings[0] if len(embeddings) == 1 else np.mean(embeddings, axis=0)
-                    update_embedding(profile_key, avg, data_dir=data_dir)
+                    update_embedding(profile_key, _average([_vector(lb) for lb in raw_labels]),
+                                     data_dir=data_dir)
                 else:
                     extra: dict = {}
                     if md_path is not None:
@@ -533,33 +535,23 @@ def enroll_profiles(
                             "clip_source": _clip_source(raw_labels[0]),
                             "source_name": md_path.stem,
                         }
-                    if len(raw_labels) == 1 and raw_labels[0] not in stored:
-                        existing_profiles[profile_key] = enroll_speaker(
-                            name=profile_key,
-                            display_name=display_name,
-                            role="",
-                            audio_path=wav_path,
-                            segments=segments,
-                            speaker_label=raw_labels[0],
-                            device=device,
-                            data_dir=data_dir,
-                            **extra,
-                        )
-                    else:
-                        embeddings = [_vector(label) for label in raw_labels]
-                        avg = embeddings[0] if len(embeddings) == 1 else np.mean(embeddings, axis=0)
-                        existing_profiles[profile_key] = enroll_speaker(
-                            name=profile_key,
-                            display_name=display_name,
-                            role="",
-                            audio_path=wav_path,
-                            segments=segments,
-                            speaker_label=raw_labels[0],
-                            device=device,
-                            data_dir=data_dir,
-                            embedding=avg,
-                            **extra,
-                        )
+                    # One label to extract is left to enroll_speaker, which
+                    # does it itself; otherwise pass the (averaged) vector.
+                    embedding = None
+                    if len(raw_labels) > 1 or raw_labels[0] in stored:
+                        embedding = _average([_vector(label) for label in raw_labels])
+                    existing_profiles[profile_key] = enroll_speaker(
+                        name=profile_key,
+                        display_name=display_name,
+                        role="",
+                        audio_path=wav_path,
+                        segments=segments,
+                        speaker_label=raw_labels[0],
+                        device=device,
+                        data_dir=data_dir,
+                        embedding=embedding,
+                        **extra,
+                    )
             except InterruptedError:
                 raise  # Stop: not one failed profile
             except Exception as exc:

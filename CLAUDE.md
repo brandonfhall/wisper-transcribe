@@ -58,6 +58,10 @@ Commits (and pushing the feature branch) are authorized as part of completing an
 # With coverage (matches CI)
 .venv/bin/pytest tests/ --cov --cov-report=term-missing
 
+# Lint (matches CI; mistakes and dead code, not layout: don't reformat)
+.venv/bin/ruff check . --fix         # Mac/Linux
+.venv\Scripts\ruff check . --fix     # Windows
+
 # Run web server
 wisper server --reload                # dev mode; http://localhost:8080
 
@@ -147,6 +151,8 @@ Full list in `docs/configuration.md`. The ones that affect code: `WISPER_DATA_DI
 - **One job at a time.** `_model`, `_pipeline`, `_embedding_model`, and `word_alignment._fa_model`/`_fa_processor` are module-level globals — not thread-safe. `JobQueue` runs one job at a time intentionally; this covers every job type, including `JOB_LIVE`, which holds the slot for a whole live-recording session. With `ml_worker` on (default) the web queue runs the four GPU functions in one warm spawned child (`ml_worker.py`) so Stop can terminate it and free the GPU; the child holds those model caches, and delegation is thread-local (`ml_worker.delegating()`), so the CLI, live recording, and request threads never delegate.
 - **Transcript output dir:** an upload goes to the output root — `WISPER_OUTPUT_DIR`, else the `output_dir` setting, else `data_dir/output/` — or, with a campaign, into that campaign's folder. Never `input_path.parent` or the working directory. Resolve it with `campaign_folders.ensure_folder(campaign_id)` for a campaign, else `config.get_output_root()`, which never creates the root. A campaign's folder can be outside the output root (`campaigns.root_path`/`subfolder`): find it with `campaign_paths.campaign_dir()`, never `output / folder`, and name its documents after `campaigns.folder`, never the directory's name. Catch `RootUnavailableError` before `FileNotFoundError`.
 - **Storage modules import only downward.** `tests/test_layers.py` lists the order; add a new storage module to it, and put a function two layers need in the lower one. An import inside a function counts.
+- **Look up many transcripts with `transcript_locations.locate_many()`**, never `locate()` in a loop; a test fails if a list page's query count grows with the number of sessions.
+- **Routes look up their object with a shared helper** (`_require_campaign()`, `_located()`, `_present()`, `_recording_or_redirect()`, `_finished_job()`) that raises `EarlyResponse`; don't paste the validate/404 block.
 - **Database access only through `db.py`.** `db.connect()` / `db.transaction()` set `foreign_keys=ON` (off by default in SQLite) and the other pragmas; a test fails on any other `sqlite3.connect`. Every load-modify-save uses `db.transaction()` (`BEGIN IMMEDIATE`), and never holds it across ML or LLM work. Stored paths go through `db.to_rel()`/`from_rel()`.
 - **Rewrite a transcript or summary only with `transcript_store.save_transcript()`/`save_summary()`.** They write atomically and reindex it for search; `test_transcript_writes_reindex` lists every other `atomic_write_text()` target. Indexing is otherwise the backfill worker's job (it's disabled in tests; call `search_index.run_backfill()`).
 - **Every file wisper owns is a `files` row.** Register a file right after writing it (`file_registry.add_if_owned`), move it with `file_registry.move`, and delete by reading `paths_for_delete` inside the owner's delete transaction, then `unlink_paths` after commit. `sync()` (run by reconcile) picks up files written before a crash and never deletes.

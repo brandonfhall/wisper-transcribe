@@ -1055,7 +1055,6 @@ def relink(old_id: int, new_md: Path, data_dir: Optional[Path] = None) -> list[P
     if not new_md.is_file():
         raise KeyError(f"No transcript file named {new_md.stem!r}")
     new_stem = nfc(new_md.stem)
-    new_dir = new_md.parent
     old_loc = locate(old_id, data_dir=data_dir)
     if old_loc is None:
         raise KeyError(f"No transcript with id {old_id}")

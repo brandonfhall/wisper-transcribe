@@ -15,7 +15,8 @@ import re
 import sys
 import threading
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Optional, TextIO
+from typing import Any, Optional, TextIO
+from collections.abc import Callable, Iterator
 
 from tqdm import tqdm
 

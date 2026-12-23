@@ -42,7 +42,8 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Iterator, Literal, Optional
+from typing import Literal, Optional
+from collections.abc import Iterable, Iterator
 
 from . import db
 
@@ -82,7 +83,7 @@ _OWNER_COLUMN: dict[str, str] = {
     "profile": "profile_id", "campaign": "campaign_id",
 }
 _OWNER_OF_KIND: dict[str, str] = {
-    **{k: "transcript" for k in _OUTPUT_KINDS},
+    **dict.fromkeys(_OUTPUT_KINDS, "transcript"),
     "combined": "recording", "per_user": "recording", "live_draft": "recording",
     "listen": "recording",
     "reference_clip": "profile", "journal": "campaign",
@@ -310,21 +311,21 @@ class Owner:
 
     @classmethod
     def for_profile_key(cls, key: str, conn: Optional[sqlite3.Connection] = None, *,
-                        data_dir: Optional[Path] = None) -> Optional["Owner"]:
+                        data_dir: Optional[Path] = None) -> Optional[Owner]:
         with _use(conn, data_dir, write=False) as c:
             row = c.execute("SELECT id FROM profiles WHERE key = ?", (_nfc(key),)).fetchone()
         return cls("profile", row["id"]) if row else None
 
     @classmethod
     def for_campaign_slug(cls, slug: str, conn: Optional[sqlite3.Connection] = None, *,
-                          data_dir: Optional[Path] = None) -> Optional["Owner"]:
+                          data_dir: Optional[Path] = None) -> Optional[Owner]:
         with _use(conn, data_dir, write=False) as c:
             row = c.execute("SELECT id FROM campaigns WHERE slug = ?", (_nfc(slug),)).fetchone()
         return cls("campaign", row["id"]) if row else None
 
     @classmethod
     def for_recording(cls, rec_id: str, conn: Optional[sqlite3.Connection] = None, *,
-                      data_dir: Optional[Path] = None) -> Optional["Owner"]:
+                      data_dir: Optional[Path] = None) -> Optional[Owner]:
         with _use(conn, data_dir, write=False) as c:
             row = c.execute("SELECT id FROM recordings WHERE id = ?", (rec_id,)).fetchone()
         return cls("recording", row["id"]) if row else None
@@ -1130,7 +1131,7 @@ def _sync(report: SyncReport, data: Path, output: Path, data_dir_arg: Optional[P
         batch = refresh_rows[start:start + _SYNC_BATCH]
         try:
             with _use(None, data_dir_arg, write=True, busy_timeout_ms=busy_timeout_ms) as c:
-                for r, size, mtime in batch:
+                for r, _size, _mtime in batch:
                     new = _stat(r.path, r.kind)
                     if new[0] is None:
                         continue

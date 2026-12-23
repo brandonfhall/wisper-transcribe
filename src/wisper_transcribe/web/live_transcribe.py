@@ -17,7 +17,8 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
+from collections.abc import Callable
 
 import numpy as np
 
@@ -293,7 +294,7 @@ def commit_and_transcribe(
     mic_label: str = "You",
     other_label: str = "Other",
     noise_floor: float = NOISE_FLOOR_RMS,
-    labeler: Optional["LiveSpeakerLabeler"] = None,
+    labeler: Optional[LiveSpeakerLabeler] = None,
     hotwords: Optional[list[str]] = None,
     attribute: Optional[Callable[[int, int, float], Optional[str]]] = None,
 ) -> list[LiveLine]:
@@ -375,7 +376,7 @@ def run_live_loop(
     sleep_fn: Callable[[float], None] = time.sleep,
     get_noise_floor: Callable[[], float] = lambda: NOISE_FLOOR_RMS,
     on_warning: Optional[Callable[[str], None]] = None,
-    labeler: Optional["LiveSpeakerLabeler"] = None,
+    labeler: Optional[LiveSpeakerLabeler] = None,
     hotwords: Optional[list[str]] = None,
     attribute: Optional[Callable[[int, int, float], Optional[str]]] = None,
 ) -> None:

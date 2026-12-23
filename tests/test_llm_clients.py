@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import types
 from unittest.mock import MagicMock, patch
 
@@ -99,7 +100,6 @@ def _fake_stream_context(chunks: list[dict], raise_on_enter: Exception | None = 
     ``httpx.HTTPError`` subclass instance to simulate a connection failure, or
     ``raise_on_read`` to simulate a timeout while reading chunks.
     """
-    import httpx as _httpx
 
     resp = MagicMock()
     resp.raise_for_status = MagicMock()
@@ -681,7 +681,7 @@ def test_google_generate_error_raises_unavailable(monkeypatch):
 # OllamaClient cancellation via the thread-local cancel scope
 # ---------------------------------------------------------------------------
 
-def _blocking_stream_context(started: "threading.Event", release: "threading.Event"):
+def _blocking_stream_context(started: threading.Event, release: threading.Event):
     """A stream whose iteration blocks until ``release`` is set.
 
     ``started`` is set once the reader is inside the stream, so a test can

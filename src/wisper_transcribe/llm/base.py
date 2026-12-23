@@ -13,11 +13,13 @@ Every concrete client must:
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from .. import progress
 from .cancel import current_cancel_event, raise_if_cancelled
@@ -87,6 +89,26 @@ def _strip_json_fence(text: str) -> str:
     text = text.strip()
     m = re.match(r"^```(?:json)?\s*\n?(.*?)\n?```\s*$", text, re.DOTALL)
     return m.group(1).strip() if m else text
+
+
+def _parse_json_reply(provider: str, text: str) -> dict:
+    """A JSON reply's content; ``LLMResponseError`` when it doesn't parse."""
+    text = _strip_json_fence(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise LLMResponseError(
+            f"{provider} JSON response did not parse: {exc}. Raw: {text[:200]!r}"
+        ) from exc
+
+
+def _chat_messages(system: str, user: str) -> list[dict]:
+    """The prompts as chat messages, as every provider but Anthropic and Google
+    takes them."""
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
 
 
 class LLMClient(ABC):
