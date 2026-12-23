@@ -163,14 +163,17 @@ Records your microphone and the machine's system audio (the other side of a call
 
 The **Local capture** card appears only when the extra is installed and devices are detected. To start:
 
-1. Pick a microphone and a system-audio device (your OS defaults are preselected).
-2. Optionally set a **session name** (used as the transcript title) and a campaign. Left blank, the session is named after its campaign and the date, e.g. `Curse of Strahd 2026-03-07`, or `Recording 2026-03-07` without a campaign.
-3. Optionally pick yourself under **This is me** so your lines show your name instead of "You". The choice is remembered.
+1. Optionally set a **session name** (used as the transcript title) and a campaign. Left blank, the session is named after its campaign and the date, e.g. `Curse of Strahd 2026-03-07`, or `Recording 2026-03-07` without a campaign.
+2. Under **Inputs and who's on them**, pick a microphone and a system-audio device (your OS defaults are preselected).
+3. Set **Who's on it** for each input. It appears once you have enrolled speakers, decides the names in the live preview, and is remembered:
+   - **A person**: every line from that input shows their name. Use it when only they use that input.
+   - **Detect voices**: each line is matched to your enrolled speakers. Use it when several people share the input, such as a table around one mic or a group call. This is the default for system audio.
+   - **Just me, shown as "You"** (microphone only): the default for the mic.
 4. Click **Start local recording**.
 
 While recording:
 
-- **Live preview** — lines appear a few seconds after each pause, labelled **You** (mic) or the system-audio speaker by whichever track is louder. A system-audio voice that matches an enrolled speaker shows their name; any other voice shows **Other**. Only profiles in the recording's campaign are matched, when it has one. Names are a best guess and can be wrong when two people talk at once. The full transcript after **Transcribe** decides who said what. The preview uses the same vocabulary as Transcribe (the recording's campaign plus the global list), so names and places are spelled the same way.
+- **Live preview** — lines appear a few seconds after each pause, named by who is on the louder input. On an input set to **Detect voices**, a voice that matches an enrolled speaker shows their name and any other voice shows **Other**. Only profiles in the recording's campaign are matched, when it has one, and someone pinned to an input is never detected on the other. Names are a best guess and can be wrong when two people talk at once. The full transcript after **Transcribe** decides who said what. The preview uses the same vocabulary as Transcribe (the recording's campaign plus the global list), so names and places are spelled the same way.
 - **Noise floor** slider and **level gauges** — audio below the floor is ignored, so room noise isn't transcribed as speech. A gauge turns green when its level clears the floor. Changes apply immediately, and a reload keeps the session's setting. Both use a 0–100 scale: 100 is the loudest a recording can be (0 dBFS; louder clips), 0 is −60 dBFS or quieter, and each step is the same loudness change. Speech usually reads 40–70 and room noise under 25; the default floor is 32.
 - **Switch device** — change the microphone or system-audio device without stopping: pick it in the active-session panel's **Switch device** card and click **Switch**. The session keeps recording (segments, mix, and live transcript continue) with a brief gap on the switched track. If a track's device died or sent nothing for 5 seconds and left the session **DEGRADED**, switching that track back to a working device returns it to **RECORDING**.
 - **Add marker** — bookmarks the current moment; markers are listed on the recording's detail page. Reloading the Record page mid-session puts earlier markers back into the ticker, in time order among the transcript lines.

@@ -116,7 +116,7 @@ The sheet lists rows marked `discriminating` first: those are the words where th
 
 ## Measuring live per-speaker labeling offline
 
-The live preview names system-track speakers by embedding each committed system-track utterance, assigning it to a per-session voice pool (cosine against running-mean centroids), and matching pool voices to enrolled profiles. `scripts/live_diarization_eval.py` replays a recorded transcript in live-sized utterances through that same pool and scores it against the transcript's final pyannote pass (output goes to `live-diarization-eval/`, which is gitignored). Its default threshold is the one the live preview ships with:
+On an input set to **Detect voices**, the live preview names speakers by embedding each committed utterance, assigning it to a per-session voice pool (cosine against running-mean centroids), and matching pool voices to enrolled profiles. `scripts/live_diarization_eval.py` replays a recorded transcript in live-sized utterances through that same pool and scores it against the transcript's final pyannote pass (output goes to `live-diarization-eval/`, which is gitignored). Its default threshold is the one the live preview ships with:
 
 ```bash
 python scripts/live_diarization_eval.py run <transcript-id-or-stem>

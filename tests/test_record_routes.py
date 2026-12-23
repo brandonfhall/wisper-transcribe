@@ -979,16 +979,17 @@ def test_record_page_preselects_default_mic_and_loopback_device(client):
     assert '<option value="loop1" >Speakers A (loopback)</option>' in resp.text
 
 
-def test_record_page_hides_this_is_me_when_no_profiles(client):
+def test_record_page_hides_who_is_on_each_input_when_no_profiles(client):
     c, _ = client
     fake_result = {"microphones": [], "loopbacks": [], "available": True}
     with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_result), \
          patch("wisper_transcribe.speaker_manager.load_profiles", return_value={}):
         resp = c.get("/record")
-    assert 'name="mic_profile_key"' not in resp.text
+    assert 'name="mic_speaker"' not in resp.text
+    assert 'name="system_speaker"' not in resp.text
 
 
-def test_record_page_shows_this_is_me_dropdown_with_enrolled_profiles(client):
+def test_record_page_offers_detect_or_a_person_for_each_input(client):
     from wisper_transcribe.models import SpeakerProfile
 
     c, data_dir = client
@@ -1001,32 +1002,35 @@ def test_record_page_shows_this_is_me_dropdown_with_enrolled_profiles(client):
     with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_devices), \
          patch("wisper_transcribe.speaker_manager.load_profiles", return_value={"brandon": fake_profile}):
         resp = c.get("/record")
-    assert 'name="mic_profile_key"' in resp.text
-    assert "Brandon" in resp.text
-    assert 'This is me' in resp.text
+    assert 'name="mic_speaker"' in resp.text
+    assert 'name="system_speaker"' in resp.text
+    assert resp.text.count('<option value="detect" >Detect voices</option>') == 2
+    assert resp.text.count('<option value="profile:brandon" >Brandon</option>') == 2
 
 
-def test_record_page_preselects_default_mic_profile(client):
-    """The mic-profile dropdown pre-selects `default_mic_profile_key` from config."""
-    from wisper_transcribe.models import SpeakerProfile
+@pytest.mark.parametrize("cfg, brandon, detect", [
+    ({"default_mic_speaker": "profile:brandon"}, 1, 0),
+    ({"default_mic_speaker": "detect", "default_system_speaker": "profile:brandon"}, 1, 1),
+    # An older config's key applies until a new choice is stored, even a blank one.
+    ({"default_mic_profile_key": "brandon"}, 1, 0),
+    ({"default_mic_profile_key": "brandon", "default_mic_speaker": ""}, 0, 0),
+])
+def test_record_page_preselects_who_was_on_each_input(client, cfg, brandon, detect):
+    from tests._seed import make_profile
 
-    c, data_dir = client
+    c, _ = client
     fake_devices = {"microphones": [], "loopbacks": [], "available": True}
-    fake_profile = SpeakerProfile(
-        name="brandon", display_name="Brandon", role="player",
-        embedding=None, enrolled_date="2026-01-01",
-        enrollment_source="test",
-    )
     with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_devices), \
-         patch("wisper_transcribe.speaker_manager.load_profiles", return_value={"brandon": fake_profile}), \
-         patch("wisper_transcribe.web.routes.record.load_config",
-               return_value={"default_mic_profile_key": "brandon"}):
+         patch("wisper_transcribe.speaker_manager.load_profiles",
+               return_value={"brandon": make_profile("brandon", "Brandon")}), \
+         patch("wisper_transcribe.web.routes.record.load_config", return_value=cfg):
         resp = c.get("/record")
-    assert '<option value="brandon" selected>Brandon</option>' in resp.text
+    assert resp.text.count('<option value="profile:brandon" selected>') == brandon
+    assert resp.text.count('<option value="detect" selected>') == detect
 
 
-def test_start_local_remembers_mic_profile_default(client):
-    """Starting a local session with a mic profile persists it as the next default."""
+def test_start_local_remembers_who_is_on_each_input(client):
+    """Both start routes store the choices as the next defaults."""
     c, data_dir = client
     fake_devices = {
         "microphones": [{"id": "mic1", "name": "Mic"}],
@@ -1039,14 +1043,51 @@ def test_start_local_remembers_mic_profile_default(client):
         with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_devices):
             resp = c.post(
                 "/api/record/start-local",
-                json={"mic_id": "mic1", "system_id": "loop1", "mic_profile_key": "brandon"},
+                json={"mic_id": "mic1", "system_id": "loop1",
+                      "mic_speaker": "detect", "system_speaker": "profile:brandon"},
             )
         assert resp.status_code == 201
     finally:
         mgr.stop_session()
 
     from wisper_transcribe.config import load_config
-    assert load_config()["default_mic_profile_key"] == "brandon"
+    cfg = load_config()
+    assert cfg["default_mic_speaker"] == "detect"
+    assert cfg["default_system_speaker"] == "profile:brandon"
+
+    try:
+        with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_devices):
+            c.post("/record/start-local", data={
+                "mic_id": "mic1", "system_id": "loop1",
+                "mic_speaker": "profile:brandon", "system_speaker": "detect"})
+    finally:
+        mgr.stop_session()
+    cfg = load_config()
+    assert cfg["default_mic_speaker"] == "profile:brandon"
+    assert cfg["default_system_speaker"] == "detect"
+
+
+@pytest.mark.parametrize("path, body", [("/api/record/start-local", "json"), ("/record/start-local", "data")])
+def test_start_local_passes_who_is_on_each_input_to_the_live_job(client, monkeypatch, path, body):
+    c, data_dir = client
+    fake_devices = {
+        "microphones": [{"id": "mic1", "name": "Mic"}],
+        "loopbacks": [{"id": "loop1", "name": "Loop"}],
+        "available": True,
+    }
+    from unittest.mock import MagicMock
+
+    start = MagicMock(return_value=False)
+    monkeypatch.setattr("wisper_transcribe.web.routes.record._start_live_transcription", start)
+    mgr = _scripted_local_capture_manager(data_dir)
+    c.app.state.local_capture_manager = mgr
+    try:
+        with patch("wisper_transcribe.web.routes.record.enumerate_devices", return_value=fake_devices):
+            c.post(path, **{body: {"mic_id": "mic1", "system_id": "loop1",
+                                   "mic_speaker": "detect", "system_speaker": "profile:bob"}})
+    finally:
+        mgr.stop_session()
+    assert start.call_args.kwargs == {"mic_speaker": "detect", "system_speaker": "profile:bob"}
 
 
 def test_recordings_list_shows_local_badge(client):

@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 
 from ..temp_uploads import temp_prefix
@@ -345,10 +345,11 @@ class JobQueue:
         device: str = "auto",
         compute_type: str = "auto",
         language: Optional[str] = "en",
-        mic_label: str = "You",
+        mic_label: Optional[str] = "You",
+        system_label: Optional[str] = None,
         noise_floor: Optional[float] = None,
         campaign_slug: Optional[str] = None,
-        mic_profile_key: str = "",
+        pinned_profile_keys: Collection[str] = (),
         hotwords: Optional[list[str]] = None,
         name: Optional[str] = None,
         ring_buffer=None,
@@ -358,10 +359,11 @@ class JobQueue:
         Runs until ``stop_live()``, holding the only worker slot for the whole
         session.
 
-        ``mic_label`` replaces "You" on mic-dominant lines ("This is me").
+        ``mic_label`` and ``system_label`` pin that input's lines to one name;
+        None detects the voice instead.
         ``campaign_slug`` scopes live speaker names to that campaign's roster;
-        ``mic_profile_key`` (the "This is me" profile) is never offered as a
-        system-track voice. ``hotwords`` is the configured vocabulary, read
+        ``pinned_profile_keys`` (the people pinned to an input) are never
+        offered as a detected voice. ``hotwords`` is the configured vocabulary, read
         once at session start. ``ring_buffer`` defaults to a local session's
         ``LiveRingBuffer``; a Discord session passes a ``DiscordLiveBuffer``,
         whose ``attribute()`` names lines by Discord user.
@@ -384,10 +386,10 @@ class JobQueue:
             kwargs={
                 "model_size": model_size, "device": device,
                 "compute_type": compute_type, "language": language,
-                "mic_label": mic_label,
+                "mic_label": mic_label, "system_label": system_label,
                 "noise_floor": noise_floor if noise_floor is not None else NOISE_FLOOR_RMS,
                 "campaign_slug": campaign_slug,
-                "mic_profile_key": mic_profile_key,
+                "pinned_profile_keys": list(pinned_profile_keys),
                 "hotwords": list(hotwords or []),
             },
             name=f"Live: {name or recording_id[:8]}",

@@ -1,8 +1,9 @@
-"""Best-effort speaker names for the live system track.
+"""Best-effort speaker names for the live preview of a local recording.
 
-The OS loopback track arrives already mixed, so ``live_transcribe`` can only
-tell "You" (mic) from "Other" (system). This module names the "Other" lines:
-each one's system-track span gets a WeSpeaker embedding, joins a per-session
+Several people can share one input: the OS loopback track arrives already
+mixed, and a table can sit around one mic. This module names the lines of any
+input that isn't pinned to one person: each line's span of that track gets a
+WeSpeaker embedding, joins a per-session
 ``VoicePool``, and the pool's voices are matched to the enrolled profiles with
 ``speaker_manager.assign_labels``. A voice that matches no profile stays
 "Other".
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from typing import Optional
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 import numpy as np
 
@@ -94,7 +95,10 @@ def voice_names(
 
 
 class LiveSpeakerLabeler:
-    """Names system-track utterances for one live session.
+    """Names utterances for one live session.
+
+    One pool serves both inputs, so a profile names at most one voice across
+    them.
 
     ``embed_fn`` takes int16 mono 16 kHz samples and returns a unit embedding,
     or raises; it is injected so tests run without pyannote. Not thread-safe:
@@ -114,16 +118,16 @@ class LiveSpeakerLabeler:
         self.match_threshold = match_threshold
         self._warned = False
 
-    def label(self, system_span: np.ndarray) -> Optional[str]:
+    def label(self, span: np.ndarray) -> Optional[str]:
         """Return the profile name for this utterance's voice, or None.
 
         None means "keep the generic label": the span was too short, the
         embedding failed, or the voice matches no profile yet. Never raises.
         """
-        if len(system_span) < int(MIN_EMBED_S * RATE):
+        if len(span) < int(MIN_EMBED_S * RATE):
             return None
         try:
-            embedding = np.asarray(self.embed_fn(system_span), dtype=np.float32).reshape(-1)
+            embedding = np.asarray(self.embed_fn(span), dtype=np.float32).reshape(-1)
         except Exception:
             # Once per session at WARNING: a call path that fails every line
             # would otherwise just show "Other" everywhere with no signal.
@@ -142,11 +146,11 @@ class LiveSpeakerLabeler:
 
 def candidate_profiles(
     campaign_slug: Optional[str] = None,
-    exclude_key: str = "",
+    exclude_keys: Collection[str] = (),
 ) -> dict[str, SpeakerProfile]:
     """Profiles the live labeler may name: current-model embeddings only,
     scoped to the campaign's roster when the recording has a campaign (the
-    same filter the Transcribe pass uses), minus the "This is me" profile.
+    same filter the Transcribe pass uses), minus the people pinned to an input.
     """
     from wisper_transcribe.speaker_manager import load_profile_embedding, load_profiles, stale_profile_keys
 
@@ -159,7 +163,7 @@ def candidate_profiles(
     stale = set(stale_profile_keys(profiles))
     return {
         k: p for k, p in profiles.items()
-        if k != exclude_key and k not in stale and load_profile_embedding(p) is not None
+        if k not in exclude_keys and k not in stale and load_profile_embedding(p) is not None
     }
 
 
@@ -193,7 +197,7 @@ def _warmup_noise(seconds: float = 1.0) -> np.ndarray:
 
 def build_labeler(
     campaign_slug: Optional[str],
-    exclude_key: str,
+    exclude_keys: Collection[str],
     device: str,
     on_warning: Optional[Callable[[str], None]] = None,
 ) -> Optional[LiveSpeakerLabeler]:
@@ -204,7 +208,7 @@ def build_labeler(
     without names either way.
     """
     try:
-        profiles = candidate_profiles(campaign_slug, exclude_key)
+        profiles = candidate_profiles(campaign_slug, exclude_keys)
     except Exception:
         log.warning("Could not load profiles for live speaker names", exc_info=True)
         return None

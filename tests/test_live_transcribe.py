@@ -246,7 +246,7 @@ def test_attribute_speaker_quiet_but_above_floor_still_attributed():
 
 
 def test_attribute_speaker_custom_mic_label():
-    """'This is me': mic-dominant lines use the given label instead
+    """A pinned mic: mic-dominant lines use the given label instead
     of the generic 'You'."""
     mic = np.full(100, 5000, dtype="<i2")
     system = np.full(100, 100, dtype="<i2")
@@ -353,8 +353,8 @@ class _FakeLabeler:
         self.name = name
         self.spans = []
 
-    def label(self, system_span):
-        self.spans.append(system_span)
+    def label(self, span):
+        self.spans.append(span)
         return self.name
 
 
@@ -378,6 +378,26 @@ def test_commit_and_transcribe_labeler_names_only_other_lines(monkeypatch):
     assert [line.speaker for line in lines] == ["You", "Alice"]
     assert len(labeler.spans) == 1
     assert len(labeler.spans[0]) == RATE  # the system track over that line only
+
+
+def test_commit_and_transcribe_detects_voices_on_the_mic(monkeypatch):
+    """A detected mic line is matched on the mic track, not the system one."""
+    mic, system, mixed = _two_lines(monkeypatch)
+    labeler = _FakeLabeler("Alice")
+    lines = commit_and_transcribe(mic, system, mixed, chunk_start_s=0.0, device="cpu",
+                                  mic_label=None, system_label="Bob", labeler=labeler)
+    assert [line.speaker for line in lines] == ["Alice", "Bob"]
+    assert len(labeler.spans) == 1  # Bob is pinned, so only the mic line is embedded
+    assert (labeler.spans[0] == 5000).all()
+
+
+def test_commit_and_transcribe_detected_mic_without_a_match_is_other(monkeypatch):
+    """Nobody claimed the mic, so an unknown voice must not read "You"."""
+    mic, system, mixed = _two_lines(monkeypatch)
+    for labeler in (_FakeLabeler(None), None):
+        lines = commit_and_transcribe(mic, system, mixed, chunk_start_s=0.0, device="cpu",
+                                      mic_label=None, labeler=labeler)
+        assert [line.speaker for line in lines] == ["Other", "Other"]
 
 
 def test_commit_and_transcribe_unmatched_voice_stays_other(monkeypatch):

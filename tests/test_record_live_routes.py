@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from tests._seed import make_profile
 from wisper_transcribe.web.jobs import JOB_LIVE, RUNNING, Job, JobQueue
 from wisper_transcribe.web.live_transcribe import NOISE_FLOOR_RMS, LiveRingBuffer
 from wisper_transcribe.web.routes.record import (
@@ -63,19 +64,42 @@ def _fake_recording(id_="rec-123", campaign_slug=None):
     return rec
 
 
-def test_start_live_transcription_passes_campaign_and_mic_profile(tmp_path):
-    """Live speaker names use the recording's campaign roster, minus "This is me"."""
+def _start_with(tmp_path, *profile_keys, campaign_slug=None, **choices):
+    """Start a session with these profiles enrolled and return its job kwargs."""
     queue = JobQueue()
-    request = _FakeRequest(queue)
-    recording = _fake_recording(campaign_slug="test-table")
+    profiles = {k: make_profile(k, k.title()) for k in profile_keys}
+    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}), \
+         patch("wisper_transcribe.speaker_manager.load_profiles", return_value=profiles):
+        _start_live_transcription(_FakeRequest(queue), _FakeLocalCaptureManager(),
+                                  _fake_recording(campaign_slug=campaign_slug), tmp_path, **choices)
+    return queue.find_live_job_for_recording("rec-123").kwargs
 
-    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}):
-        _start_live_transcription(request, _FakeLocalCaptureManager(), recording, tmp_path,
-                                  mic_profile_key="alice")
 
-    job = queue.find_live_job_for_recording("rec-123")
-    assert job.kwargs["campaign_slug"] == "test-table"
-    assert job.kwargs["mic_profile_key"] == "alice"
+def test_start_live_transcription_pins_a_person_to_each_input(tmp_path):
+    kwargs = _start_with(tmp_path, "alice", "bob", campaign_slug="test-table",
+                         mic_speaker="profile:alice", system_speaker="profile:bob")
+    assert (kwargs["mic_label"], kwargs["system_label"]) == ("Alice", "Bob")
+    assert kwargs["pinned_profile_keys"] == ["alice", "bob"]
+    assert kwargs["campaign_slug"] == "test-table"
+
+
+def test_start_live_transcription_detects_voices_on_both_inputs(tmp_path):
+    kwargs = _start_with(tmp_path, "alice", mic_speaker="detect", system_speaker="detect")
+    assert (kwargs["mic_label"], kwargs["system_label"]) == (None, None)
+    assert kwargs["pinned_profile_keys"] == []
+
+
+def test_start_live_transcription_unknown_or_blank_choice_uses_the_default(tmp_path):
+    """"You" on the mic, detect on system audio."""
+    for choice in ("", "profile:gone", "nonsense"):
+        kwargs = _start_with(tmp_path, "alice", mic_speaker=choice, system_speaker=choice)
+        assert (kwargs["mic_label"], kwargs["system_label"]) == ("You", None)
+        assert kwargs["pinned_profile_keys"] == []
+
+
+def test_start_live_transcription_can_pin_a_profile_keyed_detect(tmp_path):
+    kwargs = _start_with(tmp_path, "detect", mic_speaker="profile:detect")
+    assert kwargs["mic_label"] == "Detect"
 
 
 def test_start_live_transcription_uses_configured_hotwords(tmp_path):
@@ -101,8 +125,8 @@ def test_start_live_transcription_submits_job_and_wires_sink(tmp_path):
     assert job is not None
     assert job.kwargs == {
         "model_size": "tiny", "device": "cpu", "compute_type": "int8", "language": "en",
-        "mic_label": "You", "noise_floor": NOISE_FLOOR_RMS,
-        "campaign_slug": None, "mic_profile_key": "", "hotwords": [],
+        "mic_label": "You", "system_label": None, "noise_floor": NOISE_FLOOR_RMS,
+        "campaign_slug": None, "pinned_profile_keys": [], "hotwords": [],
     }
     assert job.live_output_path == str(tmp_path / "recordings" / "rec-123" / "live_transcript.md")
     assert lcm.live_sink == job.live_ring_buffer.push
@@ -140,58 +164,6 @@ def test_start_live_transcription_returns_true_when_another_job_already_active(t
     job = queue.find_live_job_for_recording("rec-123")
     assert job is not None
     assert lcm.live_sink == job.live_ring_buffer.push
-
-
-def test_start_live_transcription_resolves_profile_to_display_name(tmp_path):
-    """'This is me': a valid mic_profile_key resolves to the
-    enrolled profile's display_name for mic-dominant live lines."""
-    from wisper_transcribe.models import SpeakerProfile
-
-    queue = JobQueue()
-    request = _FakeRequest(queue)
-    lcm = _FakeLocalCaptureManager()
-    recording = _fake_recording()
-
-    fake_profile = SpeakerProfile(
-        name="brandon", display_name="Brandon", role="player",
-        embedding=None, enrolled_date="2026-01-01",
-        enrollment_source="test",
-    )
-    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}), \
-         patch("wisper_transcribe.speaker_manager.load_profiles", return_value={"brandon": fake_profile}):
-        _start_live_transcription(request, lcm, recording, tmp_path, mic_profile_key="brandon")
-
-    job = queue.find_live_job_for_recording("rec-123")
-    assert job.kwargs["mic_label"] == "Brandon"
-
-
-def test_start_live_transcription_unknown_profile_key_falls_back_to_you(tmp_path):
-    queue = JobQueue()
-    request = _FakeRequest(queue)
-    lcm = _FakeLocalCaptureManager()
-    recording = _fake_recording()
-
-    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}), \
-         patch("wisper_transcribe.speaker_manager.load_profiles", return_value={}):
-        _start_live_transcription(request, lcm, recording, tmp_path, mic_profile_key="no-such-profile")
-
-    job = queue.find_live_job_for_recording("rec-123")
-    assert job.kwargs["mic_label"] == "You"
-
-
-def test_start_live_transcription_blank_profile_key_skips_lookup(tmp_path):
-    queue = JobQueue()
-    request = _FakeRequest(queue)
-    lcm = _FakeLocalCaptureManager()
-    recording = _fake_recording()
-
-    with patch("wisper_transcribe.web.routes.record.load_config", return_value={}), \
-         patch("wisper_transcribe.speaker_manager.load_profiles") as mock_load:
-        _start_live_transcription(request, lcm, recording, tmp_path, mic_profile_key="")
-
-    mock_load.assert_not_called()
-    job = queue.find_live_job_for_recording("rec-123")
-    assert job.kwargs["mic_label"] == "You"
 
 
 def test_start_live_transcription_failure_is_swallowed(tmp_path):

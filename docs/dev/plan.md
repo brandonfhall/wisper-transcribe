@@ -96,7 +96,7 @@ Show a player as the character they play in that campaign: the same person can b
 
 ### Live speaker names: validation still owed
 
-Local live speaker names (`web/live_speakers.py`) were built with threshold 0.35 from one measured session (remote podcast audio, about 85% of live lines labelled right; the harness names voices once from the final centroids, while the live labeler re-matches each line, so early-session names may score lower). Run `scripts/live_diarization_eval.py` on 2–3 more sessions, an in-room table recording especially; if they disagree, move `POOL_THRESHOLD`/`MATCH_THRESHOLD`.
+Local live speaker names (`web/live_speakers.py`) were built with threshold 0.35 from one measured session (remote podcast audio, about 85% of live lines labelled right; the harness names voices once from the final centroids, while the live labeler re-matches each line, so early-session names may score lower). Run `scripts/live_diarization_eval.py` on 2–3 more sessions, an in-room table recording especially, since the mic can be set to detect voices and that case is unmeasured; if they disagree, move `POOL_THRESHOLD`/`MATCH_THRESHOLD`.
 
 ---
 
