@@ -256,3 +256,4 @@ The transcript itself is never affected: transcription and speaker matching read
 - **Search highlighting is approximate.** Matching understands word forms ("fights" finds "fight"), but the highlighter only guesses at them, so occasionally a result shows no highlighted word.
 - **One way of running per data folder on Mac/Windows.** Don't run the native CLI or server against a data folder that a Docker Desktop container is using at the same time; wisper refuses the second one (see [docker.md](docker.md#one-way-of-running-at-a-time)).
 - **No web authentication.** `wisper server` binds `127.0.0.1` by default. With `--host 0.0.0.0`, anyone who can reach the port has full control, including recording — see the [trust model](web-ui.md#trust-model).
+- **Your own domain name needs a setting.** Behind a reverse proxy, every page answers "This address isn't one wisper answers to" until the name is in [`WISPER_ALLOWED_HOSTS`](configuration.md).

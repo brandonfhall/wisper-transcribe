@@ -12,6 +12,12 @@ With the web server in Docker Desktop (Mac or Windows) and `./data` bind-mounted
 
 **Status:** guarded, not fixed. The runtime lease (`db.py`, `runtime_leases`) makes the second runtime refuse to start when the container is inside Docker Desktop's VM; it is advisory (two processes starting in the same second could both pass). Documented in `docs/docker.md` ("One way of running at a time"). A real fix would need a lock that crosses the VM (e.g. routing host CLI writes through the container's server API).
 
+### Claude models that refuse a forced tool call can't be used for Refine
+
+`AnthropicClient.complete_json()` forces its one tool with `tool_choice`. Models without forced tool use, such as Claude Sonnet 5.6, reject that request, per Anthropic's docs; the default model accepts it.
+
+**Fix:** use `tool_choice: auto` or structured outputs for those models, and check with a real key.
+
 ### A campaign member's role is only visible from the CLI
 
 `campaign_members.role` is set by `POST /campaigns/{slug}/members` and `wisper campaigns add-member --role`, and only `wisper campaigns show` prints it. The Campaign page and every LLM prompt use the profile's global role.
@@ -21,6 +27,7 @@ With the web server in Docker Desktop (Mac or Windows) and `./data` bind-mounted
 ## Manual verification owed
 
 - **Live recording edge cases:** `live-audio-test-plan.md` — device switching, live-ticker edge cases, the Discord channel picker, the busy-queue notice.
+- **Anthropic with a real key:** run Refine and Summarize once on the default model; tests use a stand-in SDK.
 - **Live Discord acceptance test.** The recording pipeline (WAV segments, `__mixed__` combined track, `combined_path` hand-off) is covered by synthesized-PCM tests, but the JDA → socket → Python path needs one real session: record a few minutes with 2+ speakers, play the per-user WAVs before binding any speaker (a bound user's track is deleted when the session ends or on binding), and run Transcribe. While it records, check that the live preview names each line after the Discord user speaking (bound users by profile name, others `Speaker N`).
 - **GPU Docker image on an NVIDIA host.** The "Docker Build" workflow is disabled on GitHub, and the GPU image can only be built (not run) without NVIDIA hardware. Confirm a diarized job on the GPU image downloads the alignment model into `./cache/` and logs "Aligned words".
 - **SQLite storage in a browser and on real capture** (automated coverage: `test_e2e.py`, `test_schema.py`). With `WISPER_DATA_DIR` pointing at a copy of real data:
