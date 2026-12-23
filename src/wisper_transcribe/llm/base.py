@@ -14,9 +14,10 @@ Every concrete client must:
 from __future__ import annotations
 
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
-from typing import Callable
+from typing import Any, Callable
 
 from .. import progress
 from .cancel import current_cancel_event, raise_if_cancelled
@@ -30,6 +31,48 @@ _EMPTY_RETRY_DELAYS = (5.0, 10.0)
 # read, so it bounds the gap between chunks — not total generation time — and
 # a stalled stream fails instead of blocking forever.
 _STREAM_IDLE_TIMEOUT = 600.0
+
+
+# How often a waiting caller checks the cancel event.
+_CANCEL_POLL_SECONDS = 0.25
+
+
+def _run_cancellable(call: Callable[[], Any]) -> Any:
+    """Run a blocking SDK call so that Stop ends the wait.
+
+    The SDKs return only when the whole reply is in, so inside a
+    ``cancel_scope`` the call runs in a daemon thread, which is abandoned on
+    Stop. Outside a scope it runs in the calling thread.
+    """
+    event = current_cancel_event()
+    if event is None:
+        return call()
+    raise_if_cancelled()
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = call()
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        raise_if_cancelled()
+        worker.join(_CANCEL_POLL_SECONDS)
+    raise_if_cancelled()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
+def _cut_off_error(provider: str, model: str) -> LLMResponseError:
+    """The reply hit an output or context limit, so its end is missing."""
+    return LLMResponseError(
+        f"The {provider} model {model!r} reached its length limit, so its reply was cut off. "
+        f"Try a model with a larger output limit."
+    )
 
 
 def _strip_json_fence(text: str) -> str:

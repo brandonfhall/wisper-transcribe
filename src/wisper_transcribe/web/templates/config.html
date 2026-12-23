@@ -54,12 +54,9 @@
         </div>
         <div>
           {% if type == 'secret' %}
-            {% if config.get(key) %}
-            <span style="font-family:var(--font-mono);font-size:12px;color:var(--color-signal-green)">✓ set</span>
-            {% else %}
-            <input type="text" name="{{ key }}" placeholder="paste token here"
+            {% if config.get(key) %}<span style="font-family:var(--font-mono);font-size:12px;color:var(--color-signal-green);margin-right:8px">✓ set</span>{% endif %}
+            <input type="password" name="{{ key }}" autocomplete="off" placeholder="{{ 'paste a new token to replace it' if config.get(key) else 'paste token here' }}"
                    style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono);width:240px"/>
-            {% endif %}
           {% elif type == 'bool' %}
             <select name="{{ key }}" style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono)">
               <option value="true"  {% if config.get(key) %}selected{% endif %}>On</option>
@@ -137,7 +134,7 @@
           <div style="font-size:11px;color:var(--color-paper-faint);margin-top:3px;font-family:var(--font-mono)">llm_endpoint</div>
         </div>
         <input type="text" id="cfg_llm_endpoint" name="llm_endpoint"
-               value="{{ config.get('llm_endpoint', 'http://localhost:11434') }}"
+               value="{{ llm_endpoint }}"
                placeholder="http://localhost:11434"
                style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono);width:240px"/>
       </div>
@@ -214,12 +211,9 @@
         <div style="font-family:var(--font-serif);font-size:15px;color:var(--color-paper)">{{ desc }}</div>
         <div>
           {% if type == 'secret' %}
-            {% if config.get(key) %}
-            <span style="font-family:var(--font-mono);font-size:12px;color:var(--color-signal-green)">✓ set</span>
-            {% else %}
-            <input type="text" name="{{ key }}" placeholder="paste token"
+            {% if config.get(key) %}<span style="font-family:var(--font-mono);font-size:12px;color:var(--color-signal-green);margin-right:8px">✓ set</span>{% endif %}
+            <input type="password" name="{{ key }}" autocomplete="off" placeholder="{{ 'paste a new token to replace it' if config.get(key) else 'paste token' }}"
                    style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono);width:220px"/>
-            {% endif %}
           {% else %}
             <input type="text" name="{{ key }}" value="{{ config.get(key, '') }}"
                    style="background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:12px;font-family:var(--font-mono);width:220px"/>

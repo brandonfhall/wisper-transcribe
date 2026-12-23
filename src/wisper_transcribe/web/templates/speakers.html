@@ -67,26 +67,26 @@
             <div style="flex:1;min-width:0">
               <div id="name-display-{{ key }}" style="font-family:var(--font-serif);font-size:22px;color:var(--color-paper)">
                 <span>{{ profile.display_name or key }}</span>
-                <button type="button" onclick="wisperRenameSpeaker('{{ key }}')"
+                <button type="button" data-key="{{ key }}" onclick="wisperRenameSpeaker(this.dataset.key)"
                         style="background:none;border:none;color:var(--color-paper-faint);font-size:11.5px;font-family:var(--font-sans);cursor:pointer;padding:0 0 0 8px;vertical-align:middle">
                   Rename
                 </button>
               </div>
-              <form id="name-edit-{{ key }}" method="post" action="/speakers/{{ key }}/rename"
+              <form id="name-edit-{{ key }}" method="post" action="/speakers/{{ key | urlencode }}/rename"
                     style="display:none;align-items:center;gap:6px">
                 <input type="text" name="new_name" value="{{ profile.display_name or key }}"
                        maxlength="120"
                        style="flex:1;background:var(--color-ink-700);border:1px solid var(--color-rule-strong);color:var(--color-paper);padding:6px 10px;border-radius:4px;font-size:15px;font-family:var(--font-serif);outline:none"/>
                 <button type="submit" class="btn btn-secondary btn-sm">Save</button>
-                <button type="button" onclick="wisperRenameCancel('{{ key }}')" class="btn btn-secondary btn-sm">Cancel</button>
+                <button type="button" data-key="{{ key }}" onclick="wisperRenameCancel(this.dataset.key)" class="btn btn-secondary btn-sm">Cancel</button>
               </form>
               <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--color-paper-faint);letter-spacing:0.1em;margin-top:3px">
                 {{ (profile.role or 'UNKNOWN') | upper }}
                 {% if key in stale %}<span style="color:var(--color-signal-amber);margin-left:8px">NEEDS RE-ENROLL</span>{% endif %}
               </div>
             </div>
-            <form method="post" action="/speakers/{{ key }}/remove"
-                  onsubmit="return confirm('Remove {{ profile.name or key }} permanently?')" style="display:inline">
+            <form method="post" action="/speakers/{{ key | urlencode }}/remove" data-name="{{ profile.display_name or key }}"
+                  onsubmit="return confirm('Remove ' + this.dataset.name + ' permanently?')" style="display:inline">
               <button type="submit" style="background:none;border:none;color:var(--color-signal-rose);font-size:11.5px;font-family:var(--font-sans);cursor:pointer;padding:0">Remove</button>
             </form>
           </div>
@@ -118,10 +118,10 @@
           <!-- Actions -->
           <div style="display:flex;gap:6px;margin-top:14px;align-items:center">
             {% if has_clip.get(key) %}
-            <audio id="clip_{{ key }}" src="/speakers/{{ key }}/clip" preload="none" style="display:none"></audio>
+            <audio id="clip_{{ key }}" src="/speakers/{{ key | urlencode }}/clip" preload="none" style="display:none"></audio>
             <button type="button"
                     data-audio-id="clip_{{ key }}"
-                    onclick="wisperPlayExcerpt('clip_{{ key }}', this)"
+                    onclick="wisperPlayExcerpt(this.dataset.audioId, this)"
                     class="btn btn-secondary btn-sm">
               {{ icon("play", 10) }} Sample
             </button>

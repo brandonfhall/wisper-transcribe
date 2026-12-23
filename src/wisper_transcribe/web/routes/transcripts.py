@@ -140,7 +140,8 @@ def _parse_frontmatter(content: str) -> tuple[dict, str]:
         if len(parts) >= 3:
             try:
                 meta = yaml.safe_load(parts[1]) or {}
-                return meta, parts[2].strip()
+                if isinstance(meta, dict):  # a note can hold plain text there
+                    return meta, parts[2].strip()
             except Exception:
                 pass
     return {}, content
@@ -852,7 +853,9 @@ async def transcript_edit_save(request: Request, transcript_id: int) -> Response
         return HTMLResponse(content="Transcript not found", status_code=404)
     md_path = loc.md
 
-    form = await request.form()
+    # The page sends only the changed lines; without its script the browser
+    # sends every line, more than the default limit of 1,000 fields.
+    form = await request.form(max_fields=100_000)
 
     updated_speakers: dict[int, str] = {}
     for key, value in form.multi_items():

@@ -22,7 +22,10 @@ def get_client(provider: str, config: Optional[dict] = None) -> LLMClient:
         LLMUnavailableError: provider SDK not installed, or required API key missing.
         ValueError: unknown provider string.
     """
-    from ..config import LLM_PROVIDERS, _LLM_API_KEY_ENV, get_llm_api_key, load_config, resolve_llm_model
+    from ..config import (
+        LLM_PROVIDERS, _LLM_API_KEY_ENV, get_llm_api_key, llm_endpoint_for, load_config,
+        resolve_llm_model,
+    )
 
     if provider not in LLM_PROVIDERS:
         raise ValueError(
@@ -36,14 +39,12 @@ def get_client(provider: str, config: Optional[dict] = None) -> LLMClient:
 
     if provider == "ollama":
         from .ollama import OllamaClient
-        from ..config import _LLM_DEFAULT_ENDPOINTS
-        endpoint = config.get("llm_endpoint") or _LLM_DEFAULT_ENDPOINTS["ollama"]
+        endpoint = llm_endpoint_for("ollama", config)
         return OllamaClient(model=model, endpoint=endpoint, temperature=temperature)
 
     if provider == "lmstudio":
         from .lmstudio import LMStudioClient
-        from ..config import _LLM_DEFAULT_ENDPOINTS
-        endpoint = config.get("llm_endpoint") or _LLM_DEFAULT_ENDPOINTS["lmstudio"]
+        endpoint = llm_endpoint_for("lmstudio", config)
         return LMStudioClient(model=model, endpoint=endpoint, temperature=temperature)
 
     api_key = get_llm_api_key(provider, config=config)

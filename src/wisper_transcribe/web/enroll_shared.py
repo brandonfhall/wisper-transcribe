@@ -287,7 +287,7 @@ def apply_renames(
     from collections import Counter
 
     from wisper_transcribe.formatter import parse_transcript_blocks, rewrite_transcript_blocks
-    from wisper_transcribe.speaker_manager import load_profiles
+    from wisper_transcribe.speaker_manager import load_profiles, profile_key_for
 
     diar = _load_diar_sidecar(md_path)
     current_names = resolve_current_names(md_path, diar, segments)
@@ -306,7 +306,7 @@ def apply_renames(
     for raw, new in valid.items():
         old = current_names.get(raw, raw)
         old_names[raw] = old
-        profile_key = new.lower().replace(" ", "_")
+        profile_key = profile_key_for(new, existing_profiles)
         unchanged = old == new
         profile_exists = profile_key in existing_profiles
         # Unchanged name with an existing profile: rename only, no enroll.
@@ -469,7 +469,9 @@ def enroll_profiles(
 
     import numpy as np
 
-    from wisper_transcribe.speaker_manager import enroll_speaker, extract_embedding, update_embedding
+    from wisper_transcribe.speaker_manager import (
+        enroll_speaker, extract_embedding, profile_key_for, update_embedding,
+    )
 
     stored = stored or {}
     wav_path: Optional[Path] = None
@@ -517,7 +519,7 @@ def enroll_profiles(
                 _progress(f"Extracting embedding for {display_name} ({i}/{total})…")
             else:
                 _progress(f"Enrolling {display_name} from saved voice data ({i}/{total})…")
-            profile_key = display_name.lower().replace(" ", "_")
+            profile_key = profile_key_for(display_name, existing_profiles)
             profile_exists = profile_key in existing_profiles
             try:
                 if profile_exists:
@@ -532,7 +534,7 @@ def enroll_profiles(
                             "source_name": md_path.stem,
                         }
                     if len(raw_labels) == 1 and raw_labels[0] not in stored:
-                        enroll_speaker(
+                        existing_profiles[profile_key] = enroll_speaker(
                             name=profile_key,
                             display_name=display_name,
                             role="",
@@ -546,7 +548,7 @@ def enroll_profiles(
                     else:
                         embeddings = [_vector(label) for label in raw_labels]
                         avg = embeddings[0] if len(embeddings) == 1 else np.mean(embeddings, axis=0)
-                        enroll_speaker(
+                        existing_profiles[profile_key] = enroll_speaker(
                             name=profile_key,
                             display_name=display_name,
                             role="",

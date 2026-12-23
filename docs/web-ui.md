@@ -11,11 +11,13 @@ wisper server
 
 ## Trust Model
 
-The web UI is a **single-user tool with no authentication and no CSRF protection**. Anyone who can reach the port can upload and delete files, change configuration (including stored API keys), manage speaker profiles, and start or stop recordings.
+The web UI is a **single-user tool with no authentication**. Anyone who can reach the port can upload and delete files, change configuration (including stored API keys), manage speaker profiles, and start or stop recordings.
 
 - `wisper server` binds **`127.0.0.1`** by default, so nothing else on your network can reach it.
 - Use `--host 0.0.0.0` **only on trusted networks** (e.g. a home LAN you control). Never expose the port to the internet.
 - Docker passes `--host 0.0.0.0` inside the container. Reachability is then set by Docker's port mapping: the default `"8080:8080"` publishes on all host interfaces; use `"127.0.0.1:8080:8080"` to keep it local (see [docker.md](docker.md)).
+- Other websites open in your browser can't control wisper: a request that changes something is refused unless it comes from wisper's own pages (scripts and `curl` still work).
+- wisper answers only to IP addresses, `localhost`, one-word names (`nas`), and local names (`.local`, `.lan`, `.internal`, `.home.arpa`). If you reach it through your own domain, such as behind a reverse proxy, list the name in [`WISPER_ALLOWED_HOSTS`](configuration.md); otherwise every page answers "This address isn't one wisper answers to".
 - State-changing endpoints are POST-only and responses carry defensive headers (CSP, `X-Frame-Options: DENY`, `nosniff`), but that doesn't replace network-level trust.
 
 ---
@@ -27,13 +29,13 @@ The web UI is a **single-user tool with no authentication and no CSRF protection
 | Dashboard | `/` | Job queue, system status (device, model, HF token, LLM provider), quick upload |
 | Transcribe | `/transcribe` | Upload and transcribe (see below) |
 | Job history | `/jobs/history` | Every job ever run, filterable, with each job's settings, result, and last log lines (see [Job page](#job-page)) |
-| Transcripts | `/transcripts` | Recordings awaiting transcription; browse, read, play back (see [Playing a transcript](#playing-a-transcript)), download, edit, and delete transcripts; tick rows to delete them or move them to a campaign in bulk |
+| Transcripts | `/transcripts` | Recordings awaiting transcription; browse, read, play back (see [Playing a transcript](#playing-a-transcript)), download, edit, and delete transcripts; tick rows to delete them or move them to a campaign in bulk (**Select all** and the bulk buttons cover only the rows the filter and search leave on screen) |
 | Speakers | `/speakers` | Enroll, rename, and remove speaker profiles; play reference clips. Each card shows how many transcripts name the speaker, when they were last heard, and when the profile was enrolled. Profiles from an older speaker model show **NEEDS RE-ENROLL** |
 | Search | `/search` | Full-text search over every transcript and session summary (see below). The box at the top of the sidebar searches from any page |
 | Campaigns | `/campaigns` | Campaigns, rosters, episode order, and the rolling journal. **Change folder** (`/campaigns/{slug}/folder`) shows where the campaign's files are and whether that folder is available, and moves them: **Browse…** opens your system's folder window (only in a browser on the computer running wisper, with a screen), and the folder tree browses the `campaign_roots` you allowed (see [Keep a campaign in my Obsidian vault](scenarios.md#keep-a-campaign-in-my-obsidian-vault)). The tree lists folder names only, never files or hidden folders, and can't leave the allowed folders |
 | Record | `/record` | Start and stop Discord or local recording sessions |
-| Recordings | `/recordings` | Browse recordings by campaign; detail, transcribe, and delete |
-| Config | `/config` | All settings, including LLM provider and Discord bot |
+| Recordings | `/recordings` | Browse recordings by campaign; detail, transcribe, and delete. The status filter and the search combine, and **Delete selected** covers only the rows on screen |
+| Config | `/config` | All settings, including LLM provider and Discord bot. A saved token shows "✓ set"; paste a new one to replace it |
 
 Transcript pages are addressed by their database id (`/transcripts/{id}`). Old links that named a session still work: when exactly one transcript has that name the link redirects to the id; when several do (the same name in two campaigns) it lists them to choose from.
 

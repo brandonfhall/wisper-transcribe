@@ -1261,3 +1261,31 @@ def test_enroll_speaker_without_clip_or_audio_creates_profile_without_clip(tmp_p
 
     assert not reference_clip_path("alice").exists()
     assert "alice" in load_profiles()
+
+
+@pytest.mark.parametrize("name, key", [
+    ("D'Artagnan", "dartagnan"), ("Dr. Smith", "dr_smith"), ("Ann/DM", "anndm"),
+    ("../../escaped", "escaped"), ("Zoë", "zoë"), ("???", "speaker"), ("Al Bee", "al_bee"),
+])
+def test_a_new_profile_key_is_a_plain_filename(name, key):
+    from wisper_transcribe.speaker_manager import profile_key_for
+    assert profile_key_for(name, {}) == key
+
+
+def test_profile_key_for_finds_the_speaker_or_a_free_key():
+    from tests._seed import make_profile
+    from wisper_transcribe.speaker_manager import profile_key_for
+
+    profiles = {"dr_smith": make_profile("dr_smith", "Dr Smith"),
+                "d'artagnan": make_profile("d'artagnan", "D'Artagnan")}
+    assert profile_key_for("D'Artagnan", profiles) == "d'artagnan"  # from an older version
+    assert profile_key_for("dr smith", profiles) == "dr_smith"
+    assert profile_key_for("Dr. Smith", profiles) == "dr_smith_2"  # not blended into Dr Smith
+
+
+def test_a_reference_clip_stays_in_its_folder(tmp_path):
+    from wisper_transcribe.speaker_manager import get_reference_clips_dir, reference_clip_path
+
+    clips = get_reference_clips_dir(tmp_path).absolute()
+    assert reference_clip_path("../../escaped", tmp_path).parent == clips
+    assert reference_clip_path("ann", tmp_path) == clips / "ann.mp3"

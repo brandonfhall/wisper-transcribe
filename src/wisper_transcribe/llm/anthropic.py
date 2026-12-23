@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from .base import LLMClient
+from .base import LLMClient, _cut_off_error, _run_cancellable
 from .errors import LLMResponseError, LLMUnavailableError
 
 
@@ -22,29 +22,43 @@ def _load_sdk():
     return anthropic
 
 
+# Covers thinking and text together. The SDK refuses more than 21,333 without
+# streaming.
+_MAX_TOKENS = 20_000
+
+
 class AnthropicClient(LLMClient):
     provider = "anthropic"
 
     def __init__(self, model: str, api_key: str, temperature: float = 0.2,
-                 max_tokens: int = 4096):
+                 max_tokens: int = _MAX_TOKENS):
         self.model = model
+        # Kept for the common interface; never sent (see _create).
         self.temperature = temperature
         self.max_tokens = max_tokens
         sdk = _load_sdk()
         self._client = sdk.Anthropic(api_key=api_key)
         self._errors = (sdk.APIError, sdk.APIConnectionError)
 
-    def complete(self, system: str, user: str) -> str:
+    def _create(self, system: str, user: str, **extra):
+        """One Messages call. No ``temperature``: Claude 4.7 and later reject
+        any value but the default."""
         try:
-            msg = self._client.messages.create(
+            msg = _run_cancellable(lambda: self._client.messages.create(
                 model=self.model,
                 max_tokens=self.max_tokens,
-                temperature=self.temperature,
                 system=system,
                 messages=[{"role": "user", "content": user}],
-            )
+                **extra,
+            ))
         except self._errors as exc:
             raise LLMUnavailableError(f"Anthropic API error: {exc}") from exc
+        if getattr(msg, "stop_reason", None) in ("max_tokens", "model_context_window_exceeded"):
+            raise _cut_off_error("Anthropic", self.model)
+        return msg
+
+    def complete(self, system: str, user: str) -> str:
+        msg = self._create(system, user)
 
         # Text blocks are the default for non-tool-use responses.
         parts = []
@@ -60,18 +74,8 @@ class AnthropicClient(LLMClient):
             "description": "Return the structured response.",
             "input_schema": schema,
         }
-        try:
-            msg = self._client.messages.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-                system=system,
-                tools=[tool],
-                tool_choice={"type": "tool", "name": "respond"},
-                messages=[{"role": "user", "content": user}],
-            )
-        except self._errors as exc:
-            raise LLMUnavailableError(f"Anthropic API error: {exc}") from exc
+        msg = self._create(system, user, tools=[tool],
+                           tool_choice={"type": "tool", "name": "respond"})
 
         for block in msg.content:
             if getattr(block, "type", None) == "tool_use" and getattr(block, "name", "") == "respond":

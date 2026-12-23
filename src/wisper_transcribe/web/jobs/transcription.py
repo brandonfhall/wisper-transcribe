@@ -32,7 +32,7 @@ def run_transcription_job(job: Job, worker: MLWorker, *, on_complete: Callable[[
             _transcribe(job, worker, on_complete)
     except InterruptedError:
         job.status = FAILED
-        job.error = "Cancelled"
+        job.error = job.error or "Cancelled"  # a shutdown has set its own
         _delete_temp_upload(job)
         on_error(job)
     except Exception as exc:

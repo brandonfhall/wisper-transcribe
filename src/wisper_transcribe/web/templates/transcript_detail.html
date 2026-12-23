@@ -26,11 +26,10 @@
       <button type="submit" class="btn btn-secondary btn-sm">Re-transcribe</button>
     </form>
     {% endif %}
-    {% if has_summary %}
     <form method="post" action="/transcripts/{{ id }}/refine" style="display:inline">
-      <button type="submit" class="btn btn-secondary btn-sm">Re-refine</button>
+      <button type="submit" class="btn btn-secondary btn-sm">Refine</button>
     </form>
-    {% else %}
+    {% if not has_summary %}
     <form method="post" action="/transcripts/{{ id }}/summarize" style="display:inline">
       <button type="submit" class="btn btn-primary btn-sm">{{ icon("spark", 10, "var(--color-ink-800)") }} Summarize</button>
     </form>

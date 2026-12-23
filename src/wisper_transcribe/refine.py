@@ -17,6 +17,7 @@ import warnings
 from pathlib import Path
 from typing import Iterable, Optional
 
+from . import progress
 from .llm import LLMClient
 from .llm.errors import LLMResponseError, LLMUnavailableError
 from .models import Edit, SpeakerProfile, SpeakerSuggestion
@@ -132,9 +133,11 @@ def fix_vocabulary(body: str, hotwords: list[str], character_names: list[str],
 
     Returns validated Edit objects ready to be applied. Invalid edits
     (freeform rewrites, changes to tokens not in the known list) are dropped
-    silently with a warning count emitted at the end. An LLM failure after
-    the first chunk returns the edits so far; ``LLMUnavailableError`` on the
-    first call propagates.
+    silently with a warning count emitted at the end. A chunk whose reply is
+    unusable is reported and skipped; if no chunk got a usable reply, the
+    error is raised, so the caller doesn't report a pass that never ran. When
+    the provider drops, the edits so far are returned, or the error is raised
+    if there was no reply at all.
     """
     known_terms = sorted({t.strip() for t in (hotwords or []) + (character_names or []) if t and t.strip()})
     if not known_terms:
@@ -151,24 +154,28 @@ def fix_vocabulary(body: str, hotwords: list[str], character_names: list[str],
 
     known_header = "Proper nouns (must be spelled exactly): " + ", ".join(known_terms)
     answered = 0
-    for chunk in _batch(lines, VOCABULARY_BATCH_SIZE):
+    unusable: Optional[LLMResponseError] = None
+    for number, chunk in enumerate(_batch(lines, VOCABULARY_BATCH_SIZE), start=1):
         numbered = "\n".join(f"{i + 1}. {line}" for i, line in enumerate(chunk))
         user = f"{known_header}\n\nLines:\n{numbered}"
         try:
             data = client.complete_json(_VOCAB_SYSTEM, user, _VOCAB_SCHEMA)
-        except (LLMUnavailableError, LLMResponseError) as exc:
-            # Unreachable on the first call (bad key, server down): fail, so
-            # the caller doesn't report a pass that never ran.
-            if isinstance(exc, LLMUnavailableError) and not answered:
+            changes = data.get("changes") if isinstance(data, dict) else None
+            if not isinstance(changes, list):
+                raise LLMResponseError("the reply had no list of changes")
+        except LLMResponseError as exc:
+            unusable = exc
+            progress.log(f"  Skipped part {number} of the transcript: {exc}")
+            continue
+        except LLMUnavailableError as exc:
+            if not answered:
                 raise
+            progress.log("  The LLM stopped responding; keeping the corrections found so far")
             warnings.warn(f"fix_vocabulary: LLM call failed ({exc}); returning partial results.",
                           stacklevel=2)
             break
         answered += 1
 
-        changes = data.get("changes") if isinstance(data, dict) else None
-        if not isinstance(changes, list):
-            continue
         for raw in changes:
             if not isinstance(raw, dict):
                 continue
@@ -182,6 +189,8 @@ def fix_vocabulary(body: str, hotwords: list[str], character_names: list[str],
             else:
                 rejected += 1
 
+    if unusable is not None and not answered:
+        raise unusable
     if rejected:
         warnings.warn(
             f"fix_vocabulary: rejected {rejected} freeform edit(s) that did not match any known term.",

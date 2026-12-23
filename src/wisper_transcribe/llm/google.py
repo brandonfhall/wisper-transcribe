@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from .base import LLMClient, _strip_json_fence
+from .base import LLMClient, _cut_off_error, _run_cancellable, _strip_json_fence
 from .errors import LLMResponseError, LLMUnavailableError
 
 
@@ -26,11 +26,9 @@ def _load_sdk():
 class GoogleClient(LLMClient):
     provider = "google"
 
-    def __init__(self, model: str, api_key: str, temperature: float = 0.2,
-                 max_tokens: int = 4096):
+    def __init__(self, model: str, api_key: str, temperature: float = 0.2):
         self.model = model
         self.temperature = temperature
-        self.max_tokens = max_tokens
         genai = _load_sdk()
         self._genai = genai
         self._client = genai.Client(api_key=api_key)
@@ -40,7 +38,6 @@ class GoogleClient(LLMClient):
         from google.genai import types
         kwargs = {
             "temperature": self.temperature,
-            "max_output_tokens": self.max_tokens,
             "system_instruction": system,
         }
         if schema:
@@ -50,13 +47,20 @@ class GoogleClient(LLMClient):
 
     def _safe_generate(self, *, system: str, user: str, schema: dict = None):
         try:
-            resp = self._client.models.generate_content(
+            resp = _run_cancellable(lambda: self._client.models.generate_content(
                 model=self.model,
                 contents=user,
                 config=self._build_config(system=system, schema=schema),
-            )
+            ))
+        except InterruptedError:
+            raise  # Stop, not a provider error
         except Exception as exc:  # google-genai raises its own errors; be broad
             raise LLMUnavailableError(f"Google API error: {exc}") from exc
+        # finish_reason is an enum whose name is MAX_TOKENS.
+        candidates = getattr(resp, "candidates", None)
+        reason = getattr(candidates[0], "finish_reason", None) if isinstance(candidates, list) and candidates else None
+        if getattr(reason, "name", reason) == "MAX_TOKENS":
+            raise _cut_off_error("Google", self.model)
         text = getattr(resp, "text", None)
         if not isinstance(text, str):
             raise LLMResponseError("Google response had no `text` attribute")

@@ -94,6 +94,21 @@ def _diarize_worker(wav_path: Path, _progress_queue=None, **kwargs) -> list:
     return _diarize(wav_path, **kwargs)
 
 
+def _await_stage(future):
+    """A worker process's result, checking for Stop while it runs."""
+    from concurrent.futures import TimeoutError as StageTimeout
+
+    reporter = progress.current()
+    while True:
+        try:
+            return future.result(timeout=0.25)
+        except StageTimeout:
+            if future.done():
+                raise  # the stage's own error
+            if reporter is not None:
+                reporter.check()
+
+
 def _run_parallel_transcribe_diarize(
     wav_path: Path,
     transcribe_kwargs: dict,
@@ -140,7 +155,10 @@ def _run_parallel_transcribe_diarize(
                 except Exception:
                     break
                 if msg_type == "log":
-                    progress.log(msg)
+                    try:
+                        progress.log(msg)
+                    except InterruptedError:
+                        return  # Stop; the job's thread ends the workers
                 else:
                     # Bar render: write directly to stderr with \r so it updates
                     # in-place like a real tqdm bar and stays out of the debug log.
@@ -160,8 +178,14 @@ def _run_parallel_transcribe_diarize(
                 diar_future = executor.submit(
                     _diarize_worker, wav_path, _progress_queue=mp_queue, **diarize_kwargs
                 )
-                segments = trans_future.result()
-                diarization = diar_future.result()
+                try:
+                    segments = _await_stage(trans_future)
+                    diarization = _await_stage(diar_future)
+                except InterruptedError:
+                    # Leaving the block waits for the workers, so end them.
+                    for proc in list((getattr(executor, "_processes", None) or {}).values()):
+                        proc.terminate()
+                    raise
         finally:
             _stop.set()
             drain_thread.join(timeout=2.0)
@@ -191,7 +215,7 @@ def _interactive_enroll(
     """
     from .speaker_manager import (
         _cosine_similarity, enroll_speaker, extract_embedding, load_profile_embedding,
-        load_profiles, stale_profile_keys, update_embedding,
+        load_profiles, profile_key_for, stale_profile_keys, update_embedding,
     )
     import numpy as np
     import click
@@ -284,7 +308,7 @@ def _interactive_enroll(
             role = click.prompt("  Role (DM/Player/Guest, optional)", default="").strip()
             notes = click.prompt("  Notes (optional)", default="").strip()
             new_profile = enroll_speaker(
-                name=name.lower().replace(" ", "_"),
+                name=profile_key_for(name, existing_profiles),
                 display_name=name,
                 role=role,
                 audio_path=wav_path,

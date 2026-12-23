@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from .base import LLMClient, _strip_json_fence
+from .base import LLMClient, _cut_off_error, _run_cancellable, _strip_json_fence
 from .errors import LLMResponseError, LLMUnavailableError
 
 
@@ -25,11 +25,9 @@ def _load_sdk():
 class OpenAIClient(LLMClient):
     provider = "openai"
 
-    def __init__(self, model: str, api_key: str, temperature: float = 0.2,
-                 max_tokens: int = 4096):
+    def __init__(self, model: str, api_key: str, temperature: float = 0.2):
         self.model = model
         self.temperature = temperature
-        self.max_tokens = max_tokens
         sdk = _load_sdk()
         self._client = sdk.OpenAI(api_key=api_key)
         self._errors = (sdk.APIError, sdk.APIConnectionError)
@@ -37,25 +35,32 @@ class OpenAIClient(LLMClient):
     def _extract_text(self, completion) -> str:
         if not completion.choices:
             raise LLMResponseError("OpenAI response contained no choices")
+        if getattr(completion.choices[0], "finish_reason", None) == "length":
+            raise _cut_off_error("OpenAI", self.model)
         content = completion.choices[0].message.content
         if not isinstance(content, str):
             raise LLMResponseError("OpenAI response content was not a string")
         return content
 
-    def complete(self, system: str, user: str) -> str:
+    def _create(self, system: str, user: str, **extra) -> str:
+        """One chat completion's text. No output limit is sent, so the model's
+        own maximum applies."""
         try:
-            completion = self._client.chat.completions.create(
+            completion = _run_cancellable(lambda: self._client.chat.completions.create(
                 model=self.model,
                 temperature=self.temperature,
-                max_tokens=self.max_tokens,
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-            )
+                **extra,
+            ))
         except self._errors as exc:
             raise LLMUnavailableError(f"OpenAI API error: {exc}") from exc
         return self._extract_text(completion)
+
+    def complete(self, system: str, user: str) -> str:
+        return self._create(system, user)
 
     def complete_json(self, system: str, user: str, schema: dict) -> dict:
         response_format = {
@@ -66,20 +71,7 @@ class OpenAIClient(LLMClient):
                 "strict": True,
             },
         }
-        try:
-            completion = self._client.chat.completions.create(
-                model=self.model,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-                response_format=response_format,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-            )
-        except self._errors as exc:
-            raise LLMUnavailableError(f"OpenAI API error: {exc}") from exc
-        text = _strip_json_fence(self._extract_text(completion))
+        text = _strip_json_fence(self._create(system, user, response_format=response_format))
         try:
             return json.loads(text)
         except json.JSONDecodeError as exc:

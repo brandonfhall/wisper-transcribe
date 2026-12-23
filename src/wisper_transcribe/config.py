@@ -100,6 +100,18 @@ _LLM_DEFAULT_ENDPOINTS = {
     "lmstudio":     "http://localhost:1234",
 }
 
+
+def llm_endpoint_for(provider: str, config: dict) -> str:
+    """The address to use for a local provider.
+
+    ``llm_endpoint`` is one setting shared by Ollama and LM Studio, so another
+    provider's default address left in it counts as not set.
+    """
+    default = _LLM_DEFAULT_ENDPOINTS[provider]
+    saved = (config.get("llm_endpoint") or "").strip().rstrip("/")
+    others = {url for name, url in _LLM_DEFAULT_ENDPOINTS.items() if name != provider}
+    return default if not saved or saved in others else saved
+
 # env var → config key mapping for LLM API keys. Keys are never logged.
 _LLM_API_KEY_ENV = {
     "anthropic":    ("ANTHROPIC_API_KEY", "anthropic_api_key"),

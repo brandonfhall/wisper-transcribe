@@ -11,6 +11,7 @@ from . import get_queue, templates
 from wisper_transcribe.config import (
     get_device,
     get_llm_api_key,
+    llm_endpoint_for,
     load_config,
     resolve_llm_model,
 )
@@ -113,7 +114,7 @@ async def dashboard(request: Request) -> HTMLResponse:
     # via env or saved config — surfaces "needs config" without leaking the key.
     if llm_provider in ("ollama", "lmstudio"):
         llm_ready = True
-        llm_status_hint = config.get("llm_endpoint") or ""
+        llm_status_hint = llm_endpoint_for(llm_provider, config)
     else:
         try:
             llm_ready = bool(get_llm_api_key(llm_provider, config=config))

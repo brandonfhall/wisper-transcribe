@@ -616,6 +616,8 @@ def _fake_process_file_with_segments(out_md, segments):
 def test_submit_moves_upload_into_its_own_folder(tmp_path):
     """An upload goes into wisper_upload_<job-id>/ under its original name; the
     job keeps the web-upload flag and names the transcript after original_stem."""
+    from wisper_transcribe.web.temp_uploads import temp_prefix
+
     q = _make_queue()
     upload = tmp_path / "wisper_upload_abc123.mp3"
     upload.write_bytes(b"fake-audio")
@@ -623,7 +625,7 @@ def test_submit_moves_upload_into_its_own_folder(tmp_path):
     job = q.submit(str(upload), original_stem="My Session", source_name="My Session.mp3")
 
     assert job.is_web_upload is True
-    assert job.upload_dir == str(tmp_path / f"wisper_upload_{job.id}")
+    assert job.upload_dir == str(tmp_path / f"{temp_prefix('upload')}{job.id}")
     assert Path(job.input_path) == Path(job.upload_dir) / "My Session.mp3"
     assert Path(job.input_path).read_bytes() == b"fake-audio"
     assert not upload.exists()
@@ -2624,3 +2626,42 @@ def test_cancel_during_post_process_keeps_the_transcription_job(tmp_path):
     assert completed == ["pp-cancel"]
 
 
+def test_shutdown_is_not_recorded_as_a_cancel(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from wisper_transcribe.job_history import INTERRUPTED
+    from wisper_transcribe.web.jobs import transcription
+    from wisper_transcribe.web.jobs.model import Job
+
+    def stopped(*_a):
+        raise InterruptedError("Job cancelled by user")
+
+    monkeypatch.setattr(transcription, "_transcribe", stopped)
+    for before, after in ((INTERRUPTED, INTERRUPTED), (None, "Cancelled")):
+        job = Job(id="j", status="running", created_at=datetime.now(), input_path="", kwargs={})
+        job.error = before
+        transcription.run_transcription_job(job, None, on_complete=lambda j: None,
+                                            on_error=lambda j: None)
+        assert job.error == after
+
+
+def test_a_failed_live_transcript_write_doesnt_end_the_session(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    from wisper_transcribe.web import live_speakers, live_transcribe
+    from wisper_transcribe.web.jobs import live
+
+    q = _make_queue()
+    folder = tmp_path / "live_transcript.md"
+    folder.mkdir()  # every append to it fails
+    job = q.submit_live(recording_id="r", output_path=str(folder))
+
+    def two_lines(_buffer, _stop, on_line, **_kw):
+        for text in ("one", "two"):
+            on_line(SimpleNamespace(to_dict=lambda t=text: {"speaker": "You", "start_s": 0.0, "text": t}))
+
+    monkeypatch.setattr(live_transcribe, "run_live_loop", two_lines)
+    monkeypatch.setattr(live_speakers, "build_labeler", lambda *a, **k: None)
+    live.run_live_job(job)
+    assert [line["text"] for line in job.live_lines] == ["one", "two"]
+    assert job.error is None and "Failed to append live transcript line" in caplog.text

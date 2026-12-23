@@ -769,3 +769,121 @@ def test_ollama_reader_thread_error_propagates_unchanged():
         with pytest.raises(LLMUnavailableError, match="reader blew up"):
             client.complete("sys", "user")
 
+
+# ---------------------------------------------------------------------------
+# Cloud clients: cut-off replies, Stop, and request parameters
+# ---------------------------------------------------------------------------
+
+def _cloud(monkeypatch, provider):
+    """(client, the mocked SDK call, a reply that hit the length limit)."""
+    if provider == "anthropic":
+        _install_fake_anthropic(monkeypatch)
+        from wisper_transcribe.llm.anthropic import AnthropicClient
+        client = AnthropicClient(model="m", api_key="k")
+        cut = _fake_text_msg("half a jour")
+        cut.stop_reason = "max_tokens"
+        return client, client._client.messages.create, cut
+    if provider == "openai":
+        _install_fake_openai(monkeypatch)
+        from wisper_transcribe.llm.openai import OpenAIClient
+        client = OpenAIClient(model="m", api_key="k")
+        cut = _fake_chat_completion("half a jour")
+        cut.choices[0].finish_reason = "length"
+        return client, client._client.chat.completions.create, cut
+    _install_fake_google(monkeypatch)
+    from wisper_transcribe.llm.google import GoogleClient
+    client = GoogleClient(model="m", api_key="k")
+    cut = MagicMock(text="half a jour")
+    cut.candidates = [types.SimpleNamespace(
+        finish_reason=types.SimpleNamespace(name="MAX_TOKENS"))]
+    return client, client._client.models.generate_content, cut
+
+
+_CLOUD = ["anthropic", "openai", "google"]
+
+
+@pytest.mark.parametrize("provider", _CLOUD)
+def test_a_cut_off_cloud_reply_is_an_error(monkeypatch, provider):
+    client, call, cut = _cloud(monkeypatch, provider)
+    call.return_value = cut
+    with pytest.raises(LLMResponseError, match="cut off"):
+        client.complete("sys", "user")
+    with pytest.raises(LLMResponseError, match="cut off"):
+        client.complete_json("sys", "user", {"type": "object"})
+
+
+@pytest.mark.parametrize("provider", _CLOUD)
+def test_stop_ends_a_blocked_cloud_call_and_prevents_the_next(monkeypatch, provider):
+    import threading
+    import time
+
+    from wisper_transcribe.llm.cancel import cancel_scope
+
+    client, call, _cut = _cloud(monkeypatch, provider)
+    stop, release = threading.Event(), threading.Event()
+
+    def blocked(**_kw):
+        stop.set()
+        release.wait(10)
+
+    call.side_effect = blocked
+    try:
+        with cancel_scope(stop):
+            started = time.monotonic()
+            with pytest.raises(InterruptedError):
+                client.complete("sys", "user")
+            assert time.monotonic() - started < 5
+            with pytest.raises(InterruptedError):
+                client.complete("sys", "user")
+    finally:
+        release.set()
+    assert call.call_count == 1
+
+
+@pytest.mark.parametrize("provider", _CLOUD)
+def test_cloud_errors_keep_their_type_inside_a_cancel_scope(monkeypatch, provider):
+    import threading
+
+    from wisper_transcribe.llm.cancel import cancel_scope
+
+    client, call, _cut = _cloud(monkeypatch, provider)
+    error = {"anthropic": "anthropic", "openai": "openai"}.get(provider)
+    call.side_effect = sys.modules[error].APIError("x") if error else RuntimeError("x")
+    with cancel_scope(threading.Event()), pytest.raises(LLMUnavailableError):
+        client.complete("sys", "user")
+
+
+def test_anthropic_request_sends_no_temperature(monkeypatch):
+    """Claude 4.7 and later answer 400 to a temperature other than 1, and the
+    SDK refuses more than 21,333 output tokens without streaming."""
+    client, call, _cut = _cloud(monkeypatch, "anthropic")
+    call.return_value = _fake_text_msg("ok")
+    client.complete("sys", "user")
+    assert "temperature" not in call.call_args.kwargs
+    assert 4096 < call.call_args.kwargs["max_tokens"] <= 21_333
+
+
+def test_ollama_cut_off_reply_is_an_error():
+    from wisper_transcribe.llm.ollama import OllamaClient
+
+    resp = MagicMock()
+    resp.iter_lines.return_value = [
+        json.dumps({"message": {"content": "half"}, "done": True, "done_reason": "length"})]
+    stream = MagicMock()
+    stream.__enter__.return_value = resp
+    stream.__exit__.return_value = False
+    with patch("httpx.stream", return_value=stream), pytest.raises(LLMResponseError, match="cut off"):
+        OllamaClient(model="m").complete("sys", "user")
+
+
+@pytest.mark.parametrize("provider, saved, expected", [
+    ("lmstudio", "http://localhost:11434", "http://localhost:1234"),
+    ("ollama", "http://localhost:1234/", "http://localhost:11434"),
+    ("lmstudio", "", "http://localhost:1234"),
+    ("lmstudio", "http://nas:9000/", "http://nas:9000"),
+])
+def test_a_local_provider_never_uses_the_other_ones_default(provider, saved, expected):
+    from wisper_transcribe.llm import get_client
+
+    client = get_client(provider, config={"llm_model": "m", "llm_endpoint": saved})
+    assert client.endpoint == expected

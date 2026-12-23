@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1294,16 +1295,17 @@ def test_cleanup_orphaned_uploads_removes_all_prefixes(tmp_path, monkeypatch):
     import tempfile
 
     from wisper_transcribe.web.app import _cleanup_orphaned_uploads
+    from wisper_transcribe.web.temp_uploads import temp_prefix
 
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
 
-    upload_dir = tmp_path / "wisper_upload_job-1"
+    upload_dir = tmp_path / f"{temp_prefix('upload')}job-1"
     (upload_dir / "extracted").mkdir(parents=True)
     (upload_dir / "extracted" / "audio.wav").write_bytes(b"x")
     (upload_dir / "Session.mp4").write_bytes(b"x")
-    upload = tmp_path / "wisper_upload_abc123.mp3"
-    enroll = tmp_path / "wisper_enroll_def456.wav"
-    enrollsrc = tmp_path / "wisper_enrollsrc_ghi789.mp3"
+    upload = tmp_path / f"{temp_prefix('upload')}abc123.mp3"
+    enroll = tmp_path / f"{temp_prefix('enroll')}def456.wav"
+    enrollsrc = tmp_path / f"{temp_prefix('enrollsrc')}ghi789.mp3"
     other = tmp_path / "unrelated.txt"
     other_dir = tmp_path / "unrelated_dir"
     other_dir.mkdir()
@@ -1410,7 +1412,8 @@ def test_speakers_enroll_submit_enqueues_standalone_job(app, client, tmp_path, m
 
     # Upload renamed out of the wisper_enroll_* sweep glob, owned by the job.
     upload = Path(job.input_path)
-    assert upload.name == f"wisper_enrollsrc_{job.id}.mp3"
+    from wisper_transcribe.web.temp_uploads import temp_prefix
+    assert upload.name == f"{temp_prefix('enrollsrc')}{job.id}.mp3"
     assert upload.exists()
     assert not list(tmp_path.glob("wisper_enroll_*"))
     upload.unlink()  # the (unstarted) job would normally delete it
@@ -5765,8 +5768,11 @@ def test_a_failed_upload_write_leaves_no_temp_file(app, tmp_path, monkeypatch, u
     monkeypatch.setattr(_tempfile, "NamedTemporaryFile", failing)
     (tmp_path / "output").mkdir(exist_ok=True)
     with TestClient(app, raise_server_exceptions=False) as c:
-        resp = c.post(url, files={field: ("s.mp3", b"x" * 100, "audio/mpeg")}, data=data)
-    assert resp.status_code == 500
+        resp = c.post(url, files={field: ("s.mp3", b"x" * 100, "audio/mpeg")}, data=data,
+                      follow_redirects=False)
+        assert resp.headers["location"] == (
+            "/speakers/enroll" if "enroll" in url else "/transcribe") + "?error=upload_failed"
+        assert "disk may be full" in c.get(resp.headers["location"]).text
     assert list(tmp_path.glob("wisper_*")) == []
 
 
@@ -5805,3 +5811,148 @@ def test_campaign_page_edits_moves_and_clears_a_members_discord_id(client):
     assert shown() == ["", "1234"]
     client.post(bob, data={"discord_user_id": ""})
     assert shown() == ["", ""]
+
+
+# ---------------------------------------------------------------------------
+# Older profile keys, odd notes, long sessions, moved sessions
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("key", ["d'artagnan", "dr._smith", "zed?", "ann/dm", 'q"x'])
+def test_profiles_with_older_keys_can_be_managed(client, key):
+    from html import unescape
+
+    from tests._seed import seed_profile
+    from wisper_transcribe import campaign_manager as cm
+    from wisper_transcribe.speaker_manager import load_profiles
+
+    seed_profile(key, key.title())
+    cm.create_campaign("Camp")
+    cm.add_member("camp", key)
+
+    page = unescape(client.get("/campaigns/camp").text)
+    actions = re.findall(r'action="(/campaigns/camp/members/[^"]+)"', page)
+    character, remove = (next(a for a in actions if a.endswith(end))
+                         for end in ("/character", "/remove"))
+    client.post(character, data={"character": "Hero"})
+    assert cm.load_campaigns()["camp"].members[key].character == "Hero"
+    client.post(remove)
+    assert key not in cm.load_campaigns()["camp"].members
+
+    rename, delete = re.findall(r'action="(/speakers/[^"]+)"', client.get("/speakers").text)
+    client.post(rename, data={"new_name": "Fred"})
+    assert list(load_profiles()) == ["fred"]
+    seed_profile(key, key.title())
+    client.post(delete)
+    assert list(load_profiles()) == ["fred"]
+
+
+def test_speaker_names_never_become_page_script(client):
+    from tests._seed import seed_profile
+
+    seed_profile("x", "x'); alert(1); ('")
+    page = client.get("/speakers").text
+    handlers = re.findall(r'on(?:click|submit)="([^"]*)"', page)
+    assert handlers and not any("alert" in h for h in handlers)
+
+
+def test_a_note_with_plain_text_front_matter_doesnt_break_the_list(client):
+    from tests._seed import seed_transcript
+    from wisper_transcribe import transcript_locations
+
+    tid = seed_transcript("Odd", write_md=True)
+    transcript_locations.locate(tid).md.write_text("---\njust a line\n---\n\nBody\n", encoding="utf-8")
+    assert client.get("/transcripts").status_code == 200
+    assert client.get(f"/transcripts/{tid}").status_code == 200
+
+
+def test_editing_speakers_works_past_a_thousand_lines(client):
+    from tests._seed import seed_transcript
+    from wisper_transcribe import transcript_locations
+
+    tid = seed_transcript("Long", write_md=True)
+    md = transcript_locations.locate(tid).md
+    md.write_text("---\ntitle: Long\n---\n\n" + "\n\n".join(
+        f"**Alice** *(00:01)*: line {i}" for i in range(1200)) + "\n", encoding="utf-8")
+    form = {f"speaker_{i}": "Alice" for i in range(1200)} | {"speaker_1100": "Guest"}
+    assert client.post(f"/transcripts/{tid}/edit", data=form, follow_redirects=False).status_code == 303
+    assert md.read_text(encoding="utf-8").count("**Guest**") == 1
+
+
+def test_naming_speakers_from_a_job_follows_a_moved_session(app, client):
+    from datetime import datetime
+
+    from tests._seed import seed_job, seed_transcript
+    from wisper_transcribe import transcript_locations, transcript_moves
+    from wisper_transcribe.models import DiarizationSegment
+    from wisper_transcribe.web.jobs.model import COMPLETED, Job
+
+    tid = seed_transcript("Old", write_md=True)
+    old = transcript_locations.locate(tid).md
+    old.write_text("---\ntitle: x\n---\n\n**SPEAKER_00** *(00:00)*: hi\n", encoding="utf-8")
+    job = Job(id="11111111-1111-4111-8111-111111111111", status=COMPLETED,
+              created_at=datetime.now(), input_path="", kwargs={})
+    job.output_path, job.transcript_id = str(old), tid
+    job.diarization_segments = [DiarizationSegment(0, 4, "SPEAKER_00")]
+    app.state.job_queue._jobs[job.id] = job
+    assert transcript_moves.rename_transcript(tid, "New").status == "moved"
+    seed_transcript("Old", write_md=True)  # another session takes the old name
+    other = old.read_text(encoding="utf-8")
+
+    resp = client.post(f"/transcribe/jobs/{job.id}/enroll", data={"speaker_SPEAKER_00": "Alice"},
+                       follow_redirects=False)
+    assert resp.status_code == 303
+    assert "**Alice**" in transcript_locations.locate(tid).md.read_text(encoding="utf-8")
+    assert old.read_text(encoding="utf-8") == other
+
+
+def test_a_saved_token_can_be_replaced(client):
+    from wisper_transcribe.config import load_config, save_config
+
+    save_config({**load_config(), "hf_token": "old-hf", "discord_bot_token": "old-bot"})
+    for section, field in (("transcription", "hf_token"), ("discord", "discord_bot_token")):
+        page = client.get(f"/config?section={section}").text
+        assert f'type="password" name="{field}"' in page and "old-" not in page
+        client.post("/config", data={field: "new"})
+        assert load_config()[field] == "new"
+        client.post("/config", data={field: ""})
+        assert load_config()[field] == "new"
+
+
+def test_refine_is_offered_before_a_summary_exists(client):
+    from tests._seed import seed_transcript
+
+    tid = seed_transcript("Plain", write_md=True)
+    page = client.get(f"/transcripts/{tid}").text
+    assert f'action="/transcripts/{tid}/refine"' in page
+    assert f'action="/transcripts/{tid}/summarize"' in page
+
+
+def test_a_full_disk_while_the_form_is_read_returns_to_the_form(client, monkeypatch):
+    from starlette.requests import Request as StarletteRequest
+
+    async def full(self, **_kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(StarletteRequest, "_get_form", full)
+    for url in ("/transcribe", "/speakers/enroll"):
+        resp = client.post(url, files={"file": ("a.mp3", b"x")}, follow_redirects=False)
+        assert resp.headers.get("location") == f"{url}?error=upload_failed"
+
+
+def test_the_record_page_lists_the_running_sessions_segments(app, client, monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from tests._seed import seed_recording
+    from wisper_transcribe.models import SegmentRecord
+    from wisper_transcribe.config import get_data_dir
+    from wisper_transcribe.recording_manager import append_segment
+
+    rec = seed_recording(status="recording", with_audio=False)
+    for i in range(7):
+        append_segment(rec.id, SegmentRecord(i, "mixed", datetime.now(timezone.utc), 60.0,
+                       get_data_dir() / "recordings" / rec.id / f"{i}.wav", True))
+    monkeypatch.setattr("wisper_transcribe.web.routes.record._current_active_recording", lambda _r: rec)
+    page = client.get("/record").text
+    assert "No segments yet" not in page
+    assert re.findall(r"#(00\d)<", page) == ["006", "005", "004", "003", "002"]

@@ -11,15 +11,19 @@ from pathlib import Path
 
 import tqdm as _tqdm_module
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
 
 from .. import tailwind
+from ._responses import error_redirect
 from .jobs import JobQueue
+from .origin_guard import OriginGuardMiddleware
 
 # Disable tqdm's TMonitor thread: its atexit join hangs Ctrl+C on Python 3.14,
 # and stall detection is useless in a server.
@@ -132,13 +136,14 @@ def _report_upgrade(before: int) -> None:
 
 
 def _cleanup_orphaned_uploads() -> None:
-    """Delete wisper_upload_* folders and files and wisper_enroll_*/wisper_enrollsrc_* files at startup.
+    """Delete this data dir's leftover upload folders and files at startup.
 
-    A transcription upload lives in ``wisper_upload_<job-id>/`` until its job
+    A transcription upload lives in ``wisper_upload_<tag>_<job-id>/`` until its job
     ends, and the job deletes the folder on success, failure, or cancel; an
-    enroll upload is renamed to ``wisper_enrollsrc_<job-id>`` and deleted the
+    enroll upload is renamed to ``wisper_enrollsrc_<tag>_<job-id>`` and deleted the
     same way. This only covers a crash, and sweeping is safe because the
-    in-memory queue is empty at startup.
+    in-memory queue is empty at startup and the tag (``temp_uploads``) keeps
+    other servers' files out of it.
     """
     import glob
     import logging
@@ -146,7 +151,8 @@ def _cleanup_orphaned_uploads() -> None:
     import tempfile
 
     tmp_dir = tempfile.gettempdir()
-    patterns = ("wisper_upload_*", "wisper_enroll_*", "wisper_enrollsrc_*")
+    from .temp_uploads import temp_prefix
+    patterns = [f"{temp_prefix(kind)}*" for kind in ("upload", "enroll", "enrollsrc")]
     orphans = [p for pattern in patterns for p in glob.glob(str(Path(tmp_dir) / pattern))]
     if not orphans:
         return
@@ -195,6 +201,10 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Content-Security-Policy"] = _CSP
         return response
+
+
+# Upload route -> the form page that shows its errors.
+_UPLOAD_FORMS = {"/transcribe": "/transcribe", "/speakers/enroll": "/speakers/enroll"}
 
 
 def create_app() -> FastAPI:
@@ -320,7 +330,18 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    # Added first, so the security headers also reach its refusals.
+    app.add_middleware(OriginGuardMiddleware)
     app.add_middleware(_SecurityHeadersMiddleware)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: StarletteRequest, exc: StarletteHTTPException):
+        # Uploads are spooled to disk while the form is parsed, before the
+        # route runs; FastAPI reports a full disk there as a bare 400.
+        form = _UPLOAD_FORMS.get(request.url.path)
+        if form is not None and isinstance(exc.__cause__, OSError):
+            return error_redirect(form, "upload_failed")
+        return await http_exception_handler(request, exc)
 
     # Store shared state
     app.state.job_queue = job_queue
