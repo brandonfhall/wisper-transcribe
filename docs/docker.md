@@ -33,7 +33,9 @@ On first run the server downloads the Whisper and pyannote models (~2 GB) into `
 > other machines is controlled by Docker's port mapping; the default
 > `"8080:8080"` publishes on all host interfaces, so change it to
 > `"127.0.0.1:8080:8080"` if the host is on an untrusted network — the UI
-> has no authentication (see [web-ui.md](web-ui.md#trust-model)).
+> has no authentication (see [web-ui.md](web-ui.md#trust-model)). Behind a
+> reverse proxy with your own domain, set `WISPER_ALLOWED_HOSTS` to that name
+> and have the proxy pass the original `Host` (or `X-Forwarded-Host`).
 
 ### Makefile Targets
 

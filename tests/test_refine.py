@@ -198,15 +198,32 @@ def test_fix_vocabulary_raises_when_first_call_unavailable():
                        character_names=[], client=client)
 
 
-def test_fix_vocabulary_soft_fails_on_bad_response():
+def test_fix_vocabulary_fails_when_no_reply_was_usable():
     from wisper_transcribe.llm.errors import LLMResponseError
 
     client = MagicMock()
     client.complete_json.side_effect = LLMResponseError("not json")
-    with pytest.warns(UserWarning, match="LLM call failed"):
-        edits = fix_vocabulary("**Alice**: Kira\n", hotwords=["Kyra"],
-                                character_names=[], client=client)
-    assert edits == []
+    with pytest.raises(LLMResponseError):
+        fix_vocabulary("**Alice**: Kira\n", hotwords=["Kyra"], character_names=[], client=client)
+    client.complete_json.side_effect = [{"changes": "none"}]
+    with pytest.raises(LLMResponseError):
+        fix_vocabulary("**Alice**: Kira\n", hotwords=["Kyra"], character_names=[], client=client)
+
+
+def test_fix_vocabulary_skips_one_unusable_reply(monkeypatch, capsys):
+    from wisper_transcribe import refine as _refine
+    from wisper_transcribe.llm.errors import LLMResponseError
+
+    monkeypatch.setattr(_refine, "VOCABULARY_BATCH_SIZE", 1)
+    client = MagicMock()
+    client.complete_json.side_effect = [
+        LLMResponseError("not json"),
+        {"changes": [{"original": "Kira", "corrected": "Kyra"}]},
+    ]
+    edits = fix_vocabulary("**Bob**: hi\n**Alice**: Kira\n", hotwords=["Kyra"],
+                           character_names=[], client=client)
+    assert [e.corrected for e in edits] == ["Kyra"]
+    assert "Skipped part 1" in "".join(capsys.readouterr())
 
 
 def test_fix_vocabulary_keeps_partial_results_when_provider_drops(monkeypatch):

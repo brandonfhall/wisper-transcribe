@@ -50,3 +50,19 @@ def emit() -> str:
     # result arrives (mirrors the real case: output during a long call).
     time.sleep(0.5)
     return "emitted"
+
+
+def last_words(count: int) -> str:
+    """Log many lines and return at once, so the reply can overtake them."""
+    from wisper_transcribe import progress
+
+    for i in range(count):
+        progress.log(f"line {i} " + "x" * 2000)
+    return "done"
+
+
+def long_stage(_wav, _progress_queue=None, **_kw) -> list:
+    """A parallel_stages worker that says it started, then runs for a minute."""
+    _progress_queue.put(("stage", "log", "stage started"))
+    time.sleep(60)
+    return []

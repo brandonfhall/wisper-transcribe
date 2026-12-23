@@ -678,6 +678,19 @@ async def recording_delete_api(recording_id: str, request: Request):
 # HTML — control panel
 # ---------------------------------------------------------------------------
 
+def _recent_segments(recording, count: int = 5) -> list[dict]:
+    """The newest segments of the running session, newest first."""
+    rows = []
+    for seg in reversed(recording.segment_manifest[-count:] if recording else []):
+        try:
+            size = seg.path.stat().st_size
+        except OSError:
+            size = 0
+        rows.append({"index": seg.index, "stream": seg.stream, "size_bytes": size,
+                     "status": "sealed" if seg.finalized else "open"})
+    return rows
+
+
 @router.get("/record", response_class=HTMLResponse)
 async def record_page(request: Request) -> HTMLResponse:
     from wisper_transcribe.speaker_manager import load_profiles
@@ -713,6 +726,7 @@ async def record_page(request: Request) -> HTMLResponse:
             "campaigns": campaigns,
             "active_recording": active_recording,
             "active_markers": active_markers,
+            "recent_segments": _recent_segments(stored),
             "discord_error": discord_error,
             "noise_floor_level": round(noise_floor_level),
             "discord_presets": cfg.get("discord_presets", []),
@@ -1047,7 +1061,9 @@ async def recording_enroll_html(
     if safe_uid not in recording.unbound_speakers:
         return JSONResponse({"detail": "speaker not in unbound list"}, status_code=409)
 
-    profile_key = profile_name.strip().lower().replace(" ", "_")
+    from wisper_transcribe.speaker_manager import load_profiles, profile_key_for
+
+    profile_key = profile_key_for(profile_name.strip(), load_profiles()) if profile_name.strip() else ""
     if not profile_key:
         return RedirectResponse(
             url=f"/recordings/{recording.id}?error=enroll_failed", status_code=303

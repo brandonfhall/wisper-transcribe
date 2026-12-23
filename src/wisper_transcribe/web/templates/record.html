@@ -258,11 +258,11 @@
         <div style="font-family:var(--font-mono);font-size:10px;color:var(--color-signal-green)">● HEALTHY</div>
       </div>
       <div id="segment-manifest" style="border-top:1px solid var(--color-rule)">
-        {% for seg in active_recording.segment_manifest[-5:] | reverse %}
+        {% for seg in recent_segments %}
         <div style="display:grid;grid-template-columns:auto 1fr auto;gap:12px;padding:8px 0;border-bottom:1px solid var(--color-rule);align-items:center;font-family:var(--font-mono);font-size:11px">
-          <span style="color:var(--color-paper-faint)">#{{ "%03d" % loop.revindex0 }}</span>
-          <span style="color:var(--color-paper-dim);font-size:10.5px;letter-spacing:0.06em">{{ seg.get('status', 'sealed') }}</span>
-          <span style="color:var(--color-paper-faint);font-size:10.5px">{{ seg.get('size_bytes', 0) | filesizeformat if seg.get('size_bytes') else '—' }}</span>
+          <span style="color:var(--color-paper-faint)">#{{ "%03d" % seg.index }}</span>
+          <span style="color:var(--color-paper-dim);font-size:10.5px;letter-spacing:0.06em">{{ seg.status }}</span>
+          <span style="color:var(--color-paper-faint);font-size:10.5px">{{ seg.size_bytes | filesizeformat if seg.size_bytes else '—' }}</span>
         </div>
         {% else %}
         <div style="padding:8px 0;color:var(--color-paper-faint);font-size:12px">No segments yet.</div>

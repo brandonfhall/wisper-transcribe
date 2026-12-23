@@ -1,16 +1,24 @@
+// Bulk actions cover only the rows on screen: a row the campaign filter or the
+// search hides is never selected, counted, or sent.
+function wisperVisibleTranscripts() {
+  return Array.prototype.slice.call(document.querySelectorAll('.transcript-select')).filter(function(cb) {
+    var row = cb.closest('[data-title]'), group = cb.closest('.campaign-group');
+    return !(row && row.style.display === 'none') && !(group && group.style.display === 'none');
+  });
+}
 function wisperSelectedTranscripts() {
-  return Array.prototype.slice.call(document.querySelectorAll('.transcript-select:checked'))
+  return wisperVisibleTranscripts().filter(function(cb) { return cb.checked; })
     .map(function(cb) { return cb.value; });
 }
 function wisperUpdateTranscriptSelection() {
   var selected = wisperSelectedTranscripts();
-  var total = document.querySelectorAll('.transcript-select').length;
+  var total = wisperVisibleTranscripts().length;
   document.getElementById('bulk-transcripts-bar').style.display = selected.length ? 'flex' : 'none';
   document.getElementById('bulk-transcripts-count').textContent = selected.length + ' selected';
   document.getElementById('select-all-transcripts').checked = total > 0 && selected.length === total;
 }
 function wisperToggleAllTranscripts(cb) {
-  document.querySelectorAll('.transcript-select').forEach(function(el) { el.checked = cb.checked; });
+  wisperVisibleTranscripts().forEach(function(el) { el.checked = cb.checked; });
   wisperUpdateTranscriptSelection();
 }
 function wisperSubmitIds(formId, ids, extra) {
@@ -46,10 +54,16 @@ function wisperCampaignFilter(btn, slug) {
   document.querySelectorAll('.campaign-group').forEach(function(g) {
     g.style.display = (!slug || g.dataset.campaign === slug) ? '' : 'none';
   });
+  wisperRefreshSelection();
+}
+// The selection bar is only on the page when there are transcripts.
+function wisperRefreshSelection() {
+  if (document.getElementById('bulk-transcripts-bar')) wisperUpdateTranscriptSelection();
 }
 function wisperSearchTranscripts(q) {
   q = q.toLowerCase();
   document.querySelectorAll('[data-title]').forEach(function(row) {
     row.style.display = (!q || row.dataset.title.includes(q)) ? '' : 'none';
   });
+  wisperRefreshSelection();
 }

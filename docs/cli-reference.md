@@ -593,6 +593,7 @@ wisper server --reload          # dev mode — auto-reloads on code changes
 > recording control). The server therefore binds `127.0.0.1` by default.
 > Pass `--host 0.0.0.0` only on networks you trust (the Docker setup does
 > this explicitly inside the container, publishing the port via Docker).
+> To open it through your own domain name, set `WISPER_ALLOWED_HOSTS`.
 > See [web-ui.md](web-ui.md#trust-model) for the full trust model.
 
 ---

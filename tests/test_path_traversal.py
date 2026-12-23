@@ -1221,3 +1221,25 @@ def test_error_redirect_drops_a_malformed_code(code):
     from wisper_transcribe.web._responses import error_redirect
 
     assert error_redirect("/campaigns", code).headers["location"] == "/campaigns"
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example\x00", "localhost/evil.example.com",
+                                  "invalid*name.example", "127.0.0.1@evil.example"])
+def test_requests_under_an_outside_host_name_are_refused(host):
+    """DNS rebinding: see tests/test_origin_guard.py for the full rules."""
+    from wisper_transcribe.web.origin_guard import host_allowed
+
+    assert not host_allowed(host)
+
+
+@pytest.mark.parametrize("key", ["..%2F..%2Fescaped", "invalid*name", "id/with/slashes", "a%00b",
+                                 "x%0d%0aLocation:%20evil"])
+def test_unknown_profile_keys_reach_no_file(key):
+    from fastapi.testclient import TestClient
+
+    from wisper_transcribe.web.app import create_app
+
+    client = TestClient(create_app(), follow_redirects=False)
+    assert client.get(f"/speakers/{key}/clip").status_code in (400, 404)
+    resp = client.post(f"/speakers/{key}/rename", data={"new_name": "x"})
+    assert resp.headers.get("location", "/speakers?error=rename_failed") == "/speakers?error=rename_failed"

@@ -24,7 +24,8 @@ def parse_journal(text: str) -> tuple[dict, str]:
         if len(parts) >= 3:
             try:
                 meta = yaml.safe_load(parts[1]) or {}
-                return meta, parts[2].strip()
+                if isinstance(meta, dict):
+                    return meta, parts[2].strip()
             except Exception:
                 pass
     return {}, text.strip()

@@ -8,6 +8,7 @@
 | `HUGGINGFACE_TOKEN` | Alias for `HF_TOKEN`; both are accepted and propagated to each other |
 | `WISPER_DATA_DIR` | Override the data directory (config, database, profiles) — set automatically in Docker |
 | `WISPER_OUTPUT_DIR` | Override the transcripts folder (takes precedence over the `output_dir` setting) — set to `/app/output` in Docker |
+| `WISPER_ALLOWED_HOSTS` | Extra host names the web UI answers to, comma-separated (e.g. `wisper.example.com`). Needed only when you reach it through your own domain; see the [trust model](web-ui.md#trust-model) |
 | `WISPER_DEBUG` | Set to `1` to disable warning suppression and see raw dependency output |
 | `WISPER_NO_FOLDER_DIALOG` | Set to `1` to hide the Campaign folder page's **Browse…** button, which opens your system's folder window on the computer running wisper |
 | `DISCORD_BOT_TOKEN` | Discord bot token for the recording bot (see [docker.md](docker.md)) |
@@ -44,8 +45,8 @@ Stored in `config.toml`. View with `wisper config show`, change with `wisper con
 | `denoise_filter` | `highpass=f=90,afftdn=nr=18:nf=-40:tn=1` | The ffmpeg filter chain for that copy: a high-pass removes low rumble, `afftdn` reduces steady background noise (`nr` is the strength in dB). A change applies to new copies; delete a recording's `listen.flac` to re-make it. |
 | `llm_provider` | `ollama` | `ollama`, `ollama-cloud`, `lmstudio`, `anthropic`, `openai`, or `google` |
 | `llm_model` | — | Blank uses the provider's default model |
-| `llm_endpoint` | `http://localhost:11434` | Local LLM server URL (LM Studio default is `:1234`) |
-| `llm_temperature` | `0.2` | Sampling temperature for refine/summarize |
+| `llm_endpoint` | `http://localhost:11434` | Local LLM server URL (LM Studio default is `:1234`). Shared by Ollama and LM Studio: the other one's default address counts as not set |
+| `llm_temperature` | `0.2` | Sampling temperature for refine/summarize. Not sent to Anthropic, whose current models reject it |
 | `anthropic_api_key`, `openai_api_key`, `google_api_key`, `ollama_cloud_api_key` | — | Provider keys (the env vars above take precedence) |
 | `discord_bot_token` | — | Discord recording bot token (env `DISCORD_BOT_TOKEN` takes precedence) |
 | `discord_default_guild` / `discord_default_channel` | — | Used when `record start` gets no `--guild`/`--voice-channel`/`--preset` |

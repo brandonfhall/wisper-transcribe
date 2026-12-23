@@ -1784,3 +1784,33 @@ def test_overwrite_keeps_transcript_identity_and_campaign(tmp_path):
     with db.connection() as conn:
         assert conn.execute("SELECT id FROM transcripts").fetchall()[0][0] == first_id
     assert cm.get_transcripts_for_campaign("game") == ["session01"]
+
+
+def test_stop_ends_parallel_stages_at_once(monkeypatch):
+    """Real worker processes, each busy for far longer than the test allows."""
+    import threading
+    import time
+
+    from tests import _ml_fake
+    from wisper_transcribe import pipeline, progress
+
+    stop = threading.Event()
+
+    class Stopping(progress.Reporter):
+        def check(self):
+            if stop.is_set():
+                raise InterruptedError("Job cancelled by user")
+
+        def log(self, message):
+            if "stage started" in message:
+                stop.set()
+
+        def bar(self, text):
+            pass
+
+    monkeypatch.setattr(pipeline, "_transcribe_worker", _ml_fake.long_stage)
+    monkeypatch.setattr(pipeline, "_diarize_worker", _ml_fake.long_stage)
+    started = time.monotonic()
+    with progress.reporting(Stopping()), pytest.raises(InterruptedError):
+        pipeline._run_parallel_transcribe_diarize(Path("x.wav"), {}, {})
+    assert stop.is_set() and time.monotonic() - started < 30

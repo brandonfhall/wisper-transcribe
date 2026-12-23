@@ -108,12 +108,11 @@ def setup():
         if provider not in LLM_PROVIDERS:
             click.echo(f"   WARN: unknown provider {provider!r} — skipping LLM setup", err=True)
         else:
-            from ..config import _LLM_DEFAULT_ENDPOINTS, _LLM_DEFAULT_MODELS
+            from ..config import _LLM_DEFAULT_MODELS, llm_endpoint_for
             suggested_model = config.get("llm_model", "") or _LLM_DEFAULT_MODELS.get(provider, "")
 
             if provider in ("ollama", "lmstudio"):
-                default_ep = _LLM_DEFAULT_ENDPOINTS.get(provider, "http://localhost:11434")
-                endpoint = config.get("llm_endpoint") or default_ep
+                endpoint = llm_endpoint_for(provider, config)
                 endpoint = click.prompt(
                     f"   Endpoint [{endpoint}]", default=endpoint, show_default=False
                 ).strip()

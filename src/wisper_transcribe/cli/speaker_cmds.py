@@ -46,7 +46,8 @@ def enroll(name: str, audio: Path, segment: Optional[str], notes: str, update: b
         from ..models import DiarizationSegment
         fake_segs = [DiarizationSegment(start=start, end=end, speaker="SPEAKER_00")]
 
-        key = name.lower().replace(" ", "_")
+        from ..speaker_manager import load_profiles, profile_key_for
+        key = profile_key_for(name, load_profiles())
 
         if update:
             new_emb = extract_embedding(wav_path, fake_segs, "SPEAKER_00", device)
@@ -146,9 +147,9 @@ def speakers_doctor():
 def speakers_remove(name: str):
     """Remove an enrolled speaker profile."""
     # Shared with the web remove route (one transaction, then the .mp3 clip).
-    from ..speaker_manager import remove_profile
+    from ..speaker_manager import load_profiles, profile_key_for, remove_profile
 
-    key = name.lower().replace(" ", "_")
+    key = profile_key_for(name, load_profiles())
     try:
         remove_profile(key)
     except KeyError:
@@ -162,9 +163,9 @@ def speakers_remove(name: str):
 def speakers_rename(old_name: str, new_name: str):
     """Rename an enrolled speaker."""
     # Shared with the web rename route (memberships follow the profile id).
-    from ..speaker_manager import rename_profile
+    from ..speaker_manager import load_profiles, profile_key_for, rename_profile
 
-    old_key = old_name.lower().replace(" ", "_")
+    old_key = profile_key_for(old_name, load_profiles())
     try:
         rename_profile(old_key, new_name)
     except KeyError:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -39,7 +40,32 @@ def get_reference_clips_dir(data_dir: Optional[Path] = None) -> Path:
 
 def reference_clip_path(key: str, data_dir: Optional[Path] = None) -> Path:
     """Where a profile's ~12 s reference clip lives (it may not exist)."""
-    return get_reference_clips_dir(data_dir) / f"{key}.mp3"
+    base = os.path.abspath(str(get_reference_clips_dir(data_dir))) + os.sep
+    path = os.path.abspath(os.path.join(base, f"{key}.mp3"))
+    if not path.startswith(base):
+        # A key from an older version can hold "../".
+        path = os.path.join(base, os.path.basename(path))
+    return Path(path)
+
+
+def profile_key_for(display_name: str, profiles: dict[str, SpeakerProfile]) -> str:
+    """The key for a speaker called ``display_name``, given the enrolled ``profiles``.
+
+    An enrolled speaker's own key when the name matches one. Otherwise a new,
+    free key made of letters, digits, ``_`` and ``-`` only, because it becomes
+    a filename and part of a URL.
+    """
+    for key, profile in profiles.items():
+        if profile.display_name == display_name:
+            return key
+    plain = display_name.lower().replace(" ", "_")
+    if plain in profiles:
+        return plain
+    base = re.sub(r"[^\w\-]+", "", plain) or "speaker"
+    key, n = base, 2
+    while key in profiles:
+        key, n = f"{base}_{n}", n + 1
+    return key
 
 
 # ---------------------------------------------------------------------------

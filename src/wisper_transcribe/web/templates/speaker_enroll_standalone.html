@@ -17,7 +17,7 @@
 
   {% if request.query_params.get("error") %}
   <div style="padding:12px 14px;background:#e4b57214;border:1px solid #e4b57240;border-radius:4px;font-size:12.5px;color:var(--color-signal-amber);margin-bottom:20px">
-    Error: {{ request.query_params.get("error") }}
+    {% if request.query_params.get("error") == "upload_failed" %}The upload couldn't be saved. The disk may be full: free some space and try again.{% else %}Error: {{ request.query_params.get("error") }}{% endif %}
   </div>
   {% endif %}
 

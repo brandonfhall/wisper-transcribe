@@ -19,6 +19,7 @@ from wisper_transcribe.campaign_manager import _validate_campaign_slug as _valid
 from wisper_transcribe.config import get_output_root
 from wisper_transcribe.path_utils import validate_path_component
 from wisper_transcribe.web._responses import error_redirect, invalid_input_response
+from wisper_transcribe.web.temp_uploads import temp_prefix
 
 router = APIRouter(prefix="/transcribe")
 
@@ -144,15 +145,19 @@ async def start_transcribe(
     # Save uploaded file to a persistent temp location (job must outlive request)
     suffix = Path(file.filename or "audio.mp3").suffix or ".mp3"
     tmp = tempfile.NamedTemporaryFile(
-        delete=False, suffix=suffix, prefix="wisper_upload_"
+        delete=False, suffix=suffix, prefix=temp_prefix("upload")
     )
     try:
         # Stream to disk in 1 MiB chunks; uploads can be multi-GB.
         while chunk := await file.read(1 << 20):
             tmp.write(chunk)
+    except OSError:
+        tmp.close()
+        Path(tmp.name).unlink(missing_ok=True)
+        return error_redirect("/transcribe", "upload_failed")
     except BaseException:
-        # A failed write (a full disk) must not leave a partial multi-GB
-        # file in the temp dir until the next restart's sweep.
+        # Stopped partway: don't leave a partial multi-GB file in the temp
+        # dir until the next restart's sweep.
         tmp.close()
         Path(tmp.name).unlink(missing_ok=True)
         raise
@@ -517,6 +522,24 @@ async def job_stream(request: Request, job_id: str, after: int = 0) -> Streaming
     )
 
 
+def _follow_transcript(job) -> None:
+    """Point a finished job at its transcript, which a move or rename since the
+    job ended put somewhere else. Found by id: another session can have taken
+    the old path."""
+    from wisper_transcribe import db, transcript_locations
+
+    if job is None or job.status != COMPLETED or not job.output_path:
+        return
+    transcript_id = job.transcript_id
+    if transcript_id is None:
+        with db.connection() as conn:
+            row = conn.execute("SELECT transcript_id FROM jobs WHERE id = ?", (job.id,)).fetchone()
+        transcript_id = row["transcript_id"] if row else None
+    loc = transcript_locations.locate(transcript_id) if transcript_id is not None else None
+    if loc is not None and loc.md.exists():
+        job.output_path = str(loc.md)
+
+
 @router.get("/jobs/{job_id}/enroll", response_class=HTMLResponse)
 async def enroll_form(request: Request, job_id: str) -> Response:
     """Speaker enrollment wizard for a completed job."""
@@ -530,6 +553,7 @@ async def enroll_form(request: Request, job_id: str) -> Response:
         return HTMLResponse(content="Job not found", status_code=404)
     if job.status != COMPLETED:
         return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
+    _follow_transcript(job)
 
     from wisper_transcribe.speaker_manager import load_profiles
     from wisper_transcribe.web.enroll_shared import (
@@ -636,6 +660,7 @@ async def speaker_excerpt(request: Request, job_id: str, speaker_name: str) -> R
     # the job is gone there is no stem to scope to, so 404; the
     # transcript-centric excerpt route serves clips after a restart.
     if job is not None and job.output_path and (not clip_path or not Path(clip_path).exists()):
+        _follow_transcript(job)
         # Shared lookup + CodeQL guard (also used by the transcript wizard).
         from wisper_transcribe.web.enroll_shared import clip_dir, find_excerpt_clip
 
@@ -663,6 +688,7 @@ async def enroll_submit(request: Request, job_id: str) -> Response:
         return HTMLResponse(content="Job not found", status_code=404)
     if job.status != COMPLETED or not job.output_path:
         return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
+    _follow_transcript(job)
 
     form_data = await request.form()
     # Form fields: speaker_<label> = display_name

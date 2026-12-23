@@ -11,11 +11,13 @@ wisper server
 
 ## Trust Model
 
-The web UI is a **single-user tool with no authentication and no CSRF protection**. Anyone who can reach the port can upload and delete files, change configuration (including stored API keys), manage speaker profiles, and start or stop recordings.
+The web UI is a **single-user tool with no authentication**. Anyone who can reach the port can upload and delete files, change configuration (including stored API keys), manage speaker profiles, and start or stop recordings.
 
 - `wisper server` binds **`127.0.0.1`** by default, so nothing else on your network can reach it.
 - Use `--host 0.0.0.0` **only on trusted networks** (e.g. a home LAN you control). Never expose the port to the internet.
 - Docker passes `--host 0.0.0.0` inside the container. Reachability is then set by Docker's port mapping: the default `"8080:8080"` publishes on all host interfaces; use `"127.0.0.1:8080:8080"` to keep it local (see [docker.md](docker.md)).
+- Other websites open in your browser can't control wisper: a request that changes something is refused unless it comes from wisper's own pages (scripts and `curl` still work).
+- wisper answers only to IP addresses, `localhost`, one-word names (`nas`), and local names (`.local`, `.lan`, `.internal`, `.home.arpa`). If you reach it through your own domain, such as behind a reverse proxy, list the name in [`WISPER_ALLOWED_HOSTS`](configuration.md); otherwise every page answers "This address isn't one wisper answers to".
 - State-changing endpoints are POST-only and responses carry defensive headers (CSP, `X-Frame-Options: DENY`, `nosniff`), but that doesn't replace network-level trust.
 
 ---
@@ -27,13 +29,13 @@ The web UI is a **single-user tool with no authentication and no CSRF protection
 | Dashboard | `/` | Job queue, system status (device, model, HF token, LLM provider), quick upload |
 | Transcribe | `/transcribe` | Upload and transcribe (see below) |
 | Job history | `/jobs/history` | Every job ever run, filterable, with each job's settings, result, and last log lines (see [Job page](#job-page)) |
-| Transcripts | `/transcripts` | Recordings awaiting transcription; browse, read, play back (see [Playing a transcript](#playing-a-transcript)), download, edit, and delete transcripts; tick rows to delete them or move them to a campaign in bulk |
+| Transcripts | `/transcripts` | Recordings awaiting transcription; browse, read, play back (see [Playing a transcript](#playing-a-transcript)), download, edit, and delete transcripts; tick rows to delete them or move them to a campaign in bulk (**Select all** and the bulk buttons cover only the rows the filter and search leave on screen) |
 | Speakers | `/speakers` | Enroll, rename, and remove speaker profiles; play reference clips. Each card shows how many transcripts name the speaker, when they were last heard, and when the profile was enrolled. Profiles from an older speaker model show **NEEDS RE-ENROLL** |
 | Search | `/search` | Full-text search over every transcript and session summary (see below). The box at the top of the sidebar searches from any page |
-| Campaigns | `/campaigns` | Campaigns, rosters, episode order, and the rolling journal. **Change folder** (`/campaigns/{slug}/folder`) shows where the campaign's files are and whether that folder is available, and moves them: **Browse…** opens your system's folder window (only in a browser on the computer running wisper, with a screen), and the folder tree browses the `campaign_roots` you allowed (see [Keep a campaign in my Obsidian vault](scenarios.md#keep-a-campaign-in-my-obsidian-vault)). The tree lists folder names only, never files or hidden folders, and can't leave the allowed folders |
+| Campaigns | `/campaigns` | Campaigns, rosters, episode order, and the rolling journal. **Change folder** (`/campaigns/{slug}/folder`) shows where the campaign's files are and whether that folder is available, and moves them, saying how many files it had to leave in the old folder. **Browse…** opens your system's folder window (only in a browser on the computer running wisper, with a screen), and the folder tree browses the `campaign_roots` you allowed (see [Keep a campaign in my Obsidian vault](scenarios.md#keep-a-campaign-in-my-obsidian-vault)). The tree lists folder names only, never files or hidden folders, and can't leave the allowed folders |
 | Record | `/record` | Start and stop Discord or local recording sessions |
-| Recordings | `/recordings` | Browse recordings by campaign; detail, transcribe, and delete |
-| Config | `/config` | All settings, including LLM provider and Discord bot |
+| Recordings | `/recordings` | Browse recordings by campaign; detail, transcribe, and delete. The status filter and the search combine, and **Delete selected** covers only the rows on screen |
+| Config | `/config` | All settings, including LLM provider and Discord bot. A saved token shows "✓ set"; paste a new one to replace it |
 
 Transcript pages are addressed by their database id (`/transcripts/{id}`). Old links that named a session still work: when exactly one transcript has that name the link redirects to the id; when several do (the same name in two campaigns) it lists them to choose from.
 
@@ -136,7 +138,7 @@ The wizard enrolls from voice data saved when the transcript was made, so it doe
 
 **Standalone enrollment** (`/speakers` → Enroll) takes a clean reference clip for one speaker and runs as a background job.
 
-**Per-line edits:** `/transcripts/{id}/edit` reassigns individual lines to a different speaker.
+**Per-line edits:** `/transcripts/{id}/edit` reassigns individual lines to a different speaker. Only the lines you change are saved, so names changed elsewhere while the page is open stay.
 
 ---
 
@@ -184,6 +186,7 @@ If another job is already running when you start, the Record page warns that the
 - **Transcript name:** a recording's transcript is named after the session name you typed at Start (characters a file name can't hold, like `:` or `/`, become `-`), so the Campaign page lists it by that name. A session started without a name gets its campaign and date (`Curse of Strahd 2026-03-07`), or `Recording 2026-03-07`. If the name is taken in that campaign, as with two sessions on one day, it gets ` (2)`, as an upload does.
 - **Re-transcribe** asks first, then replaces the recording's transcript (same name, same campaign place). If a transcription fails or you stop it, the recording is simply transcribable again.
 - **What a recording keeps:** its combined track (`combined.flac`, or a legacy `combined.wav`), the denoised `listen.flac` the transcript player uses, plus `live_transcript.md` (the live draft). When a session ends, wisper checks that the combined track holds all the captured audio, then deletes the one-minute pieces and the separate mic and system tracks. A Discord speaker's own track stays until that speaker is bound to a profile, because **Enroll** reads it. Enrolling a speaker whose track is already gone shows an error.
+- **If the disk fills up while recording,** the session shows **DEGRADED** and wisper keeps up to five minutes of audio in memory. Free some space within that time and nothing is lost; audio beyond it is replaced by silence. If the disk is full when you stop, the recording shows **FAILED**: free some space, then use **Recover recording**.
 - **Recover recording:** if wisper stopped unexpectedly mid-session (crash, power loss, killed process), the recording shows **FAILED** but its audio is still on disk. Its page offers **Recover recording**, which stitches the saved one-minute pieces back together; the recording then shows **COMPLETED** and can be transcribed. The last partial minute may be missing.
 - Deleting a recording's transcript from `/transcripts` puts the recording back under **Awaiting transcription**.
 - **Deleting a recording is permanent.** Single delete and **Delete selected** both remove the audio and, if it was transcribed, the transcript and its sidecars. Active sessions can't be deleted: stop them first (bulk delete skips them; the API answers 409).
@@ -216,6 +219,7 @@ The Campaign page's **Rolling journal** panel combines session summaries into on
 - **View journal** also has **Download**, which saves the journal with the list of folded sessions added to its frontmatter.
 - **Rebuild journal** starts the journal over from each session's existing summary — one LLM call per session (plus one for any session not yet summarized). Your edits to summaries are kept. It asks for confirmation, showing the call count.
 - **Rebuild from transcripts** re-summarizes every session first, overwriting the summaries, then rebuilds — two LLM calls per session. Use it after changing model or provider, or when the summaries themselves are bad. Cancelling a rebuild or refold (Stop Job) leaves the journal folded only up to the cancelled session; the summaries already written stay, and running the rebuild again restores it.
+- **When a reply is cut off** by the model's length limit, the job fails and nothing partial is saved.
 - **When the LLM can't be reached** (provider down, API key missing or rejected), a rebuild stops at the first failed call and the job fails with "LLM provider unavailable — check its API key and that it's reachable". The old journal is replaced only once the rebuild's first session folds, so a rebuild that folds nothing leaves it as it was ("No session could be folded" when every session failed for another reason). Standalone **Refine** and **Summarize** jobs fail the same way. Refine or Summarize chained after a transcription only logs the error, because the transcript is already saved.
 - **Stale journal:** moving a folded session to another campaign, removing it, deleting it, or re-transcribing it leaves the journal text alone and shows an amber notice ("This journal mentions sessions that were moved, removed, or re-transcribed…") on the Campaign and Journal pages. **Rebuild journal** is highlighted until you rebuild. Nothing is regenerated automatically.
 - The journal is a file named `<campaign folder> Journal.md` in the campaign's folder inside the transcripts folder. Editing it yourself (e.g. in Obsidian) is fine, even while an update runs; later folds build on your edits. Deleting it starts a fresh journal.

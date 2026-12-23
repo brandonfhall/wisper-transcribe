@@ -140,12 +140,11 @@ def config_llm():
     if provider not in LLM_PROVIDERS:
         raise click.ClickException(f"Unknown provider: {provider!r}")
 
-    from ..config import _LLM_DEFAULT_ENDPOINTS, _LLM_DEFAULT_MODELS
+    from ..config import _LLM_DEFAULT_MODELS, llm_endpoint_for
     suggested_model = cfg.get("llm_model", "") or _LLM_DEFAULT_MODELS.get(provider, "")
 
     if provider in ("ollama", "lmstudio"):
-        default_ep = _LLM_DEFAULT_ENDPOINTS.get(provider, "http://localhost:11434")
-        endpoint = cfg.get("llm_endpoint") or default_ep
+        endpoint = llm_endpoint_for(provider, cfg)
         endpoint = click.prompt(f"Endpoint [{endpoint}]", default=endpoint,
                                 show_default=False).strip()
         cfg["llm_endpoint"] = endpoint

@@ -14,12 +14,13 @@ import queue as _queue
 import threading
 
 from ..progress import status_stream
-from .base import LLMClient, _STREAM_IDLE_TIMEOUT, _strip_json_fence
+from .base import (
+    LLMClient, _CANCEL_POLL_SECONDS, _STREAM_IDLE_TIMEOUT, _cut_off_error, _strip_json_fence,
+)
 from .cancel import current_cancel_event
 from .errors import LLMResponseError, LLMUnavailableError
 
 _DOT_INTERVAL = 50   # print a progress dot every N content tokens
-_CANCEL_POLL_SECONDS = 0.25  # how often the caller checks the cancel event
 
 
 class OllamaClient(LLMClient):
@@ -96,6 +97,8 @@ class OllamaClient(LLMClient):
                             token_count += 1
                             if token_count % _DOT_INTERVAL == 0:
                                 messages.put(("dot", None))
+                        if chunk.get("done_reason") == "length":
+                            raise _cut_off_error("Ollama", self.model)
                         if chunk.get("done"):
                             break
                 if token_count > 0:

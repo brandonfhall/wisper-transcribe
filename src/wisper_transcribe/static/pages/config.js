@@ -184,7 +184,14 @@ function llmProviderChanged(provider) {
   show('llm_ollama_cloud_row', provider === 'ollama-cloud');
   _setDiscoveredModels([]);
   _closeModelMenu();
-  if (isLocal && cfg) document.getElementById('cfg_llm_endpoint').placeholder = cfg.defaultEndpoint;
+  if (isLocal) {
+    // The address is one setting for both local servers: swap the other one's
+    // default for this one's, and leave an address the user typed.
+    var endpoint = document.getElementById('cfg_llm_endpoint');
+    var defaults = Object.keys(_PROVIDERS).map(function(k) { return _PROVIDERS[k].defaultEndpoint; });
+    endpoint.placeholder = cfg.defaultEndpoint;
+    if (!endpoint.value || defaults.indexOf(endpoint.value.replace(/\/+$/, '')) !== -1) endpoint.value = cfg.defaultEndpoint;
+  }
   if (cfg) loadLocalProviderStatus();
 }
 

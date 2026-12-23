@@ -11,16 +11,23 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from . import get_queue as _get_queue, templates
 from wisper_transcribe.path_utils import validate_path_component
 from wisper_transcribe.speaker_manager import (
-    load_profiles, profile_activity, remove_profile, stale_profile_keys,
+    load_profiles, profile_activity, profile_key_for, remove_profile, stale_profile_keys,
 )
 from wisper_transcribe.web._responses import error_redirect, invalid_input_response
+from wisper_transcribe.web.temp_uploads import temp_prefix
 
 router = APIRouter(prefix="/speakers")
 
 
 def _clip_path(key: str) -> "Path":
-    from wisper_transcribe.speaker_manager import get_reference_clips_dir
-    return get_reference_clips_dir() / f"{os.path.basename(key)}.mp3"
+    from wisper_transcribe.speaker_manager import reference_clip_path
+    return reference_clip_path(key)
+
+
+def _stored_key(key: str) -> Optional[str]:
+    """The profile key equal to ``key``, as stored; None when there is none.
+    Keys from older versions can hold quotes, dots, or slashes."""
+    return next((k for k in load_profiles() if k == key), None)
 
 
 def _waveform_bars(key: str, count: int = 64) -> list[int]:
@@ -57,12 +64,18 @@ async def speakers_list(request: Request) -> HTMLResponse:
     )
 
 
-@router.get("/{key}/clip")
+@router.get("/{key:path}/clip")
 async def speaker_clip(request: Request, key: str) -> Response:
     """Serve the reference audio clip for a speaker profile."""
     safe_key = validate_path_component(key, "_speakers_key_guard")
     if safe_key is None:
-        return invalid_input_response("Invalid key")
+        stored = _stored_key(key)
+        if stored is None:
+            return invalid_input_response("Invalid key")
+        clip = _clip_path(stored)
+        if not clip.is_file():
+            return HTMLResponse(content="No clip available", status_code=404)
+        return FileResponse(path=str(clip), media_type="audio/mpeg")
 
     from wisper_transcribe.speaker_manager import get_reference_clips_dir
     embeddings_dir = get_reference_clips_dir().resolve()
@@ -108,11 +121,16 @@ async def enroll_submit(
 
     if not name or "\x00" in name:
         return error_redirect("/speakers/enroll", "invalid_name")
-    safe_name = os.path.basename(name)
-    if safe_name != name or safe_name in {".", ".."}:
-        return error_redirect("/speakers/enroll", "invalid_name")
-
-    profile_key = validate_path_component(safe_name.lower().replace(" ", "_"), "_speakers_enroll_guard")
+    profiles = load_profiles()
+    profile_key = profile_key_for(name, profiles)
+    if profile_key in profiles:
+        safe_name = name  # Re-enroll: the stored key, whatever it holds.
+    else:
+        safe_name = os.path.basename(name)
+        if safe_name != name or safe_name in {".", ".."}:
+            return error_redirect("/speakers/enroll", "invalid_name")
+        profile_key = validate_path_component(
+            safe_name.lower().replace(" ", "_"), "_speakers_enroll_guard")
     if profile_key is None:
         return error_redirect("/speakers/enroll", "invalid_name")
 
@@ -120,14 +138,18 @@ async def enroll_submit(
         return error_redirect("/speakers/enroll", "no_audio")
 
     suffix = Path(audio.filename or "audio.mp3").suffix or ".mp3"
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix="wisper_enroll_")
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix=temp_prefix("enroll"))
     tmp_path = Path(tmp.name)
     try:
         # Stream to disk in 1 MiB chunks; uploads can be large.
         while chunk := await audio.read(1 << 20):
             tmp.write(chunk)
+    except OSError:
+        tmp.close()
+        tmp_path.unlink(missing_ok=True)
+        return error_redirect("/speakers/enroll", "upload_failed")
     except BaseException:
-        # A failed write (a full disk) must not leave a partial file behind.
+        # Stopped partway: don't leave a partial file behind.
         tmp.close()
         tmp_path.unlink(missing_ok=True)
         raise
@@ -153,7 +175,7 @@ async def enroll_submit(
     return RedirectResponse(url=f"/transcribe/jobs/{job.id}", status_code=303)
 
 
-@router.post("/{name}/remove", response_class=HTMLResponse)
+@router.post("/{name:path}/remove", response_class=HTMLResponse)
 async def remove_speaker(request: Request, name: str) -> RedirectResponse:
     # remove_profile() confines the clip path to the clips folder, so a key
     # like "joe_(dm)" works without the [\w-] guard the other routes use.
@@ -164,7 +186,7 @@ async def remove_speaker(request: Request, name: str) -> RedirectResponse:
     return RedirectResponse(url="/speakers", status_code=303)
 
 
-@router.post("/{name}/rename", response_class=HTMLResponse)
+@router.post("/{name:path}/rename", response_class=HTMLResponse)
 async def rename_speaker(request: Request, name: str) -> RedirectResponse:
     """Rename an enrolled speaker via ``speaker_manager.rename_profile``.
 
@@ -177,7 +199,7 @@ async def rename_speaker(request: Request, name: str) -> RedirectResponse:
     if not new_display:
         return RedirectResponse(url="/speakers", status_code=303)
 
-    safe_key = validate_path_component(name, "_speakers_rename_guard")
+    safe_key = validate_path_component(name, "_speakers_rename_guard") or _stored_key(name)
     if safe_key is None:
         return error_redirect("/speakers", "rename_failed")
 

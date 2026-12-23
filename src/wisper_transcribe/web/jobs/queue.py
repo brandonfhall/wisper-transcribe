@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
+from ..temp_uploads import temp_prefix
 from .artifacts import _delete_enroll_source, _delete_temp_upload
 from .enroll import run_enroll_job, run_relabel_job
 from .live import run_live_job
@@ -110,7 +111,7 @@ class JobQueue:
 
         ``original_stem`` names the job and the transcript (it reaches
         ``process_file`` as ``output_stem``); a temp upload is moved into a
-        ``wisper_upload_<job-id>`` folder the job deletes when it ends.
+        ``wisper_upload_<tag>_<job-id>`` folder the job deletes when it ends.
         ``source_name`` is forwarded as the frontmatter ``source_file``.
         ``recording_id``, ``post_refine`` and ``post_summarize`` are stripped
         before forwarding; the last two chain LLM post-processing.
@@ -151,7 +152,7 @@ class JobQueue:
         # it made, whatever the file ends up called.
         upload_dir = ""
         if is_web_upload and tmp_path.exists():
-            folder = tmp_path.parent / f"wisper_upload_{job_id}"
+            folder = tmp_path.parent / f"{temp_prefix('upload')}{job_id}"
             folder.mkdir()
             try:
                 moved = folder / (original_stem + tmp_path.suffix)
@@ -268,7 +269,7 @@ class JobQueue:
     ) -> Job:
         """Enqueue a standalone enrollment from an uploaded file.
 
-        The ``wisper_enroll_*`` upload is renamed to ``wisper_enrollsrc_<id>``
+        The ``wisper_enroll_*`` upload is renamed to ``wisper_enrollsrc_<tag>_<id>``
         now so the startup sweep's ``wisper_enroll_*`` glob never matches a file
         a pending job needs. ``_run_standalone_enroll`` deletes it in a ``finally``.
         """
@@ -277,7 +278,7 @@ class JobQueue:
         job_id = str(uuid.uuid4())
         src = Path(upload_path)
         if src.exists() and src.name.startswith("wisper_enroll_"):
-            renamed = src.with_name(f"wisper_enrollsrc_{job_id}{src.suffix}")
+            renamed = src.with_name(f"{temp_prefix('enrollsrc')}{job_id}{src.suffix}")
             shutil.move(str(src), str(renamed))
             src = renamed
 

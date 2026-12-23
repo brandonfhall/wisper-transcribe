@@ -484,7 +484,14 @@ async def campaign_add_member(
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
 
 
-@router.post("/{slug}/members/{profile_key}/remove", response_class=HTMLResponse)
+def _member_key(key: str) -> Optional[str]:
+    """``key`` when it is a valid profile key or an enrolled profile's own key.
+    Keys from older versions can hold quotes, dots, or slashes."""
+    from wisper_transcribe.speaker_manager import load_profiles
+    return _validate_profile_key(key) or next((k for k in load_profiles() if k == key), None)
+
+
+@router.post("/{slug}/members/{profile_key:path}/remove", response_class=HTMLResponse)
 async def campaign_remove_member(
     request: Request,
     slug: str,
@@ -494,7 +501,7 @@ async def campaign_remove_member(
     if safe_slug is None:
         return invalid_input_response("Invalid campaign slug")
 
-    clean_key = _validate_profile_key(profile_key)
+    clean_key = _member_key(profile_key)
     if clean_key is None:
         return invalid_input_response("Invalid profile key")
 
@@ -511,7 +518,7 @@ async def campaign_remove_member(
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
 
 
-@router.post("/{slug}/members/{profile_key}/discord-id", response_class=HTMLResponse)
+@router.post("/{slug}/members/{profile_key:path}/discord-id", response_class=HTMLResponse)
 async def campaign_bind_discord_id(
     request: Request,
     slug: str,
@@ -522,7 +529,7 @@ async def campaign_bind_discord_id(
     if safe_slug is None:
         return invalid_input_response("Invalid campaign slug")
 
-    clean_key = _validate_profile_key(profile_key)
+    clean_key = _member_key(profile_key)
     if clean_key is None:
         return invalid_input_response("Invalid profile key")
 
@@ -551,7 +558,7 @@ async def campaign_bind_discord_id(
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
 
 
-@router.post("/{slug}/members/{profile_key}/character", response_class=HTMLResponse)
+@router.post("/{slug}/members/{profile_key:path}/character", response_class=HTMLResponse)
 async def campaign_set_member_character(
     request: Request,
     slug: str,
@@ -563,7 +570,7 @@ async def campaign_set_member_character(
     if safe_slug is None:
         return invalid_input_response("Invalid campaign slug")
 
-    clean_key = _validate_profile_key(profile_key)
+    clean_key = _member_key(profile_key)
     if clean_key is None:
         return invalid_input_response("Invalid profile key")
 

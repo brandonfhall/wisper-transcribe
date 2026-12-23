@@ -17,6 +17,7 @@ Importing this module is cheap: no ML library is touched here.
 from __future__ import annotations
 
 import multiprocessing
+import os
 import queue as _queue
 import threading
 from contextlib import contextmanager
@@ -48,12 +49,27 @@ _POLL_SECONDS = 0.1
 _JOIN_SECONDS = 2.0
 
 
+def _exit_with_parent() -> None:
+    """End this process when the server dies without stopping it (a crash or a
+    force-kill), so it doesn't keep the models in memory."""
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def wait() -> None:
+        parent.join()
+        os._exit(1)
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
 def _child_loop(allow_list: dict, spec_q, log_q, result_q) -> None:
     """Child entry point.  Spawned by ``MLWorker``; never called directly.
 
     Third-party noise suppression runs first, before any ML import, then
     a ``progress.QueueReporter`` sends status lines and bars across ``log_q``.  The child never delegates: it is the worker.
     """
+    _exit_with_parent()
     from ._noise_suppress import suppress_third_party_noise
     suppress_third_party_noise()
 
@@ -71,12 +87,15 @@ def _child_loop(allow_list: dict, spec_q, log_q, result_q) -> None:
             module_name, func_name = allow_list[name].split(":", 1)
             func = getattr(importlib.import_module(module_name), func_name)
         except BaseException as exc:
+            log_q.put(None)
             result_q.put(("err", type(exc).__name__, str(exc)))
             continue
         try:
-            result_q.put(("ok", func(*args, **kwargs)))
+            reply = ("ok", func(*args, **kwargs))
         except BaseException as exc:
-            result_q.put(("err", type(exc).__name__, str(exc)))
+            reply = ("err", type(exc).__name__, str(exc))
+        log_q.put(None)  # end of this call's output; see MLWorker._drain
+        result_q.put(reply)
 
 
 class _Delegation:
@@ -157,6 +176,7 @@ class MLWorker:
         self._spec_q = None
         self._log_q = None
         self._result_q = None
+        self._ended = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -226,13 +246,22 @@ class MLWorker:
     # Calls
     # ------------------------------------------------------------------
 
-    def _drain(self, log_q, on_log, on_bar) -> None:
-        """Forward every queued log/bar message to its callback."""
+    def _drain(self, log_q, on_log, on_bar, *, to_end: bool = False) -> None:
+        """Forward the queued log/bar messages to their callbacks.
+
+        The reply travels in a queue of its own and can overtake the last log
+        lines, so after it ``to_end`` waits for the end marker the child sends
+        behind them.
+        """
         while True:
             try:
-                _channel, msg_type, message = log_q.get_nowait()
+                item = log_q.get(timeout=_JOIN_SECONDS) if to_end else log_q.get_nowait()
             except _queue.Empty:
                 return
+            if item is None:
+                self._ended = True
+                return
+            _channel, msg_type, message = item
             if msg_type == "bar":
                 if on_bar is not None:
                     on_bar(message)
@@ -261,6 +290,7 @@ class MLWorker:
             spec_q, log_q, result_q = self._spec_q, self._log_q, self._result_q
 
         replied = False
+        self._ended = False  # the end marker was read before the reply
         try:
             spec_q.put((name, args, kwargs))
             while True:
@@ -275,7 +305,8 @@ class MLWorker:
                         raise RuntimeError(_CRASH_MESSAGE)
                     continue
                 replied = True
-                self._drain(log_q, on_log, on_bar)
+                if not self._ended:
+                    self._drain(log_q, on_log, on_bar, to_end=True)
                 kind = msg[0]
                 if kind == "ok":
                     return msg[1]

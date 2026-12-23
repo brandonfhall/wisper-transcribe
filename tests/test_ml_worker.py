@@ -19,6 +19,7 @@ _ALLOW = {
     "slow": "tests._ml_fake:slow",
     "crash": "tests._ml_fake:crash",
     "emit": "tests._ml_fake:emit",
+    "last_words": "tests._ml_fake:last_words",
 }
 
 
@@ -207,3 +208,45 @@ def test_leaving_before_the_reply_kills_the_child(worker):
     first = worker.pid
     assert worker.call("echo", "fresh") == "fresh"
     assert worker.pid != first
+
+
+def test_no_log_line_is_lost_when_the_call_returns(worker):
+    for _ in range(2):  # a leftover end marker would cut the second call short
+        lines: list[str] = []
+        assert worker.call("last_words", 300, on_log=lines.append) == "done"
+        assert [int(line.split()[1]) for line in lines] == list(range(300))
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGKILL"), reason="POSIX force-kill")
+def test_the_child_exits_when_the_server_is_force_killed():
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    server = (
+        "import threading, time\n"
+        "from wisper_transcribe.ml_worker import MLWorker\n"
+        "if __name__ == '__main__':\n"
+        "    w = MLWorker(allow_list={'slow': 'tests._ml_fake:slow', 'echo': 'tests._ml_fake:echo'})\n"
+        "    w.call('echo', 1)\n"
+        "    print(w.pid, flush=True)\n"
+        "    w.call('slow', 60)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", server], stdout=subprocess.PIPE, text=True,
+                            cwd=Path(__file__).parent.parent)
+    child = int(proc.stdout.readline())
+    proc.send_signal(signal.SIGKILL)
+    proc.wait(10)
+    proc.stdout.close()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(child, signal.SIGKILL)
+    pytest.fail("the worker outlived its server")

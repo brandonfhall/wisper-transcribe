@@ -1,6 +1,7 @@
 """Config route — view and edit application settings."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sys
@@ -13,6 +14,7 @@ from wisper_transcribe.config import (
     LLM_PROVIDERS,
     get_config_path,
     get_llm_api_key,
+    llm_endpoint_for,
     load_config,
     save_config,
 )
@@ -41,7 +43,7 @@ _CONFIG_FIELDS = [
 _LLM_FIELDS = [
     ("llm_provider",         "select", "LLM provider",                list(LLM_PROVIDERS)),
     ("llm_model",            "str",    "Model name (blank = default)", None),
-    ("llm_endpoint",         "str",    "Ollama endpoint URL",          None),
+    ("llm_endpoint",         "str",    "Local server address",          None),
     ("llm_temperature",      "float",  "Sampling temperature (0–1)",   None),
     ("anthropic_api_key",    "secret", "Anthropic API key",            None),
     ("openai_api_key",       "secret", "OpenAI API key",               None),
@@ -114,17 +116,16 @@ async def _resolve_form_api_key(request: Request, provider: str) -> str | None:
 
 
 @router.get("/ollama-status", response_class=JSONResponse)
-async def ollama_status() -> JSONResponse:
+def ollama_status() -> JSONResponse:
     """Return Ollama reachability and installed model list for the config UI.
 
     Reads the saved llm_endpoint from config — no user-supplied URL reaches
     httpx, which eliminates the SSRF taint path CodeQL would otherwise flag.
     """
     import httpx
-    from wisper_transcribe.config import _LLM_DEFAULT_ENDPOINTS
 
     cfg = load_config()
-    endpoint = (cfg.get("llm_endpoint") or _LLM_DEFAULT_ENDPOINTS["ollama"]).rstrip("/")
+    endpoint = llm_endpoint_for("ollama", cfg)
     url = endpoint + "/api/tags"
     try:
         r = httpx.get(url, timeout=3.0)
@@ -142,17 +143,16 @@ async def ollama_status() -> JSONResponse:
 
 
 @router.get("/lmstudio-status", response_class=JSONResponse)
-async def lmstudio_status() -> JSONResponse:
+def lmstudio_status() -> JSONResponse:
     """Return LM Studio reachability and loaded model list for the config UI.
 
     Reads the saved llm_endpoint from config — no user-supplied URL reaches
     httpx, which eliminates the SSRF taint path CodeQL would otherwise flag.
     """
     import httpx
-    from wisper_transcribe.config import _LLM_DEFAULT_ENDPOINTS
 
     cfg = load_config()
-    endpoint = (cfg.get("llm_endpoint") or _LLM_DEFAULT_ENDPOINTS["lmstudio"]).rstrip("/")
+    endpoint = llm_endpoint_for("lmstudio", cfg)
     url = endpoint + "/v1/models"
     try:
         r = httpx.get(url, timeout=3.0)
@@ -166,7 +166,7 @@ async def lmstudio_status() -> JSONResponse:
 
 
 @router.get("/ollama-cloud-catalog", response_class=JSONResponse)
-async def ollama_cloud_catalog() -> JSONResponse:
+def ollama_cloud_catalog() -> JSONResponse:
     """Return the public Ollama Cloud model catalog from https://ollama.com/api/tags.
 
     Used by both the `ollama` provider combobox (cloud models get a `-cloud`
@@ -229,8 +229,8 @@ async def anthropic_models(request: Request) -> JSONResponse:
     except ImportError:
         return _sdk_missing_response("llm-anthropic")
     try:
-        client = anthropic.Anthropic(api_key=key)
-        page = client.models.list()
+        # In a thread: a slow provider must not hold up every other page.
+        page = await asyncio.to_thread(lambda: anthropic.Anthropic(api_key=key).models.list())
         models = []
         for m in getattr(page, "data", []) or []:
             mid = getattr(m, "id", None)
@@ -258,8 +258,7 @@ async def openai_models(request: Request) -> JSONResponse:
     except ImportError:
         return _sdk_missing_response("llm-openai")
     try:
-        client = openai.OpenAI(api_key=key)
-        page = client.models.list()
+        page = await asyncio.to_thread(lambda: openai.OpenAI(api_key=key).models.list())
         models = []
         for m in getattr(page, "data", []) or []:
             mid = getattr(m, "id", None)
@@ -287,9 +286,10 @@ async def google_models(request: Request) -> JSONResponse:
     except ImportError:
         return _sdk_missing_response("llm-google")
     try:
-        client = genai.Client(api_key=key)
+        # list() fetches further pages as it is read, so read it in the thread.
+        found = await asyncio.to_thread(lambda: list(genai.Client(api_key=key).models.list()))
         models = []
-        for m in client.models.list():
+        for m in found:
             full = getattr(m, "name", None)
             if not full:
                 continue
@@ -324,6 +324,7 @@ def _file_manager_label() -> str:
 async def config_show(request: Request) -> HTMLResponse:
     config = load_config()
     config_path = get_config_path()
+    provider = config.get("llm_provider", "ollama")
     return templates.TemplateResponse(
         request,
         "config.html",
@@ -334,6 +335,8 @@ async def config_show(request: Request) -> HTMLResponse:
             "fields": _CONFIG_FIELDS,
             "llm_fields": _LLM_FIELDS,
             "discord_fields": _DISCORD_FIELDS,
+            "llm_endpoint": (llm_endpoint_for(provider, config) if provider in ("ollama", "lmstudio")
+                             else config.get("llm_endpoint", "")),
             "discord_presets": config.get("discord_presets", []),
             "file_manager_label": _file_manager_label(),
             "saved": request.query_params.get("saved") == "1",
