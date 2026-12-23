@@ -476,16 +476,6 @@ def _fake_text_msg(text: str):
     return msg
 
 
-def _fake_tool_use_msg(name: str, payload: dict):
-    block = MagicMock()
-    block.type = "tool_use"
-    block.name = name
-    block.input = payload
-    msg = MagicMock()
-    msg.content = [block]
-    return msg
-
-
 def test_anthropic_complete_joins_text_blocks(monkeypatch):
     _install_fake_anthropic(monkeypatch)
     from wisper_transcribe.llm.anthropic import AnthropicClient
@@ -496,16 +486,70 @@ def test_anthropic_complete_joins_text_blocks(monkeypatch):
     assert out == "hello world"
 
 
-def test_anthropic_complete_json_extracts_tool_use(monkeypatch):
-    _install_fake_anthropic(monkeypatch)
-    from wisper_transcribe.llm.anthropic import AnthropicClient
+def test_anthropic_json_uses_structured_outputs_not_a_forced_tool(monkeypatch):
+    """Several Claude models answer 400 to a forced tool call."""
+    client, call, _cut = _cloud(monkeypatch, "anthropic")
+    call.return_value = _fake_text_msg('{"changes": [{"original": "Kira", "reason": null}]}')
+    out = client.complete_json("sys", "user", {"type": "object", "properties": {}})
+    assert out == {"changes": [{"original": "Kira"}]}   # null means missing
+    sent = call.call_args.kwargs
+    assert sent["output_config"]["format"]["type"] == "json_schema"
+    assert not {"tools", "tool_choice"} & set(sent)
 
-    client = AnthropicClient(model="claude-sonnet-4-6", api_key="sk-test")
-    client._client.messages.create.return_value = _fake_tool_use_msg(
-        "respond", {"changes": [{"original": "Kira", "corrected": "Kyra"}]}
-    )
-    out = client.complete_json("sys", "user", {"type": "object"})
-    assert out == {"changes": [{"original": "Kira", "corrected": "Kyra"}]}
+
+def test_every_schema_meets_claudes_rules():
+    """All properties required, at most 16 that may be null, and no
+    optional text at the end of an item, and the app's own schema left alone."""
+    import copy
+
+    from wisper_transcribe.llm.anthropic import _strict_schema
+    from wisper_transcribe.refine import _UNKNOWN_SCHEMA, _VOCAB_SCHEMA
+    from wisper_transcribe.summarize import _SUMMARY_SCHEMA
+
+    def objects(node):
+        if node.get("type") == "object":
+            yield node
+            for child in node["properties"].values():
+                yield from objects(child)
+        elif node.get("type") == "array":
+            yield from objects(node["items"])
+
+    for schema in (_VOCAB_SCHEMA, _UNKNOWN_SCHEMA, _SUMMARY_SCHEMA):
+        before = copy.deepcopy(schema)
+        strict = _strict_schema(schema)
+        assert schema == before
+        nullable = 0
+        for new, old in zip(objects(strict), objects(schema)):
+            assert new["required"] == list(new["properties"])
+            assert set(new["properties"]) == set(old["properties"])
+            assert new["additionalProperties"] is False
+            nullable += sum(isinstance(p["type"], list) for p in new["properties"].values())
+        assert nullable <= 16
+
+    summary = _strict_schema(_SUMMARY_SCHEMA)["properties"]
+    assert summary["loot"]["type"] == "array"   # may be empty, so never null
+    assert summary["session_title"]["type"] == ["string", "null"]
+    assert list(summary["npcs"]["items"]["properties"])[-1] != "description"
+    assert _strict_schema(_VOCAB_SCHEMA)["properties"]["changes"]["items"]["required"] == [
+        "original", "reason", "corrected"]
+
+
+@pytest.mark.parametrize("stop", ["refusal", "schema_enforcement_failed"])
+def test_anthropic_stopping_without_an_answer_is_an_error(monkeypatch, stop):
+    client, call, _cut = _cloud(monkeypatch, "anthropic")
+    call.return_value = _fake_text_msg('{"summary": "par')
+    call.return_value.stop_reason = stop
+    with pytest.raises(LLMResponseError):
+        client.complete("sys", "user")
+    with pytest.raises(LLMResponseError):
+        client.complete_json("sys", "user", {"type": "object"})
+
+
+def test_an_old_anthropic_sdk_says_to_update(monkeypatch):
+    client, call, _cut = _cloud(monkeypatch, "anthropic")
+    call.side_effect = TypeError("create() got an unexpected keyword argument 'output_config'")
+    with pytest.raises(LLMUnavailableError, match="too old"):
+        client.complete_json("sys", "user", {"type": "object"})
 
 
 def test_anthropic_api_error_raises_unavailable(monkeypatch):

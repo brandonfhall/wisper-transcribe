@@ -52,7 +52,7 @@ macos = [
 # install stays ML-only. Ollama and LM Studio use httpx, a core dependency,
 # so no extra package is required for local use.
 llm-anthropic = [
-    "anthropic>=0.39.0",
+    "anthropic>=0.77.0",
 ]
 llm-openai = [
     "openai>=1.50.0",
@@ -61,7 +61,7 @@ llm-google = [
     "google-genai>=0.3.0",
 ]
 llm-all = [
-    "anthropic>=0.39.0",
+    "anthropic>=0.77.0",
     "openai>=1.50.0",
     "google-genai>=0.3.0",
 ]
