@@ -85,7 +85,7 @@ src/wisper_transcribe/
 │   ├── ollama.py        StreamingClient for Ollama (/api/chat, NDJSON)
 │   ├── ollama_cloud.py  OllamaClient subclass for ollama.com with Bearer auth
 │   ├── lmstudio.py      StreamingClient for LM Studio (/v1/chat/completions, SSE)
-│   ├── anthropic.py     Anthropic SDK; JSON via forced tool_use
+│   ├── anthropic.py     Anthropic SDK; JSON via structured outputs (output_config.format)
 │   ├── openai.py        OpenAI SDK; JSON via strict json_schema
 │   └── google.py        google-genai SDK; JSON via response_schema
 ├── static/              Vendored assets (htmx, fonts, tailwind.min.css), app.js (shared), pages/ (one script per page), logo
@@ -497,6 +497,7 @@ Two bounded, whole-campaign artifacts built from the same per-session `.summary.
 ### Clients (`llm/`)
 - **Cut-off replies are errors.** Every client raises `LLMResponseError` when the provider reports that a length limit ended the reply, so a truncated journal or summary is never saved. OpenAI and Google get no output limit (the model's own applies); Anthropic requires one, 20,000, just under what its SDK allows without streaming.
 - **Stop during an SDK call.** `base._run_cancellable()` runs the blocking call in a daemon thread and polls the cancel scope; on Stop the thread is abandoned and no further call starts.
+- **Anthropic JSON replies use structured outputs** (`output_config.format`, SDK 0.77 or later), which every current Claude model accepts; several refuse a forced tool call. Claude may leave out an optional property, so `_strict_schema()` makes each one required (arrays may be empty, other values null) and `_without_nulls()` drops the nulls again, so callers see the same shape from every provider. A reply that stops with `refusal` or `schema_enforcement_failed` is an `LLMResponseError`.
 - **Anthropic gets no `temperature`:** Claude 4.7 and later answer 400 to any but the default.
 - **The Config page asks a provider for its models or status in a thread,** so a slow address holds up only that request.
 - **`config.llm_endpoint_for(provider, config)`** resolves `llm_endpoint`, which Ollama and LM Studio share: another provider's default address counts as not set.
