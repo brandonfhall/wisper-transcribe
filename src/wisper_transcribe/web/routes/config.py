@@ -1,6 +1,7 @@
 """Config route — view and edit application settings."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sys
@@ -228,8 +229,8 @@ async def anthropic_models(request: Request) -> JSONResponse:
     except ImportError:
         return _sdk_missing_response("llm-anthropic")
     try:
-        client = anthropic.Anthropic(api_key=key)
-        page = client.models.list()
+        # In a thread: a slow provider must not hold up every other page.
+        page = await asyncio.to_thread(lambda: anthropic.Anthropic(api_key=key).models.list())
         models = []
         for m in getattr(page, "data", []) or []:
             mid = getattr(m, "id", None)
@@ -257,8 +258,7 @@ async def openai_models(request: Request) -> JSONResponse:
     except ImportError:
         return _sdk_missing_response("llm-openai")
     try:
-        client = openai.OpenAI(api_key=key)
-        page = client.models.list()
+        page = await asyncio.to_thread(lambda: openai.OpenAI(api_key=key).models.list())
         models = []
         for m in getattr(page, "data", []) or []:
             mid = getattr(m, "id", None)
@@ -286,9 +286,10 @@ async def google_models(request: Request) -> JSONResponse:
     except ImportError:
         return _sdk_missing_response("llm-google")
     try:
-        client = genai.Client(api_key=key)
+        # list() fetches further pages as it is read, so read it in the thread.
+        found = await asyncio.to_thread(lambda: list(genai.Client(api_key=key).models.list()))
         models = []
-        for m in client.models.list():
+        for m in found:
             full = getattr(m, "name", None)
             if not full:
                 continue

@@ -496,6 +496,7 @@ Two bounded, whole-campaign artifacts built from the same per-session `.summary.
 - **Cut-off replies are errors.** Every client raises `LLMResponseError` when the provider reports that a length limit ended the reply, so a truncated journal or summary is never saved. OpenAI and Google get no output limit (the model's own applies); Anthropic requires one, 20,000, just under what its SDK allows without streaming.
 - **Stop during an SDK call.** `base._run_cancellable()` runs the blocking call in a daemon thread and polls the cancel scope; on Stop the thread is abandoned and no further call starts.
 - **Anthropic gets no `temperature`:** Claude 4.7 and later answer 400 to any but the default.
+- **The Config page asks a provider for its models or status in a thread,** so a slow address holds up only that request.
 - **`config.llm_endpoint_for(provider, config)`** resolves `llm_endpoint`, which Ollama and LM Studio share: another provider's default address counts as not set.
 - One `LLMClient` ABC (`complete()`, `complete_json(schema)`); provider JSON mechanics are internal.
 - SDKs are imported inside each client, so an Ollama-only install never hits an SDK import error; a missing SDK raises `LLMUnavailableError` with an install hint.

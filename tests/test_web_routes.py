@@ -5956,3 +5956,30 @@ def test_the_record_page_lists_the_running_sessions_segments(app, client, monkey
     page = client.get("/record").text
     assert "No segments yet" not in page
     assert re.findall(r"#(00\d)<", page) == ["006", "005", "004", "003", "002"]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "google"])
+def test_listing_cloud_models_doesnt_hold_up_other_pages(client, monkeypatch, provider):
+    """The provider is called off the event loop's thread."""
+    import asyncio
+    import types
+
+    on_loop = []
+
+    def listing():
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return [] if provider == "google" else types.SimpleNamespace(data=[])
+
+    sdk = MagicMock()
+    for name in ("Anthropic", "OpenAI", "Client"):
+        getattr(sdk, name).return_value.models.list.side_effect = listing
+    if provider == "google":
+        monkeypatch.setitem(sys.modules, "google", types.SimpleNamespace(genai=sdk))
+    else:
+        monkeypatch.setitem(sys.modules, provider, sdk)
+    resp = client.post(f"/config/{provider}-models", data={"api_key": "k"})
+    assert resp.json()["running"] is True and on_loop == [False]
