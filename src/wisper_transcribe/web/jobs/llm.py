@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Iterator
 
 from wisper_transcribe import progress
-from wisper_transcribe.config import load_config
+from wisper_transcribe.llm.base import LLMClient
 from wisper_transcribe.llm.cancel import cancel_scope
+from wisper_transcribe.llm.errors import LLMResponseError, LLMUnavailableError
 from wisper_transcribe.transcript_store import save_summary
 
 from .model import (
@@ -25,17 +28,49 @@ from .reporter import _JobReporter
 log = logging.getLogger(__name__)
 
 
+@contextmanager
+def _llm_job(job: Job, failed: str = "") -> Iterator[None]:
+    """Run an LLM job's body: its reporter and Stop, then its final state.
+
+    Completed unless the body set another state. Stop ends the job as
+    cancelled. Any other failure sets a generic error and is re-raised for the
+    queue; a provider's own message goes in the job's log after ``failed``.
+    """
+    try:
+        with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
+            yield
+        if job.status != FAILED:
+            job.status = COMPLETED
+    except Exception as exc:
+        job.status = FAILED
+        _set_job_error(job, exc)
+        if failed and isinstance(exc, (LLMUnavailableError, LLMResponseError)):
+            job.append_log(f"{failed}: {exc}")
+        if not isinstance(exc, InterruptedError):
+            raise
+    finally:
+        job.finished_at = datetime.now()
+
+
+def _connect(job: Job) -> tuple[LLMClient, dict]:
+    """The configured provider's client, named in the job's log, and the config."""
+    from wisper_transcribe.config import load_config
+    from wisper_transcribe.llm import get_client
+
+    cfg = load_config()
+    client = get_client(cfg.get("llm_provider", "ollama"), config=cfg)
+    job.append_log(f"LLM: {client.provider} / {client.model}")
+    return client, cfg
+
+
 def run_journal_job(job: Job) -> None:
     """Fold session summaries into a campaign's rolling journal.
 
     Runs in a thread.
     """
-    from wisper_transcribe.config import load_config
     from wisper_transcribe.journal import (
         rebuild_campaign, refold_campaign, unjournalled_sessions, update_journal,
     )
-    from wisper_transcribe.llm import get_client
-    from wisper_transcribe.llm.errors import LLMUnavailableError
     from wisper_transcribe.speaker_manager import load_profiles
 
     slug = job.kwargs["slug"]
@@ -44,68 +79,52 @@ def run_journal_job(job: Job) -> None:
     rebuild = bool(job.kwargs.get("rebuild", False))
     resummarize = bool(job.kwargs.get("resummarize", False))
 
-    try:
-        with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
-            cfg = load_config()
-            client = get_client(cfg.get("llm_provider", "ollama"), config=cfg)
-            job.append_log(f"LLM: {client.provider} / {client.model}")
-            profiles = load_profiles()
+    with _llm_job(job, "Journal update failed"):
+        client, _cfg = _connect(job)
+        profiles = load_profiles()
 
-            if rebuild:
-                rebuild_fn = rebuild_campaign if resummarize else refold_campaign
-                result = rebuild_fn(slug, client, profiles, on_progress=job.append_log)
-                job.append_log(f"Summarized: {len(result.resummarized)}")
-                if result.skipped:
-                    job.append_log(f"Skipped: {len(result.skipped)}")
-                    for stem, reason in result.skipped:
-                        job.append_log(f"  {stem}: {reason}")
-                if result.journal is not None:
-                    job.output_path = str(result.journal.path)
-                    job.append_log(
-                        f"Journal written: {result.journal.path.name} "
-                        f"({len(result.journal.journaled_sessions)} session(s) folded)"
-                    )
-                elif result.skipped:
-                    # Every session failed: the old journal is untouched.
-                    job.append_log("Nothing was folded; the journal is unchanged.")
-                    job.status = FAILED
-                    job.error = NOTHING_FOLDED_ERROR
-                    return
-                job.status = COMPLETED
-                return
-
-            if session_stem:
-                targets = [session_stem]
-            else:
-                targets = unjournalled_sessions(slug)
-                if not targets:
-                    job.append_log("Journal already up to date — nothing to fold.")
-                elif not fold_all:
-                    targets = targets[:1]
-
-            result = None
-            for stem in targets:
-                job.append_log(f"Folding in: {stem} ...")
-                result = update_journal(slug, client, profiles, session_stem=stem)
-
-            if result is not None:
-                job.output_path = str(result.path)
+        if rebuild:
+            rebuild_fn = rebuild_campaign if resummarize else refold_campaign
+            result = rebuild_fn(slug, client, profiles, on_progress=job.append_log)
+            job.append_log(f"Summarized: {len(result.resummarized)}")
+            if result.skipped:
+                job.append_log(f"Skipped: {len(result.skipped)}")
+                for stem, reason in result.skipped:
+                    job.append_log(f"  {stem}: {reason}")
+            if result.journal is not None:
+                job.output_path = str(result.journal.path)
                 job.append_log(
-                    f"Journal written: {result.path.name} "
-                    f"({len(result.journaled_sessions)} session(s) folded)"
+                    f"Journal written: {result.journal.path.name} "
+                    f"({len(result.journal.journaled_sessions)} session(s) folded)"
                 )
-            job.status = COMPLETED
-    except InterruptedError:
-        job.status = FAILED
-        job.error = job.error or "Cancelled"
-    except Exception as exc:
-        if isinstance(exc, LLMUnavailableError):
-            job.append_log(f"LLM unavailable: {exc}")
-        job.status = FAILED
-        _set_job_error(job, exc)
-        raise
-    finally:
-        job.finished_at = datetime.now()
+            elif result.skipped:
+                # Every session failed: the old journal is untouched.
+                job.append_log("Nothing was folded; the journal is unchanged.")
+                job.status = FAILED
+                job.error = NOTHING_FOLDED_ERROR
+                return
+            return
+
+        if session_stem:
+            targets = [session_stem]
+        else:
+            targets = unjournalled_sessions(slug)
+            if not targets:
+                job.append_log("Journal already up to date — nothing to fold.")
+            elif not fold_all:
+                targets = targets[:1]
+
+        result = None
+        for stem in targets:
+            job.append_log(f"Folding in: {stem} ...")
+            result = update_journal(slug, client, profiles, session_stem=stem)
+
+        if result is not None:
+            job.output_path = str(result.path)
+            job.append_log(
+                f"Journal written: {result.path.name} "
+                f"({len(result.journaled_sessions)} session(s) folded)"
+            )
 
 
 def run_digest_job(job: Job) -> None:
@@ -117,47 +136,25 @@ def run_digest_job(job: Job) -> None:
     from wisper_transcribe.campaign_digest import (
         generate_combined_summary, generate_recap,
     )
-    from wisper_transcribe.llm import get_client
-    from wisper_transcribe.llm.errors import LLMResponseError, LLMUnavailableError
     from wisper_transcribe.speaker_manager import load_profiles
 
     slug = job.kwargs["slug"]
-    kind = "combined summary" if job.job_type == JOB_CAMPAIGN_SUMMARY else "recap"
 
-    try:
-        with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
-            cfg = load_config()
-            client = get_client(cfg.get("llm_provider", "ollama"), config=cfg)
-            job.append_log(f"LLM: {client.provider} / {client.model}")
-            profiles = load_profiles()
-            try:
-                if job.job_type == JOB_CAMPAIGN_SUMMARY:
-                    result = generate_combined_summary(slug, client, profiles)
-                else:
-                    result = generate_recap(slug, client, profiles,
-                                            sessions=job.kwargs.get("sessions", 1))
-            except (LLMUnavailableError, LLMResponseError) as exc:
-                job.append_log(f"Generation failed: {exc}")
-                job.status = FAILED
-                raise
-            if result is None:
-                job.append_log(
-                    f"No summarized session in this campaign yet — nothing to write.")
-                job.status = COMPLETED
-                return
-            job.output_path = str(result.path)
-            verb = "Replaced" if result.replaced else "Wrote"
-            job.append_log(
-                f"{verb} {result.path.name} ({len(result.sessions)} session(s) covered)")
-            job.status = COMPLETED
-    except InterruptedError:
-        job.status = FAILED
-        job.error = job.error or "Cancelled"
-    except Exception:
-        job.status = FAILED
-        raise
-    finally:
-        job.finished_at = datetime.now()
+    with _llm_job(job, "Generation failed"):
+        client, _cfg = _connect(job)
+        profiles = load_profiles()
+        if job.job_type == JOB_CAMPAIGN_SUMMARY:
+            result = generate_combined_summary(slug, client, profiles)
+        else:
+            result = generate_recap(slug, client, profiles,
+                                    sessions=job.kwargs.get("sessions", 1))
+        if result is None:
+            job.append_log("No summarized session in this campaign yet — nothing to write.")
+            return
+        job.output_path = str(result.path)
+        verb = "Replaced" if result.replaced else "Wrote"
+        job.append_log(
+            f"{verb} {result.path.name} ({len(result.sessions)} session(s) covered)")
 
 
 def run_post_process(job: Job, transcript_path: Path) -> None:
@@ -187,21 +184,13 @@ def run_llm_job(job: Job) -> None:
     """Run a standalone refine or summarize LLM job in a thread."""
     transcript_path = Path(job.llm_transcript_path or job.input_path)
 
-    try:
-        with progress.reporting(_JobReporter(job)), cancel_scope(job._cancel_event):
-            _do_llm_work(
-                job=job,
-                transcript_path=transcript_path,
-                do_refine=(job.job_type == JOB_REFINE),
-                do_summarize=(job.job_type == JOB_SUMMARIZE),
-            )
-        job.status = COMPLETED
-    except Exception as exc:
-        job.status = FAILED
-        _set_job_error(job, exc)
-        raise
-    finally:
-        job.finished_at = datetime.now()
+    with _llm_job(job):
+        _do_llm_work(
+            job=job,
+            transcript_path=transcript_path,
+            do_refine=(job.job_type == JOB_REFINE),
+            do_summarize=(job.job_type == JOB_SUMMARIZE),
+        )
 
 
 def _do_llm_work(
@@ -218,17 +207,9 @@ def _do_llm_work(
     after a transcription, whose transcript is already saved) it is
     logged and the step is skipped.
     """
-    from wisper_transcribe.config import load_config
-    from wisper_transcribe.llm import get_client
-    from wisper_transcribe.llm.errors import LLMUnavailableError, LLMResponseError
     from wisper_transcribe.speaker_manager import load_profiles
 
-    cfg = load_config()
-    client = get_client(cfg.get("llm_provider", "ollama"), config=cfg)
-    provider = getattr(client, "provider", "")
-    model = getattr(client, "model", "")
-    job.append_log(f"LLM: {provider} / {model}")
-
+    client, cfg = _connect(job)
     profiles = load_profiles()
     md = transcript_path.read_text(encoding="utf-8")
 

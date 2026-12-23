@@ -26,8 +26,13 @@ from wisper_transcribe.campaign_manager import (
     set_campaign_vocabulary,
     set_member_character,
 )
+from wisper_transcribe.models import Campaign
 from wisper_transcribe.speaker_manager import load_profiles
-from wisper_transcribe.web._responses import error_redirect, invalid_input_response
+from wisper_transcribe.web._responses import (
+    EarlyResponse,
+    error_redirect,
+    invalid_input_response,
+)
 
 router = APIRouter(prefix="/campaigns")
 
@@ -53,6 +58,34 @@ def _parse_transcript_id(value: object) -> Optional[int]:
         return int(str(value))
     except (TypeError, ValueError):
         return None
+
+
+def _require_slug(slug: str) -> str:
+    """The validated slug; otherwise a 400."""
+    safe = _validate_campaign_slug(slug)
+    if safe is None:
+        raise EarlyResponse(invalid_input_response("Invalid campaign slug"))
+    return safe
+
+
+def _require_campaign(slug: str) -> Campaign:
+    """The campaign; otherwise a 400, or back to the list when there is none.
+
+    Redirect with its ``slug``, which comes from the database.
+    """
+    campaign = load_campaigns().get(_require_slug(slug))
+    if campaign is None:
+        raise EarlyResponse(error_redirect("/campaigns", "not_found"))
+    return campaign
+
+
+def _require_member_key(key: str) -> str:
+    """``key`` when it is a valid profile key or an enrolled profile's own key.
+    Keys from older versions can hold quotes, dots, or slashes."""
+    clean = _validate_profile_key(key) or next((k for k in load_profiles() if k == key), None)
+    if clean is None:
+        raise EarlyResponse(invalid_input_response("Invalid profile key"))
+    return clean
 
 
 @router.get("", response_class=HTMLResponse)
@@ -99,14 +132,7 @@ async def campaigns_create_post(
 
 @router.get("/{slug}", response_class=HTMLResponse)
 async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaigns = load_campaigns()
-    campaign = campaigns.get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     profiles = load_profiles()
     # Profiles not yet in this campaign (for the add-member dropdown)
@@ -117,17 +143,17 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
     transcript_reconcile.reconcile(get_output_root(), sync="throttled", blocking=False)
 
     from wisper_transcribe.journal import journal_path, journal_stale_since, unjournalled_sessions
-    journal_pending = len(unjournalled_sessions(safe))  # also syncs file ↔ DB
-    jpath = journal_path(safe)
+    journal_pending = len(unjournalled_sessions(campaign.slug))  # also syncs file ↔ DB
+    jpath = journal_path(campaign.slug)
     journal_exists = bool(jpath and jpath.exists())
-    journal_stale = journal_stale_since(safe) if journal_exists else None
+    journal_stale = journal_stale_since(campaign.slug) if journal_exists else None
 
     from wisper_transcribe.campaign_digest import (
         combined_summary_digest, combined_summary_stale_since, list_recaps,
     )
-    combined = combined_summary_digest(safe)
-    combined_stale = combined_summary_stale_since(safe) if combined is not None else None
-    recaps = list_recaps(safe)
+    combined = combined_summary_digest(campaign.slug)
+    combined_stale = combined_summary_stale_since(campaign.slug) if combined is not None else None
+    recaps = list_recaps(campaign.slug)
 
     # Entries whose transcript is gone (deleted outside wisper, renamed, or
     # on an unmounted drive). Shown as missing with Relink, never pruned: an
@@ -144,7 +170,7 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
         })
     missing = {s["stem"] for s in sessions if s["missing"]}
     from wisper_transcribe.campaign_roots import describe
-    folder_where = describe(safe)
+    folder_where = describe(campaign.slug)
 
     # For the rebuild confirmation's LLM-call count: sessions with a summary.
     summarized = sum(1 for s in sessions if s["summarized"])
@@ -154,7 +180,7 @@ async def campaign_detail(request: Request, slug: str) -> HTMLResponse:
         "campaigns.html",
         {
             "request": request,
-            "campaigns": campaigns,
+            "campaigns": load_campaigns(),
             "profiles": profiles,
             "active_campaign": campaign,
             "sessions": sessions,
@@ -181,9 +207,7 @@ async def campaign_rename(
     display_name: Annotated[str, Form()],
 ) -> RedirectResponse:
     """Rename a campaign: display name, slug, folder, and journal file."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
+    safe = _require_slug(slug)
 
     try:
         outcome = await run_in_threadpool(rename_campaign, safe, display_name)
@@ -222,17 +246,6 @@ def _can_browse(request: Request) -> bool:
     return _same_machine(request) and folder_dialog.available()
 
 
-def _campaign_or_error(slug: str):
-    """``(campaign, None)``, or ``(None, response)`` for a bad or unknown slug."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return None, invalid_input_response("Invalid campaign slug")
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return None, error_redirect("/campaigns", "not_found")
-    return campaign, None
-
-
 @router.get("/{slug}/folder", response_class=HTMLResponse)
 async def campaign_folder_picker(request: Request, slug: str) -> HTMLResponse:
     """Choose where a campaign's files live: **Browse…** (the OS folder
@@ -241,9 +254,7 @@ async def campaign_folder_picker(request: Request, slug: str) -> HTMLResponse:
     from wisper_transcribe.campaign_roots import DEFAULT_SUBFOLDER, ROOT_ERROR_MESSAGES, describe
     from wisper_transcribe.config import get_campaign_roots
 
-    campaign, error = _campaign_or_error(slug)
-    if error is not None:
-        return error
+    campaign = _require_campaign(slug)
     where = await run_in_threadpool(describe, campaign.slug)
     return templates.TemplateResponse(
         request,
@@ -270,9 +281,7 @@ async def campaign_folder_children(request: Request, slug: str, root: str = "",
     by index, then ``/``-joined names). Folder names only, never files."""
     from wisper_transcribe.campaign_roots import PICK_LIMIT, list_subfolders, resolve_pick
 
-    campaign, error = _campaign_or_error(slug)
-    if error is not None:
-        return error
+    campaign = _require_campaign(slug)
     index = _pick_index(root)
     here = resolve_pick(index, path) if index is not None else None
     if here is None:
@@ -305,9 +314,7 @@ async def campaign_folder_browse(
     from wisper_transcribe import folder_dialog
     from wisper_transcribe.campaign_roots import set_root, valid_subfolder
 
-    campaign, error = _campaign_or_error(slug)
-    if error is not None:
-        return error
+    campaign = _require_campaign(slug)
     back = f"/campaigns/{campaign.slug}/folder"
     if not _can_browse(request):
         return error_redirect(back, "browse_unavailable")
@@ -349,12 +356,7 @@ async def campaign_folder_set(
     """
     from wisper_transcribe.campaign_roots import resolve_pick, set_root, valid_subfolder
 
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
     back = f"/campaigns/{campaign.slug}/folder"
 
     if clear:
@@ -392,13 +394,7 @@ async def campaign_finish_rename(
     without_folder: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
     """Finish a pending folder rename (Retry, or Finish without folder)."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     try:
         done = await run_in_threadpool(
@@ -418,9 +414,7 @@ async def campaign_delete(
 ) -> RedirectResponse:
     """Delete a campaign. ``mode=everything`` also deletes its transcripts and
     journal; anything else keeps them."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
+    safe = _require_slug(slug)
 
     try:
         outcome = await run_in_threadpool(
@@ -457,38 +451,20 @@ async def campaign_add_member(
     role: Annotated[str, Form()] = "",
     character: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaigns = load_campaigns()
-    campaign = campaigns.get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     # Validate profile_key by checking it exists in the global profile store.
     # We do NOT use profile_key in path construction — membership check only.
     profiles = load_profiles()
     if profile_key not in profiles:
-        return RedirectResponse(
-            url=f"/campaigns/{campaign.slug}?error=unknown_profile", status_code=303
-        )
+        return error_redirect(f"/campaigns/{campaign.slug}", "unknown_profile")
 
     try:
-        add_member(safe, profile_key, role=role, character=character)
+        add_member(campaign.slug, profile_key, role=role, character=character)
     except KeyError:
-        return RedirectResponse(
-            url=f"/campaigns/{campaign.slug}?error=not_found", status_code=303
-        )
+        return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
-
-
-def _member_key(key: str) -> Optional[str]:
-    """``key`` when it is a valid profile key or an enrolled profile's own key.
-    Keys from older versions can hold quotes, dots, or slashes."""
-    from wisper_transcribe.speaker_manager import load_profiles
-    return _validate_profile_key(key) or next((k for k in load_profiles() if k == key), None)
 
 
 @router.post("/{slug}/members/{profile_key:path}/remove", response_class=HTMLResponse)
@@ -497,21 +473,11 @@ async def campaign_remove_member(
     slug: str,
     profile_key: str,
 ) -> RedirectResponse:
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    clean_key = _member_key(profile_key)
-    if clean_key is None:
-        return invalid_input_response("Invalid profile key")
-
-    campaigns = load_campaigns()
-    campaign = campaigns.get(safe_slug)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    clean_key = _require_member_key(profile_key)
+    campaign = _require_campaign(slug)
 
     try:
-        remove_member(safe_slug, clean_key)
+        remove_member(campaign.slug, clean_key)
     except KeyError:
         pass  # Campaign gone — redirect silently
 
@@ -525,35 +491,21 @@ async def campaign_bind_discord_id(
     profile_key: str,
     discord_user_id: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    clean_key = _member_key(profile_key)
-    if clean_key is None:
-        return invalid_input_response("Invalid profile key")
-
-    campaigns = load_campaigns()
-    campaign = campaigns.get(safe_slug)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    clean_key = _require_member_key(profile_key)
+    campaign = _require_campaign(slug)
 
     # Validate discord_user_id: Discord snowflake (pure digits) or empty to clear.
     cleaned_id: Optional[str] = None
     stripped = discord_user_id.strip()
     if stripped:
         if not re.match(r"^\d+$", stripped):
-            return RedirectResponse(
-                url=f"/campaigns/{campaign.slug}?error=invalid_discord_id", status_code=303
-            )
+            return error_redirect(f"/campaigns/{campaign.slug}", "invalid_discord_id")
         cleaned_id = stripped
 
     try:
-        bind_discord_id(safe_slug, clean_key, cleaned_id)
+        bind_discord_id(campaign.slug, clean_key, cleaned_id)
     except KeyError:
-        return RedirectResponse(
-            url=f"/campaigns/{campaign.slug}?error=not_found", status_code=303
-        )
+        return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
 
@@ -566,25 +518,16 @@ async def campaign_set_member_character(
     character: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
     """Set (or clear) a member's character name; it joins the campaign's vocabulary."""
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    clean_key = _member_key(profile_key)
-    if clean_key is None:
-        return invalid_input_response("Invalid profile key")
-
-    campaign = load_campaigns().get(safe_slug)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    clean_key = _require_member_key(profile_key)
+    campaign = _require_campaign(slug)
 
     if len(character) > 200:
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=too_long", status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "too_long")
 
     try:
-        set_member_character(safe_slug, clean_key, character)
+        set_member_character(campaign.slug, clean_key, character)
     except KeyError:
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=not_found", status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
     return RedirectResponse(url=f"/campaigns/{campaign.slug}", status_code=303)
 
@@ -596,20 +539,14 @@ async def campaign_set_vocabulary(
     vocabulary: Annotated[str, Form()] = "",
 ) -> RedirectResponse:
     """Save the campaign's vocabulary (one term per line, or comma-separated)."""
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe_slug)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     try:
-        set_campaign_vocabulary(safe_slug, vocabulary)
+        set_campaign_vocabulary(campaign.slug, vocabulary)
     except KeyError:
         return error_redirect("/campaigns", "not_found")
     except CampaignError:
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=too_long", status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "too_long")
 
     return RedirectResponse(url=f"/campaigns/{campaign.slug}?vocabulary=saved", status_code=303)
 
@@ -620,9 +557,7 @@ async def campaign_remove_transcript(
     slug: str,
     transcript_id: Annotated[str, Form()],
 ) -> RedirectResponse:
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
+    safe_slug = _require_slug(slug)
 
     tid = _parse_transcript_id(transcript_id)
     if tid is None:
@@ -656,9 +591,7 @@ async def campaign_reorder_transcript(
     """Move one transcript one position up/down in the campaign's transcript
     order — the order sessions get folded into the rolling journal in.
     """
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
+    safe_slug = _require_slug(slug)
 
     tid = _parse_transcript_id(transcript_id)
     if tid is None:
@@ -698,13 +631,7 @@ async def campaign_journal_update(
     client-side before this POST (same pattern as "Fold all"); anything else
     folds the next one.
     """
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     queue = get_queue(request)
     try:
@@ -712,12 +639,12 @@ async def campaign_journal_update(
             resummarize = mode == "resummarize"
             label = "Rebuild journal from transcripts" if resummarize else "Rebuild journal"
             job = queue.submit_journal(
-                safe, name=f"{label}: {campaign.display_name}",
+                campaign.slug, name=f"{label}: {campaign.display_name}",
                 rebuild=True, resummarize=resummarize,
             )
         else:
             job = queue.submit_journal(
-                safe, name=f"Journal: {campaign.display_name}", fold_all=(mode == "all")
+                campaign.slug, name=f"Journal: {campaign.display_name}", fold_all=(mode == "all")
             )
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
@@ -729,17 +656,11 @@ async def campaign_journal_update(
 @router.post("/{slug}/summarize", response_class=HTMLResponse)
 async def campaign_summarize(request: Request, slug: str) -> RedirectResponse:
     """Submit a combined-summary job and redirect to its progress page."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     try:
         job = get_queue(request).submit_campaign_summary(
-            safe, name=f"Combined summary: {campaign.display_name}")
+            campaign.slug, name=f"Combined summary: {campaign.display_name}")
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
         return error_redirect(f"/campaigns/{campaign.slug}", "submit_failed")
@@ -751,13 +672,7 @@ async def campaign_summarize(request: Request, slug: str) -> RedirectResponse:
 async def campaign_recap(request: Request, slug: str,
                          sessions: Annotated[str, Form()] = "1") -> RedirectResponse:
     """Submit a "Previously on…" recap job and redirect to its progress page."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     from wisper_transcribe.campaign_digest import clamp_recap_sessions
     try:
@@ -766,7 +681,7 @@ async def campaign_recap(request: Request, slug: str,
         count = 1
     try:
         job = get_queue(request).submit_campaign_recap(
-            safe, sessions=count, name=f"Recap: {campaign.display_name}")
+            campaign.slug, sessions=count, name=f"Recap: {campaign.display_name}")
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
         return error_redirect(f"/campaigns/{campaign.slug}", "submit_failed")
@@ -781,18 +696,12 @@ async def campaign_digest_view(request: Request, slug: str, file_id: int) -> HTM
     The digest is resolved from the database by an integer id and must belong to
     this campaign; no user-supplied name reaches a path.
     """
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     from wisper_transcribe.campaign_digest import digest_for_file
     from .transcripts import _sanitize_html
 
-    digest = digest_for_file(safe, file_id)
+    digest = digest_for_file(campaign.slug, file_id)
     if digest is None or not digest.path.exists():
         return error_redirect(f"/campaigns/{campaign.slug}", "not_found")
 
@@ -807,7 +716,7 @@ async def campaign_digest_view(request: Request, slug: str, file_id: int) -> HTM
         {
             "request": request,
             "campaign": campaign,
-            "slug": safe,
+            "slug": campaign.slug,
             "kind": digest.kind,
             "file_id": file_id,
             "meta": meta,
@@ -820,9 +729,7 @@ async def campaign_digest_view(request: Request, slug: str, file_id: int) -> HTM
 @router.get("/{slug}/summaries/{file_id:int}/download")
 async def campaign_digest_download(slug: str, file_id: int) -> Response:
     """Download a combined summary or recap by its ``files.id``, or 404."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
+    safe = _require_slug(slug)
 
     from wisper_transcribe.campaign_digest import digest_for_file
 
@@ -848,17 +755,11 @@ async def campaign_digest_download(slug: str, file_id: int) -> Response:
 @router.post("/{slug}/relabel", response_class=HTMLResponse)
 async def campaign_relabel(request: Request, slug: str) -> RedirectResponse:
     """Submit a campaign-wide speaker re-match job and redirect to its progress page."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     try:
         job = get_queue(request).submit_relabel(
-            safe, name=f"Re-match speakers: {campaign.display_name}"
+            campaign.slug, name=f"Re-match speakers: {campaign.display_name}"
         )
     except Exception:
         # The job's history row couldn't be written, so it wasn't queued.
@@ -870,13 +771,7 @@ async def campaign_relabel(request: Request, slug: str) -> RedirectResponse:
 @router.get("/{slug}/journal", response_class=HTMLResponse)
 async def campaign_journal_view(request: Request, slug: str) -> HTMLResponse:
     """Render the campaign's rolling journal, or an empty-state page."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
-
-    campaign = load_campaigns().get(safe)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     from wisper_transcribe.journal import (
         journal_path,
@@ -887,8 +782,8 @@ async def campaign_journal_view(request: Request, slug: str) -> HTMLResponse:
     from wisper_transcribe.journal_files import parse_journal
     from .transcripts import _sanitize_html
 
-    pending = unjournalled_sessions(safe)  # also syncs file ↔ DB
-    jpath = journal_path(safe)
+    pending = unjournalled_sessions(campaign.slug)  # also syncs file ↔ DB
+    jpath = journal_path(campaign.slug)
     meta: dict = {}
     html_body = ""
     has_journal = bool(jpath and jpath.exists())
@@ -903,13 +798,13 @@ async def campaign_journal_view(request: Request, slug: str) -> HTMLResponse:
         {
             "request": request,
             "campaign": campaign,
-            "slug": safe,
+            "slug": campaign.slug,
             "meta": meta,
             "html_body": html_body,
             "has_journal": has_journal,
             "pending": pending,
-            "journaled_count": len(journaled_stems(safe)),
-            "journal_stale": journal_stale_since(safe) if has_journal else None,
+            "journaled_count": len(journaled_stems(campaign.slug)),
+            "journal_stale": journal_stale_since(campaign.slug) if has_journal else None,
         },
     )
 
@@ -918,9 +813,7 @@ async def campaign_journal_view(request: Request, slug: str) -> HTMLResponse:
 async def campaign_journal_download(slug: str) -> Response:
     """Download journal.md with ``journaled_sessions`` added to its frontmatter
     (the list lives in the database, not in the file)."""
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        return invalid_input_response("Invalid campaign slug")
+    safe = _require_slug(slug)
 
     from wisper_transcribe.journal import export_journal
 
@@ -949,33 +842,25 @@ async def campaign_relink_transcript(
     (``transcript_moves.relink``). Both ids index the database; neither is
     turned into a path, so no name guard is needed.
     """
-    safe_slug = _validate_campaign_slug(slug)
-    if safe_slug is None:
-        return invalid_input_response("Invalid campaign slug")
-    campaign = load_campaigns().get(safe_slug)
-    if campaign is None:
-        return error_redirect("/campaigns", "not_found")
+    campaign = _require_campaign(slug)
 
     old_tid = _parse_transcript_id(old_id)
     new_tid = _parse_transcript_id(new_id)
     if old_tid is None or new_tid is None:
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed",
-                                status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "relink_failed")
 
     from wisper_transcribe import transcript_locations, transcript_moves
 
     old_loc = transcript_locations.locate(old_tid)
     if old_loc is None or old_loc.campaign_id != campaign.id:
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed",
-                                status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "relink_failed")
     new_loc = transcript_locations.locate(new_tid)
     if new_loc is None:
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed",
-                                status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "relink_failed")
     try:
         kept = transcript_moves.relink(old_tid, new_loc.md)
     except (KeyError, ValueError):
-        return RedirectResponse(url=f"/campaigns/{campaign.slug}?error=relink_failed", status_code=303)
+        return error_redirect(f"/campaigns/{campaign.slug}", "relink_failed")
     # campaign.slug comes from the database, not the URL.
     notice = "?notice=relink_kept_names" if kept else ""
     return RedirectResponse(url=f"/campaigns/{campaign.slug}{notice}", status_code=303)

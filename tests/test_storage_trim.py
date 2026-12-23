@@ -252,7 +252,6 @@ def _combined_row(rec_id):
 def test_legacy_combined_wav_is_converted_in_place(out, encode, probe):
     rec = seed_recording()
     wav = recording_manager.combined_wav_path_for(rec.id)
-    before = wav.stat().st_size
     assert storage_trim.plan().actions[0].kind == storage_trim.CONVERT_RECORDING
 
     report = storage_trim.apply()
@@ -344,7 +343,7 @@ def test_a_wav_left_after_the_repoint_is_converted_and_deleted(out, encode, prob
 
 
 def test_an_active_capture_is_not_converted(out, encode, probe):
-    rec = seed_recording(status="recording")
+    seed_recording(status="recording")
     plan = storage_trim.plan()
     assert not [a for a in plan.actions if a.kind == storage_trim.CONVERT_RECORDING]
 
@@ -482,7 +481,6 @@ def test_organize_moves_a_legacy_journal(out, encode, probe):
 
 
 def test_organize_runs_before_convert_so_the_flac_lands_in_the_folder(out, encode, probe):
-    from tests import _seed
 
     slug, folder, tid, _md = _campaign_with_misplaced("Session 1")
     audio = out / "Session 1.mp4"
@@ -505,7 +503,7 @@ def test_organize_runs_before_convert_so_the_flac_lands_in_the_folder(out, encod
 def test_blocked_campaign_is_reported_not_planned_on_every_run(out):
     from tests import _seed
 
-    cid = _seed.seed_campaign("Game", slug="game")   # unclaimed
+    _seed.seed_campaign("Game", slug="game")   # unclaimed
     (out / "Game").mkdir()
     (out / "Game" / "notes.md").write_text("# mine\n", encoding="utf-8")
     tid = _seed.seed_transcript("Stray", campaign="game", write_md=True)

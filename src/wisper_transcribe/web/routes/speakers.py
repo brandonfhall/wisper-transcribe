@@ -19,7 +19,7 @@ from wisper_transcribe.web.temp_uploads import temp_prefix
 router = APIRouter(prefix="/speakers")
 
 
-def _clip_path(key: str) -> "Path":
+def _clip_path(key: str) -> Path:
     from wisper_transcribe.speaker_manager import reference_clip_path
     return reference_clip_path(key)
 

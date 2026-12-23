@@ -248,7 +248,7 @@ _FROM = (
 _COLUMNS = "j.*, t.stem AS transcript_stem, c.slug AS campaign_slug, c.display_name AS campaign_name"
 
 
-def _record(r) -> "JobRecord":
+def _record(r) -> JobRecord:
     return JobRecord(
         id=r["id"], job_type=r["type"], status=r["status"], created_at=_dt(r["created_at"]),
         started_at=_dt(r["started_at"]), finished_at=_dt(r["finished_at"]),

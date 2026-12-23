@@ -91,7 +91,6 @@ def _fetch_fonts(dry_run: bool) -> None:
     family_re = re.compile(r"font-family:\s*'([^']+)'")
     weight_re = re.compile(r'font-weight:\s*([\w ]+?)\s*;')
     style_re  = re.compile(r'font-style:\s*(\w+)')
-    range_re  = re.compile(r'unicode-range:\s*([^;]+);')
 
     downloaded = 0
     skipped = 0
@@ -175,7 +174,7 @@ def main() -> None:
         _rebuild_tailwind()
     else:
         css = STATIC / "tailwind.min.css"
-        print(f"\nTailwind CSS")
+        print("\nTailwind CSS")
         print(f"  {'✓' if css.exists() else '?'} tailwind.min.css  {_size_str(css)}")
 
     print("\nDone." if not dry else "\nRun without --check to update.")

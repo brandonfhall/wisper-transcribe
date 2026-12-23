@@ -33,6 +33,18 @@ _CAMPAIGN_CODE_MESSAGES = {
 }
 
 
+def _require_campaign(slug: str) -> str:
+    """The slug of an existing campaign; ends the command otherwise."""
+    from ..campaign_manager import _validate_campaign_slug, load_campaigns
+
+    safe = _validate_campaign_slug(slug)
+    if safe is None:
+        raise click.ClickException(f"Invalid campaign slug: {slug!r}")
+    if safe not in load_campaigns():
+        raise click.ClickException(f"Campaign {safe!r} not found.")
+    return safe
+
+
 @main.group()
 def campaigns():
     """Manage campaigns (per-show speaker rosters)."""
@@ -310,15 +322,10 @@ def campaigns_reorder(slug: str, stem: Optional[str], move_up: bool, move_down: 
     wisper campaigns reorder d-d-mondays --set "s01,s02,s03"
     """
     from ..campaign_manager import (
-        _validate_campaign_slug, get_transcripts_for_campaign, load_campaigns,
-        reorder_campaign_transcript, set_campaign_transcript_order,
+        get_transcripts_for_campaign, reorder_campaign_transcript, set_campaign_transcript_order,
     )
 
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        raise click.ClickException(f"Invalid campaign slug: {slug!r}")
-    if safe not in load_campaigns():
-        raise click.ClickException(f"Campaign {safe!r} not found.")
+    safe = _require_campaign(slug)
 
     if set_order_raw is not None:
         if stem is not None or move_up or move_down:
@@ -360,15 +367,10 @@ def campaigns_relabel(slug: str, dry_run: bool, no_backfill: bool, device: str):
     roster again, and unknown voices heard in two or more sessions get one
     shared "Recurring Speaker N" name. Names you set by hand are never changed.
     """
-    from ..campaign_manager import _validate_campaign_slug, load_campaigns
     from ..config import get_device
     from ..speaker_registry import relabel_campaign
 
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        raise click.ClickException(f"Invalid campaign slug: {slug!r}")
-    if safe not in load_campaigns():
-        raise click.ClickException(f"Campaign {safe!r} not found.")
+    safe = _require_campaign(slug)
     if device == "auto":
         device = get_device()
 
@@ -426,18 +428,14 @@ def campaigns_journal(slug: str, session: Optional[str], fold_all: bool,
     re-summarize the transcripts first), or ``--export`` to print it with its
     folded-session list.
     """
-    from ..campaign_manager import _validate_campaign_slug, get_transcripts_for_campaign, load_campaigns
+    from ..campaign_manager import get_transcripts_for_campaign, load_campaigns
     from ..journal import (
         export_journal, rebuild_campaign, refold_campaign, unjournalled_sessions, update_journal,
     )
     from ..llm.errors import LLMResponseError, LLMUnavailableError
     from ..speaker_manager import load_profiles
 
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        raise click.ClickException(f"Invalid campaign slug: {slug!r}")
-    if safe not in load_campaigns():
-        raise click.ClickException(f"Campaign {safe!r} not found.")
+    safe = _require_campaign(slug)
 
     exclusive = [session is not None, fold_all, rebuild, export]
     if sum(exclusive) > 1:
@@ -537,18 +535,6 @@ def campaigns_journal(slug: str, session: Optional[str], fold_all: bool,
         click.echo(f"  journaled sessions: {len(result.journaled_sessions)}")
 
 
-def _digest_cli_common(slug: str) -> str:
-    """Validate a campaign slug and return it, without creating an LLM client."""
-    from ..campaign_manager import _validate_campaign_slug, load_campaigns
-
-    safe = _validate_campaign_slug(slug)
-    if safe is None:
-        raise click.ClickException(f"Invalid campaign slug: {slug!r}")
-    if safe not in load_campaigns():
-        raise click.ClickException(f"Campaign {safe!r} not found.")
-    return safe
-
-
 @campaigns.command("summarize")
 @click.argument("slug")
 @click.option("--provider", default=None, type=_llm._LLM_PROVIDER_CHOICE,
@@ -567,7 +553,7 @@ def campaigns_summarize(slug: str, provider: Optional[str], model: Optional[str]
     from ..llm.errors import LLMResponseError, LLMUnavailableError
     from ..speaker_manager import load_profiles
 
-    safe = _digest_cli_common(slug)
+    safe = _require_campaign(slug)
     if not summarized_sessions(safe):
         raise click.ClickException(
             f"Campaign {safe!r} has no summarized sessions to combine. "
@@ -607,7 +593,7 @@ def campaigns_recap(slug: str, sessions: int, provider: Optional[str], model: Op
     from ..llm.errors import LLMResponseError, LLMUnavailableError
     from ..speaker_manager import load_profiles
 
-    safe = _digest_cli_common(slug)
+    safe = _require_campaign(slug)
     if not summarized_sessions(safe):
         raise click.ClickException(
             f"Campaign {safe!r} has no summarized sessions to recap. "

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from .llm import LLMClient
-from .llm.errors import LLMResponseError, LLMUnavailableError
+from .llm.errors import LLMResponseError
 from .models import LootChange, NPCMention, SpeakerProfile, SpeakerSuggestion, SummaryNote
 from .refine import parse_transcript
 
@@ -86,7 +86,7 @@ def summarize(body: str, frontmatter: dict, profiles: dict[str, SpeakerProfile],
     """
     sections = list(sections) if sections else list(SECTIONS)
     known_names = _known_names(profiles)
-    roster = _roster_lines(profiles) or "(no speakers enrolled)"
+    roster = roster_lines(profiles)
 
     user_prompt = (
         f"Sections to include: {', '.join(sections)}\n\n"
@@ -278,9 +278,10 @@ def _known_names(profiles: dict[str, SpeakerProfile]) -> set[str]:
     return {p.display_name for p in profiles.values() if p.display_name}
 
 
-def _roster_lines(profiles: dict[str, SpeakerProfile]) -> str:
+def roster_lines(profiles: dict[str, SpeakerProfile]) -> str:
+    """The enrolled speakers as a bullet list, for a prompt."""
     if not profiles:
-        return ""
+        return "(no speakers enrolled)"
     out = []
     for p in profiles.values():
         role = f" [{p.role}]" if p.role else ""

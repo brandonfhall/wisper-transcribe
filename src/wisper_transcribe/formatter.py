@@ -5,7 +5,6 @@ from typing import Optional
 
 import yaml
 
-from .models import AlignedSegment, TranscriptionSegment
 from .time_utils import format_timestamp as _format_timestamp
 
 
@@ -156,8 +155,8 @@ def searchable_blocks(body: str) -> list[tuple[int, dict]]:
     plain = []
     for lineno, line in enumerate(body.splitlines()):
         stripped = line.strip()
-        if (not stripped or stripped.startswith('#') or stripped == '---'
-                or stripped.startswith(_FOOTER_PREFIX)):
+        if (not stripped or stripped == '---'
+                or stripped.startswith(('#', _FOOTER_PREFIX))):
             continue
         plain.append((lineno, {'index': len(plain), 'speaker': '', 'timestamp': '',
                                'text': stripped, 'has_speaker': False}))

@@ -38,6 +38,7 @@ def _output_root(tmp_path, monkeypatch):
 
 
 from . import _seed
+from datetime import UTC
 
 
 def _reg(path, text: str = "", **kwargs) -> Path:
@@ -580,22 +581,22 @@ def test_pending_recordings_detects_live_draft(tmp_path):
     from wisper_transcribe.web.routes.transcripts import _pending_recordings
 
     rec = _seed_completed_recording(tmp_path)
-    live_path = _reg(tmp_path / "recordings" / rec.id / "live_transcript.md", "# Live transcript\n", encoding="utf-8")
+    _reg(tmp_path / "recordings" / rec.id / "live_transcript.md", "# Live transcript\n", encoding="utf-8")
 
     pending, live_draft_ids = _pending_recordings(tmp_path)
     assert live_draft_ids == {rec.id}
 
 
 def test_pending_recordings_sorted_newest_first(tmp_path):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from wisper_transcribe.recording_manager import save_recording
     from wisper_transcribe.web.routes.transcripts import _pending_recordings
 
     older = _seed_completed_recording(tmp_path, name="older")
     newer = _seed_completed_recording(tmp_path, name="newer")
-    older.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
-    newer.started_at = datetime.now(timezone.utc)
+    older.started_at = datetime.now(UTC) - timedelta(hours=1)
+    newer.started_at = datetime.now(UTC)
     save_recording(older, tmp_path)
     save_recording(newer, tmp_path)
 
@@ -1375,7 +1376,6 @@ def test_speakers_enroll_submit_enqueues_standalone_job(app, client, tmp_path, m
     delete a pending job's file."""
     import tempfile as _tempfile
 
-    from wisper_transcribe.web.jobs import JobQueue
 
     # This test asserts submit-time state (job fields + renamed upload on
     # disk). The app's live background worker races us to the job — if it
@@ -1551,7 +1551,7 @@ def test_speakers_rename_collision_redirects_generic_error(client, tmp_path):
     from wisper_transcribe.speaker_manager import load_profiles as _load
     from tests._seed import save_profiles as _save
 
-    emb_dir = _seed_profile_store(tmp_path)
+    _seed_profile_store(tmp_path)
     profiles = _load(data_dir=tmp_path)
     profiles["bob"] = SpeakerProfile(
         name="bob", display_name="Bob", role="",
@@ -2085,7 +2085,7 @@ def test_campaign_detail_unknown_slug(client, tmp_path, monkeypatch):
 
 def test_campaign_add_member_persists(client, tmp_path, monkeypatch):
     monkeypatch.setenv("WISPER_DATA_DIR", str(tmp_path))
-    from wisper_transcribe.models import SpeakerProfile, Campaign, CampaignMember
+    from wisper_transcribe.models import SpeakerProfile
     import numpy as np
 
     # Create real campaign + profile
@@ -4079,7 +4079,6 @@ def test_bulk_delete_removes_campaign_entries(client, tmp_path):
 def test_campaign_page_marks_missing_transcripts(client, tmp_path):
     from wisper_transcribe.campaign_manager import create_campaign
     from wisper_transcribe.config import get_output_root
-    from wisper_transcribe import transcript_store
 
     c = create_campaign("Test Campaign")
     out = get_output_root()
@@ -4450,7 +4449,6 @@ def test_upload_same_name_in_another_campaign_is_no_clash(client, tmp_path, monk
 def test_upload_same_name_in_same_campaign_keep_both(client, tmp_path, monkeypatch):
     out = _campaign_env(tmp_path, monkeypatch)
     from wisper_transcribe import campaign_folders
-    from wisper_transcribe.campaign_manager import get_transcripts_for_campaign
 
     cid = _seed.seed_campaign("The Game", data_dir=tmp_path)
     folder = campaign_folders.ensure_folder(cid, data_dir=tmp_path)
@@ -5602,7 +5600,6 @@ def test_campaign_page_shows_a_folder_session_as_present_and_summarized(client):
 
 def test_use_this_folder_claims_and_the_next_reconcile_registers_its_files(client):
     from wisper_transcribe import campaign_folders, transcript_locations
-    from wisper_transcribe.campaign_manager import create_campaign
     from wisper_transcribe.config import get_output_root
 
     out = get_output_root()
@@ -5783,9 +5780,9 @@ def test_a_failed_upload_write_leaves_no_temp_file(app, tmp_path, monkeypatch, u
 def _discord_id_fields(html):
     """Member-row Discord ID forms as ``{action: shown value}``."""
     import re
-    return {action: value for action, value in re.findall(
+    return dict(re.findall(
         r'<form method="post" action="([^"]+/discord-id)".*?name="discord_user_id" value="([^"]*)"',
-        html, re.S)}
+        html, re.S))
 
 
 def test_campaign_page_edits_moves_and_clears_a_members_discord_id(client):
@@ -5881,7 +5878,7 @@ def test_editing_speakers_works_past_a_thousand_lines(client):
 def test_naming_speakers_from_a_job_follows_a_moved_session(app, client):
     from datetime import datetime
 
-    from tests._seed import seed_job, seed_transcript
+    from tests._seed import seed_transcript
     from wisper_transcribe import transcript_locations, transcript_moves
     from wisper_transcribe.models import DiarizationSegment
     from wisper_transcribe.web.jobs.model import COMPLETED, Job
@@ -5940,8 +5937,7 @@ def test_a_full_disk_while_the_form_is_read_returns_to_the_form(client, monkeypa
 
 
 def test_the_record_page_lists_the_running_sessions_segments(app, client, monkeypatch, tmp_path):
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
+    from datetime import datetime
 
     from tests._seed import seed_recording
     from wisper_transcribe.models import SegmentRecord
@@ -5950,7 +5946,7 @@ def test_the_record_page_lists_the_running_sessions_segments(app, client, monkey
 
     rec = seed_recording(status="recording", with_audio=False)
     for i in range(7):
-        append_segment(rec.id, SegmentRecord(i, "mixed", datetime.now(timezone.utc), 60.0,
+        append_segment(rec.id, SegmentRecord(i, "mixed", datetime.now(UTC), 60.0,
                        get_data_dir() / "recordings" / rec.id / f"{i}.wav", True))
     monkeypatch.setattr("wisper_transcribe.web.routes.record._current_active_recording", lambda _r: rec)
     page = client.get("/record").text

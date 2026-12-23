@@ -216,7 +216,7 @@ class Job:
         return _Path(self.input_path or "").suffix.lower() != ".wav"
 
 
-def _set_job_error(job: "Job", exc: BaseException) -> None:
+def _set_job_error(job: Job, exc: BaseException) -> None:
     """Set a generic, path-free error on *job* and log the real exception.
 
     ``"Cancelled"`` is kept verbatim; the job-detail template checks for it.

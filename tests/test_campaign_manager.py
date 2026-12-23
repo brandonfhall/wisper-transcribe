@@ -765,7 +765,7 @@ def test_stems_are_nfc_normalized(tmp_path):
     from ._seed import seed_transcript
 
     create_campaign("Alpha", data_dir=tmp_path)
-    nfd = unicodedata.normalize("NFD", "Café Session")
+    unicodedata.normalize("NFD", "Café Session")
     nfc = unicodedata.normalize("NFC", "Café Session")
     tid = seed_transcript(nfc, campaign="alpha", data_dir=tmp_path)
     assert get_campaign_for_transcript(tid, data_dir=tmp_path) == "alpha"
@@ -970,11 +970,10 @@ def test_assigning_a_session_to_a_campaign_that_has_its_name_is_refused(tmp_path
 
 def test_delete_campaign_keep_files_keeps_the_campaign_when_a_name_is_taken_in_the_root(tmp_path):
     from wisper_transcribe import campaign_manager as cm
-    from wisper_transcribe import transcript_store as ts
 
     create_campaign("Alpha", data_dir=tmp_path)
     create_campaign("Beta", data_dir=tmp_path)
-    tid = _move("s1", "alpha", data_dir=tmp_path)
+    _move("s1", "alpha", data_dir=tmp_path)
     with db.transaction(tmp_path) as conn:  # a root session with the moved name
         conn.execute("INSERT INTO transcripts (stem, created_at, missing_since) "
                      "VALUES ('s1', 'now', 'now')")

@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Annotated, Optional
 
@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from wisper_transcribe.campaign_manager import load_campaigns
 from wisper_transcribe.vocabulary import hotwords_for
 from wisper_transcribe.config import get_data_dir, load_config, save_config
+from wisper_transcribe.models import Recording
 from wisper_transcribe.recording_manager import (
     _validate_recording_id,
     append_marker,
@@ -29,7 +30,11 @@ from wisper_transcribe.recording_manager import (
     load_recording,
     load_recordings,
 )
-from wisper_transcribe.web._responses import error_redirect, invalid_input_response
+from wisper_transcribe.web._responses import (
+    EarlyResponse,
+    error_redirect,
+    invalid_input_response,
+)
 from wisper_transcribe.web.discord_bot import DISCORD_ERRORS, SidecarError
 from wisper_transcribe.web.jobs import resume_slice
 from wisper_transcribe.web.local_capture import (
@@ -545,36 +550,43 @@ async def recordings_list(request: Request):
 
     sorted_recordings = sorted(
         values,
-        key=lambda r: r.started_at or datetime.min.replace(tzinfo=timezone.utc),
+        key=lambda r: r.started_at or datetime.min.replace(tzinfo=UTC),
         reverse=True,
     )
     return JSONResponse({"recordings": [_recording_to_dict(r) for r in sorted_recordings]})
 
 
-@router.get("/api/recordings/{recording_id}")
-async def recording_detail_api(recording_id: str, request: Request):
+def _recording_or_json_error(recording_id: str) -> Recording:
+    """The recording, for a JSON route; otherwise a 400 or 404."""
     safe_id = _validate_recording_id(recording_id)
     if safe_id is None:
-        return JSONResponse({"error": "invalid_id"}, status_code=400)
-
-    data_dir = get_data_dir()
-    recording = load_recordings(data_dir).get(safe_id)
+        raise EarlyResponse(JSONResponse({"error": "invalid_id"}, status_code=400))
+    recording = load_recording(safe_id, get_data_dir())
     if recording is None:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        raise EarlyResponse(JSONResponse({"error": "not_found"}, status_code=404))
+    return recording
 
-    return JSONResponse(_recording_to_dict(recording))
+
+def _recording_or_redirect(recording_id: str) -> Recording:
+    """The recording, for a page; otherwise a 400, or back to the list."""
+    safe_id = _validate_recording_id(recording_id)
+    if safe_id is None:
+        raise EarlyResponse(invalid_input_response("Invalid recording ID"))
+    recording = load_recording(safe_id, get_data_dir())
+    if recording is None:
+        raise EarlyResponse(error_redirect("/recordings", "not_found"))
+    return recording
+
+
+@router.get("/api/recordings/{recording_id}")
+async def recording_detail_api(recording_id: str, request: Request):
+    return JSONResponse(_recording_to_dict(_recording_or_json_error(recording_id)))
 
 
 @router.post("/api/recordings/{recording_id}/transcribe")
 async def recording_transcribe(recording_id: str, request: Request):
-    safe_id = _validate_recording_id(recording_id)
-    if safe_id is None:
-        return JSONResponse({"error": "invalid_id"}, status_code=400)
-
+    recording = _recording_or_json_error(recording_id)
     data_dir = get_data_dir()
-    recording = load_recordings(data_dir).get(safe_id)
-    if recording is None:
-        return JSONResponse({"error": "not_found"}, status_code=404)
 
     job, error = _submit_recording_transcription(recording, request, data_dir)
     if error is not None:
@@ -653,14 +665,8 @@ async def recording_delete_api(recording_id: str, request: Request):
     Index-only by default because this endpoint has no confirmation step. The
     CLI passes ``purge=true`` after its own prompt.
     """
-    safe_id = _validate_recording_id(recording_id)
-    if safe_id is None:
-        return JSONResponse({"error": "invalid_id"}, status_code=400)
-
+    recording = _recording_or_json_error(recording_id)
     data_dir = get_data_dir()
-    recording = load_recordings(data_dir).get(safe_id)
-    if recording is None:
-        return JSONResponse({"error": "not_found"}, status_code=404)
 
     if recording.status in ACTIVE_STATUSES:
         # The capture threads still write recordings/<id>/: deleting the row
@@ -889,7 +895,7 @@ async def recordings_list_html(request: Request) -> HTMLResponse:
     campaigns = load_campaigns(data_dir)
     sorted_recordings = sorted(
         recordings.values(),
-        key=lambda r: r.started_at or datetime.min.replace(tzinfo=timezone.utc),
+        key=lambda r: r.started_at or datetime.min.replace(tzinfo=UTC),
         reverse=True,
     )
     return templates.TemplateResponse(
@@ -959,15 +965,8 @@ async def recording_live(recording_id: str, request: Request):
 
 @router.get("/recordings/{recording_id}", response_class=HTMLResponse)
 async def recording_detail_html(recording_id: str, request: Request) -> HTMLResponse:
-    safe_id = _validate_recording_id(recording_id)
-    if safe_id is None:
-        return invalid_input_response("Invalid recording ID")
-
+    recording = _recording_or_redirect(recording_id)
     data_dir = get_data_dir()
-    recordings = load_recordings(data_dir)
-    recording = recordings.get(safe_id)
-    if recording is None:
-        return error_redirect("/recordings", "not_found")
 
     campaigns = load_campaigns(data_dir)
 
@@ -978,7 +977,7 @@ async def recording_detail_html(recording_id: str, request: Request) -> HTMLResp
         recording.transcript_path is None
         and recording.status not in ("recording", "degraded")
     ):
-        live_path = data_dir / "recordings" / safe_id / "live_transcript.md"
+        live_path = data_dir / "recordings" / recording.id / "live_transcript.md"
         if live_path.exists():
             from wisper_transcribe.formatter import parse_transcript_blocks
 
@@ -1207,15 +1206,8 @@ async def recording_transcribe_html(recording_id: str, request: Request) -> Redi
     """Hand off a completed recording to the transcription JobQueue and open
     the job's progress page, as an upload does. Redirects via ``job.id``
     (server-generated uuid4), never the request's recording id."""
-    safe_id = _validate_recording_id(recording_id)
-    if safe_id is None:
-        return invalid_input_response("Invalid recording ID")
-
+    recording = _recording_or_redirect(recording_id)
     data_dir = get_data_dir()
-    recordings = load_recordings(data_dir)
-    recording = recordings.get(safe_id)
-    if recording is None:
-        return error_redirect("/recordings", "not_found")
 
     job, error = _submit_recording_transcription(recording, request, data_dir)
     if error is not None:

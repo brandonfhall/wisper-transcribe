@@ -435,7 +435,7 @@ def test_rename_campaign_moves_the_folder_and_rewrites_rows():
 def test_rename_campaign_rewrites_prefixes_with_glob_characters():
     from wisper_transcribe import file_registry
 
-    cid = _seed.seed_campaign("Hanataz", claimed=True)
+    _seed.seed_campaign("Hanataz", claimed=True)
     folder = get_output_root() / "Hanataz"
     # Windows forbids * and ? in file names; [ is the one that breaks GLOB anyway.
     name = "S [1].md" if sys.platform == "win32" else "S [1] * ?.md"
@@ -460,7 +460,7 @@ def test_rename_campaign_case_only_rename_commits_and_is_not_pending():
 
 def test_rename_campaign_with_a_prefix_spelled_differently_on_disk():
     """Rows carry the disk's spelling; only the fold matches them to the folder."""
-    cid = _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
+    _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
     tid = _seed.seed_transcript("S1", campaign="hanataz")
     (get_output_root() / "Hanataz" / "S1.md").write_text("x", encoding="utf-8")
     # The stored row's prefix differs in case from the folder on disk (Finder,
@@ -487,7 +487,7 @@ def test_rename_campaign_leftover_old_journal_registers_no_new_session(monkeypat
     """A journal left under its old name after a failed post-commit rename."""
     from wisper_transcribe import file_registry, transcript_reconcile
 
-    cid = _seed.seed_campaign("Game", "game", claimed=True)
+    _seed.seed_campaign("Game", "game", claimed=True)
     (get_output_root() / "Game" / "Game Journal.md").write_text(
         "---\ntype: campaign-journal\n---\n\nbody\n")
     file_registry.sync(get_output_root())
@@ -544,7 +544,7 @@ def test_rename_campaign_slug_taken_by_a_sibling():
 
 
 def test_rename_campaign_refuses_a_session_named_like_the_journal():
-    cid = _seed.seed_campaign("Y", "y", claimed=True)
+    _seed.seed_campaign("Y", "y", claimed=True)
     _seed.seed_transcript("X Journal", campaign="y")
     assert campaign_rename.rename_campaign("y", "X").status == "reserved"
 
@@ -819,7 +819,7 @@ def test_ensure_folder_finishes_a_pending_rename_before_writing():
 def test_rename_campaign_legacy_journal_directory_follows_the_slug():
     from wisper_transcribe.journal_files import get_campaigns_dir
 
-    cid = _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
+    _seed.seed_campaign("Hanataz", "hanataz", claimed=True)
     # The campaign's folder holds a different journal, so adoption keeps the old one.
     (get_output_root() / "Hanataz" / "Hanataz Journal.md").write_text("different", encoding="utf-8")
     legacy_dir = get_campaigns_dir() / "hanataz"

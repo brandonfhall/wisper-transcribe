@@ -41,13 +41,14 @@ src/wisper_transcribe/
 ├── aligner.py           Merge transcription words with diarization turns (see "Alignment")
 ├── speaker_manager.py   Profile CRUD (table profiles, embeddings as BLOBs), embedding extraction, cosine matching, EMA updates, rename, doctor checks
 ├── speaker_registry.py  Campaign-wide relabel pass from per-transcript sidecar embeddings
+├── frontmatter.py       split(text) → (metadata, body); the reader for journals and web pages
 ├── formatter.py         Markdown + YAML frontmatter output; per-block parse/rewrite for speaker edits
 ├── audio_utils.py       validate_audio(), convert_to_wav(), encode_flac(), encode_listen_flac() (filtered playback copy), get_duration(), load_wav_for_whisper(), load_wav_as_tensor()
 ├── time_utils.py        format_timestamp(), format_duration(), parse_timestamp()
 ├── path_utils.py        validate_path_component() (CodeQL-safe guard), get_output_dir()
 ├── atomic_files.py      atomic_write_text() (temp file, fsync, replace), replace_file() (Windows sharing-violation retry), file-name comparison (nfc, existing_form, is_case_insensitive)
 ├── transcript_store.py  Transcript registry rows, register(), delete_transcript() (the only delete path), save_transcript()/save_summary(), audio, companion folders, session names (validate_new_stem, stem_from_title, next_free_stem)
-├── transcript_locations.py  Where a transcript's files are and belong: Located, locate(), locate_path(), find_by_stem(), dir_campaign(), safe_path(), owner_for_path() (see "Locations")
+├── transcript_locations.py  Where a transcript's files are and belong: Located, locate(), locate_many(), locate_path(), find_by_stem(), dir_campaign(), safe_path(), owner_for_path() (see "Locations")
 ├── transcript_moves.py  check_move(), move_transcript(), rename_transcript(), move_files_home(), rename_companions(), relink(): rows first, then files
 ├── transcript_sidecar.py  Diarization data: read_sidecar()/write_sidecar(), set_speaker_names(), set_speaker_embeddings()
 ├── transcript_reconcile.py  reconcile(): the registry vs. the .md files on disk
@@ -80,9 +81,10 @@ src/wisper_transcribe/
 │   ├── base.py          LLMClient ABC: complete() + complete_json(schema)
 │   ├── cancel.py        Thread-local cancel scope: cancel_scope()/current_cancel_event()/raise_if_cancelled()
 │   ├── errors.py        LLMUnavailableError (provider unreachable / key rejected) / LLMResponseError
-│   ├── ollama.py        httpx streaming client for Ollama (/api/chat, NDJSON)
+│   ├── streaming.py     StreamingClient: the cancellable httpx stream both local servers' clients share
+│   ├── ollama.py        StreamingClient for Ollama (/api/chat, NDJSON)
 │   ├── ollama_cloud.py  OllamaClient subclass for ollama.com with Bearer auth
-│   ├── lmstudio.py      httpx streaming client for LM Studio (/v1/chat/completions, SSE)
+│   ├── lmstudio.py      StreamingClient for LM Studio (/v1/chat/completions, SSE)
 │   ├── anthropic.py     Anthropic SDK; JSON via forced tool_use
 │   ├── openai.py        OpenAI SDK; JSON via strict json_schema
 │   └── google.py        google-genai SDK; JSON via response_schema
@@ -107,7 +109,7 @@ src/wisper_transcribe/
     ├── live_transcribe.py Near-real-time transcription for local and Discord sessions
     ├── discord_live.py  DiscordLiveBuffer: live-preview buffer that names lines by Discord user
     ├── live_speakers.py Best-effort profile names for live system-track lines (voice pool + profile match)
-    ├── _responses.py    Shared 400 / error-redirect helpers
+    ├── _responses.py    Shared 400 / error-redirect helpers; EarlyResponse (see "Route lookups")
     └── routes/
         ├── __init__.py      Jinja setup, urlencode filter, static_mtime(), app.state accessors
         ├── dashboard.py     Dashboard, jobs partial, sidebar status
@@ -390,7 +392,7 @@ Cancel only sets `job._cancel_event`, and the job thread can't notice until it n
 - **Errors:** the child sends the exception's type name and message. The parent re-raises `RuntimeError`, `ValueError`, `FileNotFoundError`, `MemoryError`, and `ImportError` by name, and a plain `RuntimeError` for anything else (torch/pyannote exceptions often don't unpickle). A child that exits without replying raises `RuntimeError("ML worker exited unexpectedly")`; the next call respawns.
 - **Last log lines.** Logs and the reply use separate queues, so the child puts an end marker behind its logs and `call()` reads up to it before returning.
 - **A killed server.** The child waits on its parent process in a thread and exits when it is gone.
-- **Shutdown:** `JobQueue.stop()` cancels the worker task; the `asyncio.CancelledError` path in `_worker` sets `job._cancel_event` before `MLWorker.stop()`. The event lets an LLM job inside `cancel_scope` return on its own within ~1 s; job threads run in the default executor and are joined at interpreter exit, so an unstopped LLM stream blocks exit. `app.py`'s lifespan already calls `job_queue.stop()`, and `cli/server_cmd.py` passes `timeout_graceful_shutdown=3` to `uvicorn.run` so the open job-page SSE streams don't hold graceful shutdown open. The child never outlives the server.
+- **Shutdown:** `JobQueue.stop()` cancels the worker task; the `asyncio.CancelledError` path in `_worker` marks an unfinished job interrupted (one that has just finished keeps its result) and sets `job._cancel_event` before `MLWorker.stop()`. The event lets an LLM job inside `cancel_scope` return on its own within ~1 s; job threads run in the default executor and are joined at interpreter exit, so an unstopped LLM stream blocks exit. `app.py`'s lifespan already calls `job_queue.stop()`, and `cli/server_cmd.py` passes `timeout_graceful_shutdown=3` to `uvicorn.run` so the open job-page SSE streams don't hold graceful shutdown open. The child never outlives the server.
 - **`parallel_stages` is ignored while delegating:** the worker runs the stages one after another, and its pool would start from the server (outside the warm worker) so Stop couldn't kill it. `_transcribe_and_diarize()` checks `ml_worker.active()` before choosing the parallel path.
 - **Cost:** the first delegated call after start or a cancel loads its models in the child (seconds to tens of seconds). The server process doesn't hold models for these jobs.
 
@@ -500,13 +502,13 @@ Two bounded, whole-campaign artifacts built from the same per-session `.summary.
 - **`config.llm_endpoint_for(provider, config)`** resolves `llm_endpoint`, which Ollama and LM Studio share: another provider's default address counts as not set.
 - One `LLMClient` ABC (`complete()`, `complete_json(schema)`); provider JSON mechanics are internal.
 - SDKs are imported inside each client, so an Ollama-only install never hits an SDK import error; a missing SDK raises `LLMUnavailableError` with an install hint.
-- **Ollama streaming:** `httpx.stream()` with a connect/write timeout and a per-chunk read timeout (`_STREAM_IDLE_TIMEOUT`, 600 s); prints a `·` per 50 tokens to stderr. httpx applies the read timeout to each socket read, so a long response that keeps streaming never trips it, but a stream that stalls without sending bytes fails within 10 minutes with `LLMUnavailableError` ("No response from <model>…"). Errors are split into connect failure ("daemon running?"), 404 ("model not found — `ollama pull`"), read timeout, and other HTTP errors.
-- **Retry on empty content:** reasoning models (Ollama, LM Studio) can stream a `thinking` field and no `content`, which reads as an empty response. `LLMClient._retry_on_empty` retries the call twice more (after 5 s, then 10 s), logging one line per retry via `progress.log` (never `job.error`), and raises `LLMResponseError` if it stays empty. Only empty content retries; a non-empty response whose JSON does not parse fails at once. Both stream loops also read a chunk's `error` field and raise `LLMUnavailableError` with the provider's message immediately, with no retry.
+- **Local servers' streaming (`streaming.StreamingClient`):** a client supplies its URL path, payload, hints, and `_read_line()`, which turns one line into a `StreamLine` (token, error, cut off, finished). The base does the rest: `httpx.stream()` with a connect/write timeout and a per-chunk read timeout (`_STREAM_IDLE_TIMEOUT`, 600 s); prints a `·` per 50 tokens through `progress.status_stream()`. httpx applies the read timeout to each socket read, so a long response that keeps streaming never trips it, but a stream that stalls without sending bytes fails within 10 minutes with `LLMUnavailableError` ("No response from <model>…"). Errors are split into connect failure ("daemon running?"), 404 ("model not found — `ollama pull`"), read timeout, and other HTTP errors.
+- **Retry on empty content:** reasoning models (Ollama, LM Studio) can stream a `thinking` field and no `content`, which reads as an empty response. `LLMClient._retry_on_empty` retries the call twice more (after 5 s, then 10 s), logging one line per retry via `progress.log` (never `job.error`), and raises `LLMResponseError` if it stays empty. Only empty content retries; a non-empty response whose JSON does not parse fails at once. The stream loop also reads a chunk's `error` field and raises `LLMUnavailableError` with the provider's message immediately, with no retry.
 - **Ollama Cloud:** either keep `llm_provider = "ollama"` and pick a `-cloud` model (the local daemon proxies with `ollama signin` credentials), or use `llm_provider = "ollama-cloud"` with `OLLAMA_API_KEY`, which calls `https://ollama.com/api/chat` directly.
 - **LM Studio:** OpenAI-compatible API on `:1234`, SSE streaming with the same `_STREAM_IDLE_TIMEOUT` read timeout on each chunk, `response_format: json_object`.
 - **Cancellation (`cancel.py`):**
   - `cancel_scope(event)` is thread-local, nests, and restores the previous value on exit (same shape as `ml_worker.delegating()`). `raise_if_cancelled()` raises `InterruptedError` when the scoped event is set; unscoped code (CLI, request threads) never raises.
-  - The four stderr-capturing job runners enter `cancel_scope(job._cancel_event)`. `_StderrCapture.write` calls `raise_if_cancelled()`, never `job._cancel_event`, because `sys.stderr` is process-wide while a capture is installed and other threads write through it.
+  - The LLM job runners enter `cancel_scope(job._cancel_event)`. The journal, summary, recap, refine, and summarize jobs do it through `web/jobs/llm.py`'s `_llm_job()`, which also installs the reporter and sets the job's final state and generic error.
   - The streaming clients read `httpx.stream` in a daemon thread; the caller polls the cancel event every 0.25 s and raises at once. The read is abandoned rather than woken, because a cross-thread close doesn't reliably wake a blocked `recv`; the idle timeout ends it.
   - Progress writes happen on the caller's side, so an abandoned reader can't write into a later job's log. Reader errors re-raise in the caller unchanged.
   - `_retry_on_empty` checks before each attempt and waits on the event instead of `time.sleep` when scoped.
@@ -738,7 +740,11 @@ belongs*: the output root, or the campaign's folder (`<root>/<campaigns.folder>`
   folder; `misplaced` is true when `dir`, or a registered companion, is not
   under `expected_dir` (a `detached` companion, a campaign root's data-dir audio, never counts), and false when the target is blocked; `companion(suffix)`
   prefers the registered row over the name derived from the stem.
-- `locate(transcript_id)` resolves one session. `locate_path(md_path)` resolves
+- `locate(transcript_id)` resolves one session, and `locate_many(ids)` any
+  number of them with the same few queries. A list page, a count, or a scan
+  uses `locate_many()` (or `list_transcripts(limit=…)`, `count_transcripts()`),
+  never `locate()` in a loop: a test fails when the number of queries grows
+  with the number of sessions. `locate_path(md_path)` resolves
   the session a `.md` on disk belongs to: first by its registered `transcript`
   row, then, for a file in a transcript folder, by that campaign's row with the
   same stem when that row has no `.md` of its own (otherwise the file is a
@@ -1125,6 +1131,9 @@ Submit flow: rename synchronously; if nothing is eligible, redirect back; comput
 ### Startup cleanup
 `app._cleanup_orphaned_uploads()` deletes `wisper_upload_*` folders and files plus `wisper_enroll_*` and `wisper_enrollsrc_*` files from the temp dir at startup. Every name carries a tag for the data dir (`web/temp_uploads.py`), and only this data dir's are swept, because servers on other data share the temp dir. A transcription upload lives in `wisper_upload_<tag>_<job-id>/` until its job ends, and the job deletes the folder on success, failure, or cancel (pending or running); an enroll upload is renamed to `wisper_enrollsrc_<tag>_<job-id>` at submit and deleted in a `finally`, or by `cancel()` for a job cancelled while pending. The sweep only covers a crash, and at startup the in-memory queue is empty.
 
+### Route lookups
+A route gets its object from a helper that returns it or raises `EarlyResponse` (`web/_responses.py`) with the 400, 404, or redirect to send; `create_app()` registers the handler. So a route body starts with an object that exists: `_require_campaign(slug)`, `_located(id)` / `_present(id)` (the `.md` is there too), `_recording_or_redirect(id)` / `_recording_or_json_error(id)`, `_finished_job(request, id)`.
+
 ### Route security
 CodeQL scans every PR. The patterns (see also CLAUDE.md):
 - **Path traversal (CWE-22):** `os.path.basename()` then `os.path.abspath(join(base, name)).startswith(base + os.sep)`. `validate_path_component()` checks the name with `re.fullmatch`, because `$` also matches before a trailing newline. Not `Path.resolve()` — CodeQL doesn't treat it as a sanitizer. Filenames use this guard rather than an allowlist so Unicode titles work.
@@ -1202,6 +1211,7 @@ The job page shows step pills and one bar split into equal per-step slices:
 - Python 3.13 and 3.14, both blocking — the versions shipped (Docker `python:3.14-slim`; `requires-python >= 3.13`).
 - A `windows-latest` job (3.13) runs the storage tests (`test_db.py`, `test_path_utils.py`, `test_legacy_import.py`, `test_speaker_manager.py`, `test_campaign_manager.py`, `test_transcript_store.py` with a real locked-file `os.replace`, `test_journal.py`, `test_recording_manager.py`, `test_job_history.py`, `test_search_index.py`, `test_schema.py`, `test_file_registry.py`, `test_audio_utils.py`, `test_web_jobs.py`, `test_storage_trim.py`, `test_e2e.py`, `test_layers.py`) on a real Windows filesystem.
 - Weekly cron adds a `latest-deps` job (`pip install --upgrade`, 3.14) to catch upstream breakage early.
+- Lint: `ruff check .` with the rules in `pyproject.toml`, which look for mistakes and dead code, not layout. The version is pinned in the `dev` extra. There is no auto-formatter: reformatting would bury each line's history.
 - Tailwind staleness check; CodeQL (GitHub default setup; the `Default_rule` ruleset blocks a merge on error-level or high-severity alerts).
 - `docker.yml` smoke-builds the CPU image on push and PR to `main` when the Dockerfile, compose file, `pyproject.toml` or `src/` change. It builds without pushing and holds no secrets.
 - Third-party actions (`docker/*`) are pinned to a full commit SHA with the release in a comment (`@<sha> # v4.4.1`); Dependabot's `github-actions` updates rewrite both. GitHub's own `actions/*` stay on major tags.

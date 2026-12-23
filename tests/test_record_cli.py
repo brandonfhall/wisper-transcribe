@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -66,7 +65,6 @@ def test_wisper_server_url_env_var_overrides_server_json(runner, server_json):
     mock_resp.json.return_value = {"status": "ok"}
     mock_resp.raise_for_status = MagicMock()
 
-    env = {**os.environ, "WISPER_SERVER_URL": "http://192.168.1.50:8080"}
     with patch("wisper_transcribe.config.get_data_dir", return_value=server_json), \
          patch("httpx.request", return_value=mock_resp) as mock_req, \
          patch.dict(os.environ, {"WISPER_SERVER_URL": "http://192.168.1.50:8080"}):

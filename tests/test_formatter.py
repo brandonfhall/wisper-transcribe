@@ -1,5 +1,4 @@
 import yaml
-import pytest
 
 from wisper_transcribe.formatter import (
     rewrite_frontmatter_speakers,

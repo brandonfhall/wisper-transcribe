@@ -30,7 +30,8 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
+from collections.abc import Callable
 
 from . import db, file_registry
 from .config import EMBEDDING_SPACE
@@ -450,7 +451,6 @@ def _convert_recording(action: Action, data: Path, report: TrimReport) -> None:
     if rid is None:
         return
     wav = action.path
-    flac = recording_manager.combined_path_for(rid, data)
     before = _size(wav)
     if recording_manager.combined_frames(wav) <= 0:
         report.errors.append(f"recording {rid}: the WAV has no readable frames; not converted")

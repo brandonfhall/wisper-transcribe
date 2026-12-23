@@ -80,7 +80,7 @@ def test_transaction_commits_and_rolls_back():
     with pytest.raises(ZeroDivisionError):
         with db.transaction() as conn:
             conn.execute("DELETE FROM runtime_leases WHERE runtime = 'container'")
-            1 / 0
+            raise ZeroDivisionError
     with db.connection() as conn:
         assert conn.execute(
             "SELECT count(*) FROM runtime_leases WHERE runtime = 'container'"

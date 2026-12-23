@@ -32,6 +32,7 @@ content), located by ``block_idx``.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -39,7 +40,8 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, NamedTuple, Optional
+from typing import NamedTuple, Optional
+from collections.abc import Callable, Iterable
 
 from markupsafe import Markup, escape
 
@@ -136,8 +138,6 @@ def _stat(path: Path) -> Optional[tuple[int, int]]:
 
 def _paths(loc) -> Optional[dict[str, Path]]:
     """The transcript and summary paths for a ``Located`` (summary may not exist)."""
-    from .transcript_locations import safe_path
-
     md = loc.md
     if md is None:
         return None
@@ -148,33 +148,32 @@ def _paths(loc) -> Optional[dict[str, Path]]:
     return {KIND_TRANSCRIPT: md, KIND_SUMMARY: summary}
 
 
-def _paths_for(conn: sqlite3.Connection, transcript_id: int, output: Path) -> Optional[dict[str, Path]]:
-    """The transcript and summary paths for an id, from its ``files`` rows.
+def _paths_by_id(conn: sqlite3.Connection, transcript_ids: Iterable[int],
+                 output: Path) -> dict[int, dict[str, Path]]:
+    """Each id's transcript and summary paths, from the ``files`` rows.
 
-    The summary falls back to ``<stem>.summary.md`` beside the ``.md``. None
-    when the transcript has no registered ``.md`` row.
+    The summary falls back to ``<stem>.summary.md`` beside the ``.md``. An id
+    with no registered ``.md`` row is left out.
     """
     from . import file_registry
     from .transcript_locations import safe_path
 
-    rows = conn.execute(
-        "SELECT kind, root, rel_path FROM files WHERE transcript_id = ? "
-        "AND kind IN ('transcript', 'summary')",
-        (transcript_id,),
-    ).fetchall()
     roots = file_registry.roots(conn, output_dir=output)
-    md = summary = None
-    for kind, root, rel in rows:
-        path = roots.path(root, rel)
-        if kind == "transcript" and md is None:
-            md = path
-        elif kind == "summary" and summary is None:
-            summary = path
-    if md is None:
-        return None
-    if summary is None:
-        summary = safe_path(md.stem, SUMMARY_SUFFIX, md.parent)
-    return {KIND_TRANSCRIPT: md, KIND_SUMMARY: summary}
+    found: dict[int, dict[str, Path]] = {}
+    for tid, kind, root, rel in conn.execute(
+            "SELECT transcript_id, kind, root, rel_path FROM files "
+            "WHERE transcript_id IN (SELECT value FROM json_each(?)) "
+            "AND kind IN ('transcript', 'summary') ORDER BY id",
+            (json.dumps(list(transcript_ids)),)):
+        found.setdefault(tid, {}).setdefault(kind, roots.path(root, rel))
+    result = {}
+    for tid, paths in found.items():
+        md = paths.get(KIND_TRANSCRIPT)
+        if md is None:
+            continue
+        summary = paths.get(KIND_SUMMARY) or safe_path(md.stem, SUMMARY_SUFFIX, md.parent)
+        result[tid] = {KIND_TRANSCRIPT: md, KIND_SUMMARY: summary}
+    return result
 
 
 def reindex(transcript_id: int, *, data_dir: Optional[Path] = None,
@@ -294,10 +293,10 @@ def check_freshness(output_dir: Optional[Path] = None, data_dir: Optional[Path] 
         indexed: dict[int, dict] = {}
         for r in rows:
             indexed.setdefault(r["id"], {})[r["kind"]] = (r["indexed_mtime_ns"], r["indexed_size"])
-        paths_by_id = {tid: _paths_for(conn, tid, output_dir) for tid in indexed}
+        paths_by_id = _paths_by_id(conn, indexed, output_dir)
     stale = []
     for tid, kinds in indexed.items():
-        paths = paths_by_id[tid]
+        paths = paths_by_id.get(tid)
         if paths is None:
             continue
         for kind, path in paths.items():
@@ -680,7 +679,7 @@ def search(query: str, *, campaign: Optional[str] = None, speaker: Optional[str]
                 "SELECT transcript_id, kind, indexed_mtime_ns, indexed_size FROM search_index_state "
                 f"WHERE transcript_id IN ({','.join('?' * len(ids))})", ids,
             ).fetchall() if ids else []
-            paths_by_id = {tid: _paths_for(conn, tid, Path(output_dir)) for tid in ids}
+            paths_by_id = _paths_by_id(conn, ids, Path(output_dir))
     except sqlite3.OperationalError:
         log.info("Search query rejected: %r", match)
         return SearchPage(query, [], page, False, error=SEARCH_ERROR)

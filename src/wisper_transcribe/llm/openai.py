@@ -5,9 +5,13 @@ structured output (OpenAI SDK >=1.50).
 """
 from __future__ import annotations
 
-import json
-
-from .base import LLMClient, _cut_off_error, _run_cancellable, _strip_json_fence
+from .base import (
+    LLMClient,
+    _chat_messages,
+    _cut_off_error,
+    _parse_json_reply,
+    _run_cancellable,
+)
 from .errors import LLMResponseError, LLMUnavailableError
 
 
@@ -49,10 +53,7 @@ class OpenAIClient(LLMClient):
             completion = _run_cancellable(lambda: self._client.chat.completions.create(
                 model=self.model,
                 temperature=self.temperature,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
+                messages=_chat_messages(system, user),
                 **extra,
             ))
         except self._errors as exc:
@@ -71,10 +72,4 @@ class OpenAIClient(LLMClient):
                 "strict": True,
             },
         }
-        text = _strip_json_fence(self._create(system, user, response_format=response_format))
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise LLMResponseError(
-                f"OpenAI JSON response did not parse: {exc}. Raw: {text[:200]!r}"
-            ) from exc
+        return _parse_json_reply("OpenAI", self._create(system, user, response_format=response_format))

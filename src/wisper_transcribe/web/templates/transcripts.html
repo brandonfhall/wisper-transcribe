@@ -31,6 +31,8 @@
   <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">That transcript can't be found.</div>
   {% elif err == 'delete_busy' %}
   <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">{{ request.query_params.get('busy', '') }} session(s) weren't deleted: a job is running for them or their campaign. Try again when it finishes.</div>
+  {% elif err == 'invalid_campaign' %}
+  <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">That campaign doesn't exist, so nothing was moved.</div>
   {% elif err == 'delete_kept' %}
   <div style="margin-bottom:16px;color:var(--color-signal-amber);font-size:12.5px">{{ request.query_params.get('kept', '') }} session(s) weren't deleted: the file is open in another program, or its drive or folder isn't available.{% if request.query_params.get('busy', '0') not in ('', '0') %} {{ request.query_params.get('busy') }} more have a job running.{% endif %} Nothing of theirs was removed; try again.</div>
   {% elif err == 'relink_failed' %}

@@ -21,7 +21,8 @@ import os
 import queue as _queue
 import threading
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Optional
+from collections.abc import Callable, Iterator
 
 # The only functions a delegated call may run in the child.  Keys are the
 # names used on the wire; values are "module:function" strings, imported
@@ -103,7 +104,7 @@ class _Delegation:
 
     __slots__ = ("worker", "cancel_event", "on_log", "on_bar")
 
-    def __init__(self, worker: "MLWorker", cancel_event, on_log, on_bar) -> None:
+    def __init__(self, worker: MLWorker, cancel_event, on_log, on_bar) -> None:
         self.worker = worker
         self.cancel_event = cancel_event
         self.on_log = on_log
@@ -113,7 +114,7 @@ class _Delegation:
 _thread_state = threading.local()
 
 
-def active() -> Optional["_Delegation"]:
+def active() -> Optional[_Delegation]:
     """Return the calling thread's delegation, or ``None``.
 
     Only the job runner sets this; every other thread — request handlers,
@@ -123,8 +124,8 @@ def active() -> Optional["_Delegation"]:
 
 
 @contextmanager
-def delegating(worker: "MLWorker", cancel_event=None, on_log=None,
-               on_bar=None) -> Iterator["_Delegation"]:
+def delegating(worker: MLWorker, cancel_event=None, on_log=None,
+               on_bar=None) -> Iterator[_Delegation]:
     """Make GPU calls in this thread run through *worker* until the block ends.
 
     Always cleared in ``finally``, including on exception, and restored to

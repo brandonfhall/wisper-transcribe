@@ -23,9 +23,10 @@ import struct
 import subprocess
 import time
 from contextlib import aclosing
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
-from typing import AsyncIterator, Callable, Optional
+from typing import Optional
+from collections.abc import AsyncIterator, Callable
 
 from wisper_transcribe.campaign_manager import lookup_profile_by_discord_id
 from wisper_transcribe.models import Recording, RejoinAttempt
@@ -36,7 +37,6 @@ from wisper_transcribe.recording_manager import (
     combined_wav_path_for,
     create_recording,
     encode_combined_flac,
-    load_recordings,
     record_completed_wav_segment,
     register_capture_files,
     start_listen_copy,
@@ -292,12 +292,12 @@ async def _stop_sidecar(
                 break
             except ProcessLookupError:
                 break
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 log.warning("The JDA sidecar is still running; stopping it harder")
     server.close()
     try:
         await asyncio.wait_for(server.wait_closed(), timeout=_EXIT_TIMEOUT_S)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         log.warning("The sidecar's socket did not close in time")
 
 
@@ -511,7 +511,7 @@ class BotManager:
         error must not end the capture or skip the finalise."""
         recording.status = status
         if status in ("failed", "completed"):
-            recording.ended_at = datetime.now(timezone.utc)
+            recording.ended_at = datetime.now(UTC)
         try:
             update_recording_status(recording.id, status, self._data_dir,
                                     ended_at=recording.ended_at)
@@ -585,7 +585,7 @@ class BotManager:
                 self._data_dir / "recordings" / recording.id / "combined"
             )
             self._combined_writer = SegmentedWavWriter(stream_dir=self._combined_dir)
-            self._combined_segment_started_at = datetime.now(timezone.utc)
+            self._combined_segment_started_at = datetime.now(UTC)
 
     def _route_frame(
         self, user_id: str, pcm: bytes, recording: Recording
@@ -691,7 +691,7 @@ class BotManager:
             close_code, delay, attempt + 1, len(self._backoff),
         )
         rejoin = RejoinAttempt(
-            timestamp=datetime.now(timezone.utc),
+            timestamp=datetime.now(UTC),
             close_code=close_code,
             attempt_number=attempt + 1,
         )

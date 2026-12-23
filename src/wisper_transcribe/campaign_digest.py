@@ -36,6 +36,7 @@ from .config import get_output_root
 from .journal import _check_campaign, _strip_code_fence, _summary_path
 from .llm import LLMClient
 from .models import SpeakerProfile
+from .summarize import roster_lines
 from .atomic_files import atomic_write_text, nfc
 
 COMBINED_SUMMARY = "combined_summary"
@@ -403,17 +404,6 @@ _RECAP_SYSTEM_PROMPT = (
 )
 
 
-def _roster_lines(profiles: dict[str, SpeakerProfile]) -> str:
-    if not profiles:
-        return "(no speakers enrolled)"
-    out = []
-    for p in profiles.values():
-        role = f" [{p.role}]" if p.role else ""
-        note = f" — {p.notes}" if p.notes else ""
-        out.append(f"- {p.display_name}{role}{note}")
-    return "\n".join(out)
-
-
 def _session_block(stem: str, summary_md: str) -> str:
     return f"=== SESSION — {stem} ===\n{summary_md.strip()}"
 
@@ -423,7 +413,7 @@ def combined_summary_prompt(session_materials: list[tuple[str, str]],
     """The user prompt for the combined summary over every summarized session."""
     blocks = "\n\n".join(_session_block(stem, md) for stem, md in session_materials)
     return (
-        f"Enrolled speakers (the players):\n{_roster_lines(profiles)}\n\n"
+        f"Enrolled speakers (the players):\n{roster_lines(profiles)}\n\n"
         f"Every session so far, in campaign order:\n\n{blocks}"
     )
 
@@ -433,7 +423,7 @@ def recap_prompt(session_materials: list[tuple[str, str]],
     """The user prompt for the player-facing recap of the latest session(s)."""
     blocks = "\n\n".join(_session_block(stem, md) for stem, md in session_materials)
     return (
-        f"Enrolled speakers (the players):\n{_roster_lines(profiles)}\n\n"
+        f"Enrolled speakers (the players):\n{roster_lines(profiles)}\n\n"
         f"The most recent session(s), in order:\n\n{blocks}\n\n"
         f"Write the 200–400 word spoiler-free 'Previously on…' recap."
     )

@@ -439,7 +439,7 @@ def _diarized(md: Path, names: dict[str, str], *, emb=None) -> None:
         {"start": 0, "end": 4, "speaker": "SPEAKER_00"},
         {"start": 4.5, "end": 9, "speaker": "SPEAKER_01"},
         {"start": 9.5, "end": 14, "speaker": "SPEAKER_00"}],
-        "speaker_map": names, "speaker_map_source": {k: "auto" for k in names}}
+        "speaker_map": names, "speaker_map_source": dict.fromkeys(names, "auto")}
     if emb is not None:
         diar.update(embeddings_to_sidecar(emb))
     transcript_sidecar.write_sidecar(md, diar)

@@ -155,7 +155,7 @@ def is_clutter(name: str) -> bool:
     """OS and wisper temp files that don't make a folder non-empty."""
     from .atomic_files import TEMP_PREFIX
 
-    return name.lower() in _CLUTTER or name.startswith("._") or name.startswith(TEMP_PREFIX)
+    return name.lower() in _CLUTTER or name.startswith(("._", TEMP_PREFIX))
 
 
 def _is_wisper_journal(path: Path) -> bool:

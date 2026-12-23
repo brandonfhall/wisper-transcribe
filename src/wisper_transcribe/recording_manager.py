@@ -41,7 +41,7 @@ import sqlite3
 import threading
 import uuid
 import wave
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
@@ -120,7 +120,7 @@ def _ts(dt: Optional[datetime]) -> Optional[str]:
     if dt is None:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
@@ -128,7 +128,7 @@ def _dt(s: Optional[str]) -> Optional[datetime]:
     if not s:
         return None
     dt = datetime.fromisoformat(s)
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +402,7 @@ def default_recording_name(
     be unique: two sessions on one day share it, and their transcripts get
     ``(2)``-style stems from ``next_free_stem``.
     """
-    local = (started_at or datetime.now(timezone.utc)).astimezone()
+    local = (started_at or datetime.now(UTC)).astimezone()
     campaign_name = None
     if campaign_slug:
         with db.connection(data_dir) as conn:
@@ -431,7 +431,7 @@ def create_recording(
     capture threads hold device ids in memory.
     """
     recording_id = str(uuid.uuid4())
-    started_at = datetime.now(timezone.utc)
+    started_at = datetime.now(UTC)
     if not (name and name.strip()):
         name = default_recording_name(campaign_slug, started_at, data_dir)
     recording = Recording(
@@ -505,7 +505,7 @@ def record_completed_wav_segment(
     past a short timeout the row is skipped and logged; startup reconcile
     restores it from the file on disk.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     try:
         with wave.open(str(path), "rb") as wf:
             if wf.getnframes() == 0:
@@ -536,7 +536,7 @@ def append_marker(recording_id: str, data_dir: Optional[Path] = None) -> Marker:
     Not on the capture hot path (it's a web request), so it waits the normal
     busy timeout: unlike a segment row, a dropped marker can't be restored.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     with db.transaction(data_dir) as conn:
         row = conn.execute("SELECT started_at FROM recordings WHERE id = ?", (recording_id,)).fetchone()
         if row is None:
@@ -639,7 +639,7 @@ def recover_recording(recording_id: str, data_dir: Optional[Path] = None) -> Rec
         conn.execute(
             "UPDATE recordings SET capture_status = 'completed', recovered_at = ?, "
             "ended_at = coalesce(ended_at, ?) WHERE id = ? AND capture_status = 'failed'",
-            (_ts(datetime.now(timezone.utc)), _ts(datetime.now(timezone.utc)), recording_id),
+            (_ts(datetime.now(UTC)), _ts(datetime.now(UTC)), recording_id),
         )
     registered = existing_combined_path(recording_id, data_dir)
     if registered is not None:
@@ -964,7 +964,7 @@ def reconcile_on_startup(data_dir: Optional[Path] = None) -> None:
     """On server start: an active capture state means the server crashed
     mid-session, so mark it 'failed' (its audio is kept); then restore any
     combined-track segment rows the hot path couldn't write."""
-    now = _ts(datetime.now(timezone.utc))
+    now = _ts(datetime.now(UTC))
     try:
         with db.transaction(data_dir) as conn:
             crashed = conn.execute(

@@ -1821,7 +1821,7 @@ class Heartbeat:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def start(self) -> "Heartbeat":
+    def start(self) -> Heartbeat:
         self._thread = threading.Thread(
             target=self._run, name="wisper-db-heartbeat", daemon=True
         )
@@ -1842,7 +1842,7 @@ class Heartbeat:
             self._thread.join(timeout=5)
         release_runtime(self._data_dir)
 
-    def __enter__(self) -> "Heartbeat":
+    def __enter__(self) -> Heartbeat:
         return self.start()
 
     def __exit__(self, *exc) -> None:
@@ -1878,7 +1878,7 @@ class ServerLock:
     def path(self) -> Path:
         return self._path
 
-    def acquire(self) -> "ServerLock":
+    def acquire(self) -> ServerLock:
         """Take the lock or raise :class:`ServerLockHeld`."""
         if self._fd is not None:
             return self
@@ -1917,7 +1917,7 @@ class ServerLock:
         finally:
             os.close(fd)
 
-    def __enter__(self) -> "ServerLock":
+    def __enter__(self) -> ServerLock:
         return self.acquire()
 
     def __exit__(self, *exc) -> None:

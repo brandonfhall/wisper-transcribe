@@ -4,12 +4,11 @@ All LLM calls are mocked; no network, no SDK required.
 """
 from __future__ import annotations
 
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from wisper_transcribe.models import Edit, SpeakerProfile, SpeakerSuggestion
+from wisper_transcribe.models import Edit, SpeakerProfile
 from wisper_transcribe.refine import (
     _validate_vocab_edit,
     apply_edits,

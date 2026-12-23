@@ -279,7 +279,7 @@ def test_load_aligner_caches_and_reloads_on_device_change(audio):
     wa._fa_model = None
     fake_model = MagicMock()
     fake_model.to.return_value.eval.return_value = FakeModel()
-    with patch("transformers.AutoProcessor.from_pretrained", return_value=FakeProcessor()) as proc_load, \
+    with patch("transformers.AutoProcessor.from_pretrained", return_value=FakeProcessor()), \
          patch("transformers.AutoModelForTokenClassification.from_pretrained", return_value=fake_model) as model_load:
         wa.align_words(Path("x.wav"), [_seg(0.0, 5.0, ("hi", 1.0, 1.5))], "cpu", "en")
         wa.align_words(Path("x.wav"), [_seg(0.0, 5.0, ("hi", 1.0, 1.5))], "cpu", "en")

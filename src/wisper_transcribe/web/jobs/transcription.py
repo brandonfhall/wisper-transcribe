@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 
 from wisper_transcribe import progress
 from wisper_transcribe.ml_worker import MLWorker

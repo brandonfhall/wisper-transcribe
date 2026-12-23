@@ -47,6 +47,7 @@ from .transcript_locations import (
     dir_campaign,
     expected_dir,
     locate,
+    locate_many,
     locate_path,
     safe_path,
 )
@@ -265,9 +266,10 @@ def _stem_taken(conn: sqlite3.Connection, campaign_id: Optional[int], stem: str,
 
 def list_transcripts(conn: Optional[sqlite3.Connection] = None, *,
                      campaign_id: object = ANY,
+                     limit: Optional[int] = None,
                      data_dir: Optional[Path] = None,
                      output_dir: Optional[Path] = None) -> list[Located]:
-    """Every **present** transcript, newest file first.
+    """Every **present** transcript, newest file first (the first ``limit``).
 
     ``campaign_id`` defaults to :data:`ANY`; ``None`` means the root only, an
     int one campaign. Ordered by the ``transcript`` row's ``mtime_ns``
@@ -277,16 +279,18 @@ def list_transcripts(conn: Optional[sqlite3.Connection] = None, *,
     """
     output = Path(output_dir) if output_dir is not None else get_output_root()
     if conn is not None:
-        ids = _list_ids(conn, campaign_id)
-    else:
-        with db.connection(data_dir) as c:
-            ids = _list_ids(c, campaign_id)
-    found = []
-    for tid in ids:
-        loc = locate(tid, conn=conn, data_dir=data_dir, output_dir=output)
-        if loc is not None:
-            found.append(loc)
-    return found
+        return list(locate_many(_list_ids(conn, campaign_id)[:limit], conn,
+                                data_dir=data_dir, output_dir=output).values())
+    with db.connection(data_dir) as c:
+        return list_transcripts(c, campaign_id=campaign_id, limit=limit,
+                                data_dir=data_dir, output_dir=output)
+
+
+def count_transcripts(data_dir: Optional[Path] = None) -> int:
+    """How many transcripts :func:`list_transcripts` lists."""
+    with db.connection(data_dir) as conn:
+        return conn.execute(
+            "SELECT count(*) FROM transcripts WHERE missing_since IS NULL").fetchone()[0]
 
 
 def _list_ids(conn: sqlite3.Connection, campaign_id: object) -> list[int]:
@@ -358,7 +362,6 @@ def _row_for_path(conn: sqlite3.Connection, md_path: Path, *,
     """
     output = Path(output_dir) if output_dir is not None else get_output_root()
     md_path = Path(md_path)
-    fold = file_registry._fold(output)
     found = _locate_path_in(conn, md_path, output)
     if found is not None:
         return found
@@ -582,7 +585,7 @@ def delete_blocked(transcript_id: int, data_dir: Optional[Path] = None) -> bool:
                                 campaign_slugs={row[1]} - {None}))
 
 
-def _out_of_reach(loc: Located, r: "file_registry.Roots") -> bool:
+def _out_of_reach(loc: Located, r: file_registry.Roots) -> bool:
     """Whether the place ``loc``'s ``.md`` lives in is offline (an unplugged
     drive, an unsynced vault): the file may still exist there."""
     for campaign_id, folder in r.campaigns.items():
@@ -697,7 +700,7 @@ def _audio_for(md_path: Path, conn: sqlite3.Connection, data_dir: Optional[Path]
     return None
 
 
-def _prune_files_dir(transcript_id: int, r: "file_registry.Roots") -> None:
+def _prune_files_dir(transcript_id: int, r: file_registry.Roots) -> None:
     """Remove ``<data>/transcript-files/<id>`` once nothing is left in it."""
     try:
         _transcript_files_dir(transcript_id, r).rmdir()
@@ -705,7 +708,7 @@ def _prune_files_dir(transcript_id: int, r: "file_registry.Roots") -> None:
         pass
 
 
-def _make_files_dir(target: Path, r: "file_registry.Roots") -> None:
+def _make_files_dir(target: Path, r: file_registry.Roots) -> None:
     """Create ``<data>/transcript-files/<id>`` before a file moves into it."""
     if _dirs_equal(target.parent.parent, r.data / file_registry.TRANSCRIPT_FILES_DIR, False):
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -762,7 +765,7 @@ def audio_target(md_path: Path, *, data_dir: Optional[Path] = None,
 
 
 def companion_home(transcript_id: int, name: str, directory: Path,
-                   r: "file_registry.Roots") -> Path:
+                   r: file_registry.Roots) -> Path:
     """Where a non-Markdown companion called ``name`` belongs when its ``.md``
     is in ``directory``: ``directory / name``, or for a campaign root
     ``<data>/transcript-files/<transcript id>/<name>``. Every move and rename

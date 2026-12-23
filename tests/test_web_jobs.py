@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from ._seed import seed_profile, sidecar_data
+from ._seed import seed_profile
 
 
 @pytest.fixture
@@ -124,7 +125,6 @@ def test_run_job_captures_log_lines(tmp_path):
     """_run_job completes and records the output path."""
     from wisper_transcribe.web.jobs import Job, JobQueue, COMPLETED
     from datetime import datetime
-    from pathlib import Path
 
     out_md = tmp_path / "out.md"
     out_md.write_text("# Test")
@@ -203,7 +203,7 @@ async def test_worker_does_not_revive_cancelled_pending_job():
         # so bound it with a timeout instead of awaiting it directly.
         try:
             await asyncio.wait_for(q._worker(), timeout=0.2)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     assert job.status == FAILED
@@ -384,7 +384,7 @@ def test_prune_finished_jobs_caps_terminal_jobs_only(monkeypatch):
     """Only COMPLETED/FAILED jobs count against _MAX_RETAINED_JOBS, and
     the OLDEST terminal jobs are dropped first. PENDING/RUNNING jobs are
     never pruned, even when the terminal-job count alone exceeds the cap."""
-    from wisper_transcribe.web.jobs import COMPLETED, FAILED, PENDING, RUNNING
+    from wisper_transcribe.web.jobs import COMPLETED, FAILED, RUNNING
     import wisper_transcribe.web.jobs.queue as jobs_mod
 
     monkeypatch.setattr(jobs_mod, "_MAX_RETAINED_JOBS", 3)
@@ -1188,7 +1188,6 @@ def test_submit_enroll_creates_pending_job_with_groups():
 
 
 def _write_sidecar(tmp_path, md_path, input_path, campaign=None):
-    import json
     diar = {
         "input_path": str(input_path),
         "campaign": campaign,
@@ -1808,7 +1807,7 @@ def test_recording_enroll_job_failure_is_generic(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_submit_live_creates_pending_job_with_ring_buffer(tmp_path):
-    from wisper_transcribe.web.jobs import JOB_LIVE, JobQueue
+    from wisper_transcribe.web.jobs import JOB_LIVE
     from wisper_transcribe.web.live_transcribe import NOISE_FLOOR_RMS, LiveRingBuffer
 
     q = _make_queue()
@@ -2077,7 +2076,7 @@ async def test_worker_fails_live_job_stopped_before_it_reached_front_of_queue(tm
 
         try:
             await asyncio.wait_for(q._worker(), timeout=0.2)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     assert job.status == FAILED
@@ -2432,7 +2431,7 @@ class _BlockingClient:
     provider = "fake"
     model = "fake-model"
 
-    def __init__(self, started: "threading.Event | None" = None) -> None:
+    def __init__(self, started: threading.Event | None = None) -> None:
         import threading as _threading
         self._started = started if started is not None else _threading.Event()
 
@@ -2665,3 +2664,52 @@ def test_a_failed_live_transcript_write_doesnt_end_the_session(tmp_path, monkeyp
     live.run_live_job(job)
     assert [line["text"] for line in job.live_lines] == ["one", "two"]
     assert job.error is None and "Failed to append live transcript line" in caplog.text
+
+
+def test_shutdown_during_an_enroll_job_is_not_recorded_as_a_cancel(monkeypatch):
+    from datetime import datetime
+
+    from wisper_transcribe import speaker_registry
+    from wisper_transcribe.job_history import INTERRUPTED
+    from wisper_transcribe.web.jobs import enroll
+    from wisper_transcribe.web.jobs.model import Job
+
+    def stopped(*_a, **_k):
+        raise InterruptedError("Job cancelled by user")
+
+    monkeypatch.setattr(speaker_registry, "relabel_campaign", stopped)
+    for before, after in ((INTERRUPTED, INTERRUPTED), (None, "Cancelled")):
+        job = Job(id="j", status="running", created_at=datetime.now(), input_path="",
+                  kwargs={"slug": "camp", "device": "cpu"}, job_type="speaker_relabel")
+        job.error = before
+        enroll.run_relabel_job(job, None)
+        assert (job.status, job.error) == ("failed", after)
+
+
+@pytest.mark.anyio
+async def test_shutdown_right_after_a_job_finished_keeps_its_result(monkeypatch):
+    """The runner sets the final state in its thread, just before the queue's
+    worker hears that the thread ended. A shutdown in between must not turn a
+    finished job into an interrupted one."""
+    from datetime import datetime
+
+    from wisper_transcribe.web.jobs import COMPLETED, JOB_SUMMARIZE
+
+    q = _make_queue()
+    release = threading.Event()
+
+    def finished_but_not_returned(job):
+        job.status = COMPLETED
+        job.finished_at = datetime.now()
+        release.wait(5)
+
+    monkeypatch.setattr(q, "_run_job", finished_but_not_returned)
+    job = q.submit_llm("s.md", JOB_SUMMARIZE)
+    q.start()
+    try:
+        while job.finished_at is None:
+            await asyncio.sleep(0.01)
+        await q.stop()
+    finally:
+        release.set()
+    assert (job.status, job.error) == (COMPLETED, None)

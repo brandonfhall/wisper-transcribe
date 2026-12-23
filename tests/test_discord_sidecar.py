@@ -21,7 +21,6 @@ from wisper_transcribe.recording_manager import load_recordings, recover_recordi
 from wisper_transcribe.web import discord_bot
 from wisper_transcribe.web.discord_bot import (
     CLOSE_SIDECAR_LOST,
-    CTRL_USER_ID,
     DISCORD_ERRORS,
     BotManager,
     SidecarError,

@@ -17,7 +17,8 @@ either threshold or the embedding model.
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+from typing import Optional
+from collections.abc import Callable
 
 import numpy as np
 

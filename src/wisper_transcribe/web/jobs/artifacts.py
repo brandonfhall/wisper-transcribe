@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 _EXCERPT_SECONDS = 12  # length of each speaker audio clip
 
 
-def _write_enrollment_sidecar(job: "Job", output_path: Path) -> bool:
+def _write_enrollment_sidecar(job: Job, output_path: Path) -> bool:
     """Store the job's diarization data with ``transcript_sidecar.write_sidecar``:
     speakers and the audio path in the database, segments in ``<stem>_diar.json``.
 
@@ -46,7 +46,7 @@ def _write_enrollment_sidecar(job: "Job", output_path: Path) -> bool:
             sidecar["input_path"] = str(_Path(job.input_path))
         if job.speaker_map:
             from wisper_transcribe.speaker_registry import SOURCE_AUTO
-            sidecar["speaker_map_source"] = {label: SOURCE_AUTO for label in job.speaker_map}
+            sidecar["speaker_map_source"] = dict.fromkeys(job.speaker_map, SOURCE_AUTO)
         if job.speaker_embeddings:
             from wisper_transcribe.speaker_registry import embeddings_to_sidecar
             sidecar.update(embeddings_to_sidecar(job.speaker_embeddings))
@@ -59,7 +59,7 @@ def _write_enrollment_sidecar(job: "Job", output_path: Path) -> bool:
         return False
 
 
-def _keep_audio(job: "Job", output_path: Path) -> None:
+def _keep_audio(job: Job, output_path: Path) -> None:
     """Encode the job's extracted WAV to ``<stem>.flac`` beside the transcript
     (in the data dir for a campaign with its own root: ``audio_target``).
 
@@ -118,7 +118,7 @@ def _keep_audio(job: "Job", output_path: Path) -> None:
         job.input_path = ""
 
 
-def _delete_temp_upload(job: "Job") -> None:
+def _delete_temp_upload(job: Job) -> None:
     """Delete the job's temp upload folder after failure or cancellation.
 
     Acts only on a ``wisper_upload_*`` folder the job created, so recording
@@ -134,7 +134,7 @@ def _delete_temp_upload(job: "Job") -> None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _delete_enroll_source(job: "Job") -> None:
+def _delete_enroll_source(job: Job) -> None:
     """Delete a standalone enroll job's ``wisper_enrollsrc_*`` upload.
 
     For a job cancelled while pending: its runner, whose ``finally`` deletes
@@ -171,7 +171,7 @@ def _longest_aligned_segment(aligned_segments: list, label: str) -> Optional[tup
     return float(best.start), best_duration, (getattr(best, "text", "") or "").strip()
 
 
-def _extract_speaker_excerpts(job: "Job", output_path: Path,
+def _extract_speaker_excerpts(job: Job, output_path: Path,
                               aligned_segments: list | None = None,
                               diarization_segments: list | None = None) -> None:
     """Save a short clip + text per raw speaker label for the enrollment wizard.

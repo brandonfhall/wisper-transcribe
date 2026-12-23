@@ -10,18 +10,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import tqdm as _tqdm_module
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.exception_handlers import http_exception_handler
-from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
 
 from .. import tailwind
-from ._responses import error_redirect
+from ._responses import EarlyResponse, error_redirect
 from .jobs import JobQueue
 from .origin_guard import OriginGuardMiddleware
 
@@ -333,6 +331,10 @@ def create_app() -> FastAPI:
     # Added first, so the security headers also reach its refusals.
     app.add_middleware(OriginGuardMiddleware)
     app.add_middleware(_SecurityHeadersMiddleware)
+
+    @app.exception_handler(EarlyResponse)
+    async def early_response(_request: StarletteRequest, exc: EarlyResponse):
+        return exc.response
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: StarletteRequest, exc: StarletteHTTPException):

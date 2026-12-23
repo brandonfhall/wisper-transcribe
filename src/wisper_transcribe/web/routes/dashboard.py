@@ -97,7 +97,7 @@ async def dashboard(request: Request) -> HTMLResponse:
 
     # Present sessions only, from the database (matches the Transcripts page).
     from wisper_transcribe import transcript_store
-    transcript_count = len(transcript_store.list_transcripts())
+    transcript_count = transcript_store.count_transcripts()
 
     # Count enrolled speakers
     from wisper_transcribe.speaker_manager import load_profiles
